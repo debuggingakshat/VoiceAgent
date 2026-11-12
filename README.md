@@ -2,7 +2,7 @@
 
 A local voice-agent project focused on measuring and reducing conversational response latency.
 
-**Status:** Python environment and audio dependencies verified. The voice pipeline and benchmarks are not yet implemented. The architecture below describes the intended system.
+**Status:** Local recording, WAV inspection, and playback are verified on the initial macOS target. Speech detection, transcription, response generation, synthesis, and benchmarks are not yet implemented. The architecture below describes the intended system.
 
 ## Objective
 
@@ -67,9 +67,45 @@ uv run python scripts/check_environment.py
 
 Access to this private repository is required to clone it. For an existing checkout, run the last two commands from the project folder.
 
-Expected output reports Python 3.13.16, an active virtual environment, NumPy and sounddevice versions, and the loaded PortAudio version. The check creates a small in-memory sample array; it does not record or play audio. Microphone operation and model integration are not yet verified, and there is no voice demo yet.
+Expected output reports Python 3.13.16, an active virtual environment, NumPy and sounddevice versions, and the loaded PortAudio version. The check creates a small in-memory sample array; it does not record or play audio. Model integration is not yet verified, and there is no voice-agent demo yet.
 
 `pyproject.toml` declares the project and dependencies; `uv.lock` records the resolved environment. `.python-version` pins the interpreter. The current audio foundation is verified on Python 3.13.16 with NumPy 2.5.4 and sounddevice 0.5.6. Model dependencies will be validated during their respective component stages.
+
+## Audio tools
+
+Record five seconds of mono audio using the current default input:
+
+```sh
+uv run python scripts/record_audio.py
+```
+
+Select a specific input by unique name fragment or numeric device index:
+
+```sh
+uv run python scripts/record_audio.py --input-device "MacBook Air Microphone"
+```
+
+The recorder uses the selected device's native sample rate, processes samples as `float32`, and saves a timestamped PCM 16-bit WAV under `recordings/raw/`. It prints the captured shape, peak amplitude, and RMS amplitude after completion.
+
+Inspect a recording without producing sound:
+
+```sh
+uv run python scripts/play_audio.py recordings/raw/<recording>.wav --inspect-only
+```
+
+Play the same file through the current default output:
+
+```sh
+uv run python scripts/play_audio.py recordings/raw/<recording>.wav
+```
+
+Create private examples demonstrating excessive gain/clipping and incorrect sample-rate metadata:
+
+```sh
+uv run python scripts/create_audio_examples.py recordings/raw/<recording>.wav
+```
+
+Recordings and derived audio are excluded from Git. Begin playback at a modest system volume, especially for deliberately amplified diagnostic files. The diagnostic examples do not perform real resampling.
 
 ## Development
 
