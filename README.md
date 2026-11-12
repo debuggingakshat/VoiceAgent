@@ -2,7 +2,7 @@
 
 A local voice-agent project focused on measuring and reducing conversational response latency.
 
-**Status:** Local recording, WAV inspection, and playback are verified on the initial macOS target. Speech detection, transcription, response generation, synthesis, and benchmarks are not yet implemented. The architecture below describes the intended system.
+**Status:** Local recording, WAV inspection, playback, and filtered 48 kHz-to-16 kHz resampling are verified on the initial macOS target. Speech detection, transcription, response generation, synthesis, and benchmarks are not yet implemented. The architecture below describes the intended system.
 
 ## Objective
 
@@ -106,6 +106,14 @@ uv run python scripts/create_audio_examples.py recordings/raw/<recording>.wav
 ```
 
 Recordings and derived audio are excluded from Git. Begin playback at a modest system volume, especially for deliberately amplified diagnostic files. The diagnostic examples do not perform real resampling.
+
+Create a filtered 16 kHz speech-processing copy while preserving the source:
+
+```sh
+uv run python scripts/resample_audio.py recordings/raw/<recording>.wav
+```
+
+The converter uses SciPy's polyphase resampler to apply anti-alias filtering before changing the sample rate. A five-second 48 kHz mono input contains 240,000 frames; its corresponding 16 kHz output contains 80,000 frames and remains five seconds long. Processed files are written under the ignored `recordings/processed/` directory by default.
 
 ## Development
 
