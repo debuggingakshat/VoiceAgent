@@ -2,7 +2,7 @@
 
 A local voice-agent project focused on measuring and reducing conversational response latency.
 
-**Status:** Environment scaffold available. The voice pipeline and benchmarks are not yet implemented. The architecture below describes the intended system.
+**Status:** Python environment and audio dependencies verified. The voice pipeline and benchmarks are not yet implemented. The architecture below describes the intended system.
 
 ## Objective
 
@@ -67,9 +67,9 @@ uv run python scripts/check_environment.py
 
 Access to this private repository is required to clone it. For an existing checkout, run the last two commands from the project folder.
 
-Expected output reports Python 3.13.16, an active virtual environment, and a successful environment check. This verifies the Python scaffold only. Audio and model dependencies are not installed, and there is no voice demo yet.
+Expected output reports Python 3.13.16, an active virtual environment, NumPy and sounddevice versions, and the loaded PortAudio version. The check creates a small in-memory sample array; it does not record or play audio. Microphone operation and model integration are not yet verified, and there is no voice demo yet.
 
-`pyproject.toml` declares the project and dependencies; `uv.lock` records the resolved environment. `.python-version` pins the interpreter. Full audio-stack compatibility remains to be validated during component setup.
+`pyproject.toml` declares the project and dependencies; `uv.lock` records the resolved environment. `.python-version` pins the interpreter. The current audio foundation is verified on Python 3.13.16 with NumPy 2.5.4 and sounddevice 0.5.6. Model dependencies will be validated during their respective component stages.
 
 ## Development
 

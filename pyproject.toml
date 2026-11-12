@@ -4,7 +4,10 @@ version = "0.1.0"
 description = "A local voice agent for conversational latency measurement."
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
-dependencies = []
+dependencies = [
+    "numpy>=2.5.4",
+    "sounddevice>=0.5.6",
+]
 
 [tool.uv]
 package = false
