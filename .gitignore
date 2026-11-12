@@ -1,0 +1,33 @@
+# Local learning documents (never publish)
+/todo.md
+/todo.MD
+/specifics.md
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local models, recordings, and diagnostic output
+/models/
+/recordings/
+/transcripts/
+/logs/
+/local-data/
+
+# macOS
+.DS_Store

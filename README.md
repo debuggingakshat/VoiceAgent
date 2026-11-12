@@ -1,0 +1,76 @@
+# VoiceAgent
+
+A local voice-agent project focused on measuring and reducing conversational response latency.
+
+**Status:** Environment scaffold available. The voice pipeline and benchmarks are not yet implemented. The architecture below describes the intended system.
+
+## Objective
+
+Build a voice agent that receives spoken input, detects the end of a turn, transcribes speech, generates a response, and plays synthesized audio. Instrument each stage to identify bottlenecks and evaluate an optimization using reproducible before-and-after measurements.
+
+The initial scope is a single-user, English-language conversation running locally without paid inference APIs or hosted infrastructure.
+
+## Proposed architecture
+
+```text
+Microphone → Speech detection / endpointing → Speech-to-text
+                                                    ↓
+Speaker / headphones ← Text-to-speech ← Language model
+```
+
+A Python coordinator will manage conversation state, component execution, and timing events. The initial baseline will process each turn sequentially. Streaming and sentence-level synthesis are candidate optimizations, subject to baseline measurements.
+
+| Component | Proposed implementation |
+| --- | --- |
+| Audio capture and playback | sounddevice and NumPy |
+| Voice activity detection | Silero VAD |
+| Speech recognition | whisper.cpp |
+| Local language-model inference | Ollama with a small Qwen model |
+| Speech synthesis | Piper |
+| Instrumentation | Monotonic timestamps and structured event logs |
+
+Component versions and model selections will be documented after compatibility testing. The initial development target is macOS on Apple Silicon. Support for other platforms has not been validated.
+
+## Evaluation plan
+
+Measure the following intervals:
+
+- End of user speech to turn-completion decision.
+- Speech-to-text processing time.
+- Language-model time to first usable response text and total generation time.
+- Text-to-speech time to first available audio.
+- End of user speech to response playback onset.
+
+The comparison will include at least 20 interactions per condition, matched inputs and conversation context, separate cold-start measurements, and recorded failures. Results will report median and p95 response latency, stage-level timings, sample counts, and success rates.
+
+Playback timing will distinguish software estimates from independently verified audible onset. Overlapping pipeline stages will be analyzed using their event timeline rather than summed as sequential durations.
+
+No latency results are available yet.
+
+## Initial scope and limitations
+
+- Local inference is the default; cloud providers are not required.
+- Initial conversations will use headphones and half-duplex operation: the agent will accept a turn and then speak its response.
+- Interruptions during playback, echo cancellation, telephony, and multi-user hosting are outside the initial implementation.
+- Model and voice licenses will be reviewed before distribution. Model weights and private recordings will not be committed.
+
+## Setup and usage
+
+Prerequisites: Git, [uv](https://docs.astral.sh/uv/), and Python 3.13.16 (uv can provision the pinned interpreter if needed).
+
+```sh
+git clone https://github.com/debuggingakshat/VoiceAgent.git
+cd VoiceAgent
+uv sync --locked
+uv run python scripts/check_environment.py
+```
+
+Access to this private repository is required to clone it. For an existing checkout, run the last two commands from the project folder.
+
+Expected output reports Python 3.13.16, an active virtual environment, and a successful environment check. This verifies the Python scaffold only. Audio and model dependencies are not installed, and there is no voice demo yet.
+
+`pyproject.toml` declares the project and dependencies; `uv.lock` records the resolved environment. `.python-version` pins the interpreter. Full audio-stack compatibility remains to be validated during component setup.
+
+## Development
+
+Changes are organized into focused commits and pushed at verified functional milestones. Relevant checks and documentation updates accompany each milestone. Benchmark results will identify the code revision, model configuration, and measurement protocol used.
