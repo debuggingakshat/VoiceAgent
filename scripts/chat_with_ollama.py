@@ -1,4 +1,4 @@
-"""Send one streamed chat request to a local Ollama service."""
+"""Send streamed one-shot or bounded interactive chats to local Ollama."""
 
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ DEFAULT_SYSTEM_PROMPT = (
     "You are a concise voice assistant. Give one standalone declarative sentence "
     "of at most 18 words unless the user asks for more detail. Include an explicit "
     "subject and verb. Do not begin with 'To'. Do not add preambles, reasoning, "
-    "or follow-up questions."
+    "or follow-up questions. Never claim a user-provided preference or fact as "
+    "your own. Example: if the user says 'My favorite color is purple,' reply "
+    "'Noted: your favorite color is purple,' never 'I like purple.'"
 )
 DEFAULT_KEEP_ALIVE = "10m"
 DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -36,14 +38,13 @@ def milliseconds(nanoseconds: int | float | None) -> str:
     return f"{nanoseconds / 1_000_000:.3f} ms"
 
 
-def request_body(args: argparse.Namespace) -> bytes:
+def request_body(
+    args: argparse.Namespace, messages: list[dict[str, str]]
+) -> bytes:
     """Build one explicit, streamed Ollama chat request."""
     payload = {
         "model": args.model,
-        "messages": [
-            {"role": "system", "content": args.system},
-            {"role": "user", "content": args.prompt},
-        ],
+        "messages": [{"role": "system", "content": args.system}, *messages],
         "think": False,
         "keep_alive": args.keep_alive,
         "stream": True,
@@ -84,11 +85,11 @@ def print_final_metrics(
     print(f"Completion reason: {final_chunk.get('done_reason', 'not reported')}")
 
 
-def stream_chat(args: argparse.Namespace) -> str:
+def stream_chat(args: argparse.Namespace, messages: list[dict[str, str]]) -> str:
     """Print one assistant reply as chunks arrive and return its full text."""
     request = Request(
         args.endpoint,
-        data=request_body(args),
+        data=request_body(args, messages),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -135,9 +136,20 @@ def stream_chat(args: argparse.Namespace) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Send one streamed chat request to a local Ollama service."
+        description="Send streamed one-shot or bounded interactive chats to local Ollama."
     )
-    parser.add_argument("prompt", help="the user message to send")
+    parser.add_argument("prompt", nargs="?", help="the user message to send")
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="start a local multi-turn chat; use /reset or /exit at the prompt",
+    )
+    parser.add_argument(
+        "--max-history-turns",
+        type=int,
+        default=3,
+        help="successful user-assistant pairs retained in interactive mode (default: 3)",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Ollama model tag")
     parser.add_argument(
         "--system",
@@ -163,27 +175,85 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def error_message(error: Exception, args: argparse.Namespace) -> str:
+    """Turn an expected local-service failure into a clear terminal message."""
+    if isinstance(error, HTTPError):
+        body = error.read().decode("utf-8", errors="replace").strip()
+        return f"Ollama returned HTTP {error.code}: {body or error.reason}"
+    if isinstance(error, URLError):
+        return (
+            f"Could not reach Ollama at {args.endpoint}. "
+            f"Start the Ollama application, then retry. Details: {error.reason}"
+        )
+    if isinstance(error, TimeoutError):
+        return f"Timed out after {args.timeout:g} seconds."
+    return str(error)
+
+
+def interactive_chat(args: argparse.Namespace) -> None:
+    """Run a privacy-preserving chat with a fixed-size in-memory history."""
+    history: list[dict[str, str]] = []
+    print(
+        "Interactive chat started. Commands: /reset clears this session's history; "
+        "/exit ends the chat."
+    )
+    print(f"Retaining at most {args.max_history_turns} successful turn(s) in memory.")
+
+    while True:
+        try:
+            user_text = input("\nYou: ").strip()
+        except EOFError:
+            print("\nInteractive chat ended.")
+            return
+
+        if not user_text:
+            continue
+        if user_text == "/exit":
+            print("Interactive chat ended.")
+            return
+        if user_text == "/reset":
+            history.clear()
+            print("Conversation history cleared. The loaded model remains available.")
+            continue
+
+        messages = [*history, {"role": "user", "content": user_text}]
+        try:
+            assistant_text = stream_chat(args, messages).strip()
+        except (HTTPError, URLError, TimeoutError, RuntimeError) as error:
+            print(f"\nRequest failed; this turn was not saved: {error_message(error, args)}")
+            continue
+
+        if not assistant_text:
+            print("\nNo assistant text was returned; this turn was not saved.")
+            continue
+
+        history.extend(
+            [
+                {"role": "user", "content": user_text},
+                {"role": "assistant", "content": assistant_text},
+            ]
+        )
+        history = history[-(args.max_history_turns * 2) :]
+
+
 def main() -> None:
     args = parse_args()
     if args.timeout <= 0:
         raise SystemExit("Timeout must be greater than zero.")
+    if args.max_history_turns <= 0:
+        raise SystemExit("Max history turns must be greater than zero.")
+    if args.interactive:
+        if args.prompt is not None:
+            raise SystemExit("Provide either a prompt or --interactive, not both.")
+        interactive_chat(args)
+        return
+    if args.prompt is None:
+        raise SystemExit("Provide a prompt or use --interactive.")
 
     try:
-        stream_chat(args)
-    except HTTPError as error:
-        body = error.read().decode("utf-8", errors="replace").strip()
-        message = f"Ollama returned HTTP {error.code}: {body or error.reason}"
-        raise SystemExit(message) from error
-    except URLError as error:
-        message = (
-            f"Could not reach Ollama at {args.endpoint}. "
-            f"Start the Ollama application, then retry. Details: {error.reason}"
-        )
-        raise SystemExit(message) from error
-    except TimeoutError as error:
-        raise SystemExit(f"Timed out after {args.timeout:g} seconds.") from error
-    except RuntimeError as error:
-        raise SystemExit(str(error)) from error
+        stream_chat(args, [{"role": "user", "content": args.prompt}])
+    except (HTTPError, URLError, TimeoutError, RuntimeError) as error:
+        raise SystemExit(error_message(error, args)) from error
 
 
 if __name__ == "__main__":
