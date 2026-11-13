@@ -29,5 +29,8 @@ dist/
 /logs/
 /local-data/
 
+# External source repositories and their local builds
+/external/
+
 # macOS
 .DS_Store
