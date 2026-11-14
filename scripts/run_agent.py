@@ -33,6 +33,7 @@ from detect_speech import (
     listen_and_endpoint,
 )
 from latency_logger import EventName, LatencyLogger
+from streaming_pipeline import StreamingPipeline
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
     sanitize_text_for_tts,
@@ -54,11 +55,13 @@ class VoiceAgentCoordinator:
         pre_roll_ms: float = 300.0,
         max_history_turns: int = 3,
         inject_delay_ms: float = 0.0,
+        stream_tts: bool = True,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
         self.pre_roll_ms = pre_roll_ms
         self.max_history_turns = max_history_turns
         self.inject_delay_ms = inject_delay_ms
+        self.stream_tts = stream_tts
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
         self.logger = LatencyLogger()
@@ -91,7 +94,16 @@ class VoiceAgentCoordinator:
         self.piper_voice = PiperVoice.load(str(piper_model_path))
         print(f"  [3/3] Piper TTS voice loaded: {piper_model_path.name} ({(time.perf_counter() - t0)*1000:.1f} ms)")
 
+        # 4. Initialize StreamingPipeline if enabled
+        if self.stream_tts:
+            self.streaming_pipeline = StreamingPipeline(
+                piper_voice=self.piper_voice,
+                play_audio=True,
+            )
+
         print("\nAll components ready! Starting conversational loop.")
+        mode_str = "Streaming Pipelined TTS (overlapped)" if self.stream_tts else "Sequential Baseline"
+        print(f"Mode: {mode_str}")
         print(f"Settings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, History limit={self.max_history_turns} turns.")
         print("Tip: Use headphones for the best experience. Press Ctrl+C at any time to exit.\n")
 
@@ -178,86 +190,146 @@ class VoiceAgentCoordinator:
 
         print("[State: GENERATING] Requesting response from local Qwen...")
         messages = [*self.history, {"role": "user", "content": transcript}]
-        
-        t_llm_start = time.perf_counter()
-        collector.record_event(EventName.LLM_REQUEST_START, t_llm_start)
-        try:
-            llm_result = stream_chat(self.llm_args, messages, return_metadata=True)
-            if isinstance(llm_result, tuple):
-                assistant_reply, llm_meta = llm_result
+
+        if self.stream_tts:
+            # ----------------------------------------------------
+            # STATE 3 & 4: STREAMING GENERATION & PIPELINED SYNTHESIS
+            # ----------------------------------------------------
+            print("[State: GENERATING & VOCALIZING] Streaming response with pipelined TTS...")
+            output_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
+            self.streaming_pipeline.output_path = output_wav
+
+            try:
+                stream_metrics = self.streaming_pipeline.execute_turn(self.llm_args, messages)
+            except Exception as error:
+                print(f"[Streaming Error] Failed during turn execution: {error}")
+                collector.set_metadata("stream_error", str(error))
+                collector.finish(include_transcripts=False)
+                return True
+
+            assistant_reply = stream_metrics["assistant_reply"].strip()
+            clean_reply = sanitize_text_for_tts(assistant_reply)
+            llm_meta = stream_metrics.get("llm_meta", {})
+
+            # Record telemetry events
+            collector.record_event(EventName.LLM_REQUEST_START, stream_metrics["t_llm_start"])
+            if stream_metrics.get("t_llm_first_token"):
+                collector.record_event(EventName.LLM_FIRST_TOKEN, stream_metrics["t_llm_first_token"])
+            collector.record_event(EventName.LLM_STREAM_END, stream_metrics["t_llm_stream_end"])
+            collector.record_event(EventName.TTS_REQUEST_START, stream_metrics["t_tts_request_start"])
+            collector.record_event(EventName.TTS_FIRST_CHUNK, stream_metrics["t_tts_first_chunk"])
+            collector.record_event(EventName.TTS_SYNTH_END, stream_metrics["t_tts_synth_end"])
+            collector.record_event(EventName.PLAYBACK_ONSET, stream_metrics["t_playback_onset"])
+            collector.record_event(EventName.PLAYBACK_FINISHED, stream_metrics["t_playback_finished"])
+
+            collector.set_metadata("pipeline_mode", "streaming_pipelined")
+            collector.set_metadata("prompt_tokens", llm_meta.get("prompt_tokens"))
+            collector.set_metadata("output_tokens", llm_meta.get("output_tokens"))
+            collector.set_metadata("ollama_load_ms", llm_meta.get("load_duration_ms"))
+            collector.set_metadata("tts_audio_duration_sec", stream_metrics.get("audio_duration_sec"))
+            collector.set_metadata("chunks_synthesized", stream_metrics.get("chunks_synthesized"))
+            collector.set_metadata("chunks_played", stream_metrics.get("chunks_played"))
+
+            # Calculate pipelined timing
+            t_first_audio = stream_metrics.get("t_playback_onset")
+            t_last_speech = vad_metrics.get("t_last_speech")
+            if t_first_audio and t_last_speech:
+                total_time_to_first_audio_ms = (t_first_audio - t_last_speech) * 1000.0
             else:
-                assistant_reply, llm_meta = llm_result, {}
-            assistant_reply = assistant_reply.strip()
-        except Exception as error:
-            print(f"[LLM Error] Failed to generate response: {error}")
-            collector.set_metadata("llm_error", str(error))
-            collector.finish(include_transcripts=False)
-            return True
-        t_llm_end = time.perf_counter()
-        llm_latency_ms = (t_llm_end - t_llm_start) * 1000.0
+                total_time_to_first_audio_ms = 0.0
 
-        if llm_meta.get("t_first_token"):
-            collector.record_event(EventName.LLM_FIRST_TOKEN, llm_meta["t_first_token"])
-        collector.record_event(EventName.LLM_STREAM_END, llm_meta.get("t_stream_end", t_llm_end))
-        collector.set_metadata("prompt_tokens", llm_meta.get("prompt_tokens"))
-        collector.set_metadata("output_tokens", llm_meta.get("output_tokens"))
-        collector.set_metadata("ollama_load_ms", llm_meta.get("load_duration_ms"))
+            ttft_ms = (stream_metrics["t_llm_first_token"] - stream_metrics["t_llm_start"]) * 1000.0 if (stream_metrics.get("t_llm_first_token") and stream_metrics.get("t_llm_start")) else 0.0
+            ttfa_ms = stream_metrics.get("ttfa_ms", 0.0) or 0.0
+            llm_latency_ms = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_llm_start"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_llm_start")) else 0.0
+            overlap_ms = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_playback_onset"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_playback_onset")) else 0.0
 
-        if not assistant_reply:
-            print("[LLM] Empty response returned; skipping synthesis.")
-            collector.set_metadata("empty_llm", True)
-            collector.finish(include_transcripts=False)
-            return True
+            print(f"\n--- {turn_id} Pipelined Latency Breakdown ---")
+            print(f"1. Endpointing Silence Delay:   {vad_delay_ms:>8.1f} ms")
+            print(f"2. Speech-to-Text (STT):        {stt_latency_ms:>8.1f} ms")
+            print(f"3. LLM Time to First Token:     {ttft_ms:>8.1f} ms")
+            print(f"4. First Sentence TTS (TTFA):   {ttfa_ms:>8.1f} ms")
+            print(f"---------------------------------------------")
+            print(f"Total Time to Audible Speech:   {total_time_to_first_audio_ms:>8.1f} ms ({total_time_to_first_audio_ms/1000.0:.2f} s)")
+            print(f"   (LLM total generation:       {llm_latency_ms:>8.1f} ms)")
+            if overlap_ms > 0:
+                print(f"   >>> Overlap Advantage: Speech began {overlap_ms:.1f} ms before LLM finished generating! <<<")
+            print(f"{'='*59}")
 
-        # ----------------------------------------------------
-        # STATE 4: SYNTHESIZING & PLAYING (Piper TTS + sounddevice)
-        # ----------------------------------------------------
-        clean_reply = sanitize_text_for_tts(assistant_reply)
-        if not clean_reply:
-            print("[TTS] Reply contained only emojis/symbols; skipping synthesis.")
-            collector.set_metadata("empty_clean_reply", True)
-            collector.finish(include_transcripts=False)
-            return True
+        else:
+            # ----------------------------------------------------
+            # STATE 3: GENERATING RESPONSE (Sequential Baseline)
+            # ----------------------------------------------------
+            print("[State: GENERATING] Requesting response from local Qwen...")
+            t_llm_start = time.perf_counter()
+            collector.record_event(EventName.LLM_REQUEST_START, t_llm_start)
+            try:
+                llm_result = stream_chat(self.llm_args, messages, return_metadata=True)
+                if isinstance(llm_result, tuple):
+                    assistant_reply, llm_meta = llm_result
+                else:
+                    assistant_reply, llm_meta = llm_result, {}
+                assistant_reply = assistant_reply.strip()
+            except Exception as error:
+                print(f"[LLM Error] Failed to generate response: {error}")
+                collector.set_metadata("llm_error", str(error))
+                collector.finish(include_transcripts=False)
+                return True
+            t_llm_end = time.perf_counter()
+            llm_latency_ms = (t_llm_end - t_llm_start) * 1000.0
 
-        print("[State: SYNTHESIZING & PLAYING] Vocalizing answer through headphones...")
-        tts_metrics = synthesize_and_play(
-            voice=self.piper_voice,
-            text=clean_reply,
-            output_path=Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav"),
-            play_audio=True,
-        )
+            if llm_meta.get("t_first_token"):
+                collector.record_event(EventName.LLM_FIRST_TOKEN, llm_meta["t_first_token"])
+            collector.record_event(EventName.LLM_STREAM_END, llm_meta.get("t_stream_end", t_llm_end))
+            collector.set_metadata("pipeline_mode", "sequential_baseline")
+            collector.set_metadata("prompt_tokens", llm_meta.get("prompt_tokens"))
+            collector.set_metadata("output_tokens", llm_meta.get("output_tokens"))
+            collector.set_metadata("ollama_load_ms", llm_meta.get("load_duration_ms"))
 
-        if tts_metrics:
-            collector.record_event(EventName.TTS_REQUEST_START, tts_metrics.get("t_synth_start"))
-            collector.record_event(EventName.TTS_FIRST_CHUNK, tts_metrics.get("t_first_chunk"))
-            collector.record_event(EventName.TTS_SYNTH_END, tts_metrics.get("t_synth_end"))
-            collector.record_event(EventName.PLAYBACK_ONSET, tts_metrics.get("t_play_start"))
-            collector.record_event(EventName.PLAYBACK_FINISHED, tts_metrics.get("t_play_end"))
-            collector.set_metadata("tts_audio_duration_sec", tts_metrics.get("audio_duration_sec"))
-            collector.set_metadata("tts_rtf", tts_metrics.get("rtf"))
+            if not assistant_reply:
+                print("[LLM] Empty response returned; skipping synthesis.")
+                collector.set_metadata("empty_llm", True)
+                collector.finish(include_transcripts=False)
+                return True
 
-        # ----------------------------------------------------
-        # STATE 5: CONVERSATION STATE UPDATE & METRICS SUMMARY
-        # ----------------------------------------------------
-        # Update bounded in-memory conversation history
-        self.history.extend([
-            {"role": "user", "content": transcript},
-            {"role": "assistant", "content": clean_reply},
-        ])
-        self.history = self.history[-(self.max_history_turns * 2):]
+            # ----------------------------------------------------
+            # STATE 4: SYNTHESIZING & PLAYING (Sequential Baseline)
+            # ----------------------------------------------------
+            clean_reply = sanitize_text_for_tts(assistant_reply)
+            if not clean_reply:
+                print("[TTS] Reply contained only emojis/symbols; skipping synthesis.")
+                collector.set_metadata("empty_clean_reply", True)
+                collector.finish(include_transcripts=False)
+                return True
 
-        # Calculate sequential timeline to first audible sound
-        ttfa_ms = tts_metrics.get("ttfa_ms", 0.0)
-        total_time_to_first_audio_ms = vad_delay_ms + stt_latency_ms + llm_latency_ms + ttfa_ms
+            print("[State: SYNTHESIZING & PLAYING] Vocalizing answer through headphones...")
+            tts_metrics = synthesize_and_play(
+                voice=self.piper_voice,
+                text=clean_reply,
+                output_path=Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav"),
+                play_audio=True,
+            )
 
-        print(f"\n--- {turn_id} Latency Breakdown ---")
-        print(f"1. Endpointing Silence Delay:   {vad_delay_ms:>8.1f} ms")
-        print(f"2. Speech-to-Text (STT):        {stt_latency_ms:>8.1f} ms")
-        print(f"3. Language Model (LLM Total):  {llm_latency_ms:>8.1f} ms")
-        print(f"4. Text-to-Speech (TTFA):       {ttfa_ms:>8.1f} ms")
-        print(f"---------------------------------------------")
-        print(f"Total Time to Audible Speech:   {total_time_to_first_audio_ms:>8.1f} ms ({total_time_to_first_audio_ms/1000.0:.2f} s)")
-        print(f"{'='*59}")
+            if tts_metrics:
+                collector.record_event(EventName.TTS_REQUEST_START, tts_metrics.get("t_synth_start"))
+                collector.record_event(EventName.TTS_FIRST_CHUNK, tts_metrics.get("t_first_chunk"))
+                collector.record_event(EventName.TTS_SYNTH_END, tts_metrics.get("t_synth_end"))
+                collector.record_event(EventName.PLAYBACK_ONSET, tts_metrics.get("t_play_start"))
+                collector.record_event(EventName.PLAYBACK_FINISHED, tts_metrics.get("t_play_end"))
+                collector.set_metadata("tts_audio_duration_sec", tts_metrics.get("audio_duration_sec"))
+                collector.set_metadata("tts_rtf", tts_metrics.get("rtf"))
+
+            # Calculate sequential timeline to first audible sound
+            ttfa_ms = tts_metrics.get("ttfa_ms", 0.0)
+            total_time_to_first_audio_ms = vad_delay_ms + stt_latency_ms + llm_latency_ms + ttfa_ms
+
+            print(f"\n--- {turn_id} Latency Breakdown ---")
+            print(f"1. Endpointing Silence Delay:   {vad_delay_ms:>8.1f} ms")
+            print(f"2. Speech-to-Text (STT):        {stt_latency_ms:>8.1f} ms")
+            print(f"3. Language Model (LLM Total):  {llm_latency_ms:>8.1f} ms")
+            print(f"4. Text-to-Speech (TTFA):       {ttfa_ms:>8.1f} ms")
+            print(f"---------------------------------------------")
+            print(f"Total Time to Audible Speech:   {total_time_to_first_audio_ms:>8.1f} ms ({total_time_to_first_audio_ms/1000.0:.2f} s)")
+            print(f"{'='*59}")
 
         # Finalize and log structured telemetry record
         collector.set_transcripts(transcript, clean_reply)
@@ -266,21 +338,36 @@ class VoiceAgentCoordinator:
 
         # Timing validation: assert monotonic forward progression
         timestamps = record.timestamps_mono
-        ordered_events = [
-            EventName.SPEECH_START,
-            EventName.LAST_SPEECH_SAMPLE,
-            EventName.ENDPOINT_DECISION,
-            EventName.STT_START,
-            EventName.STT_END,
-            EventName.LLM_REQUEST_START,
-            EventName.LLM_FIRST_TOKEN,
-            EventName.LLM_STREAM_END,
-            EventName.TTS_REQUEST_START,
-            EventName.TTS_FIRST_CHUNK,
-            EventName.TTS_SYNTH_END,
-            EventName.PLAYBACK_ONSET,
-            EventName.PLAYBACK_FINISHED,
-        ]
+        if self.stream_tts:
+            # In streaming mode, playback onset can precede LLM stream completion
+            ordered_events = [
+                EventName.SPEECH_START,
+                EventName.LAST_SPEECH_SAMPLE,
+                EventName.ENDPOINT_DECISION,
+                EventName.STT_START,
+                EventName.STT_END,
+                EventName.LLM_REQUEST_START,
+                EventName.TTS_REQUEST_START,
+                EventName.TTS_FIRST_CHUNK,
+                EventName.PLAYBACK_ONSET,
+                EventName.PLAYBACK_FINISHED,
+            ]
+        else:
+            ordered_events = [
+                EventName.SPEECH_START,
+                EventName.LAST_SPEECH_SAMPLE,
+                EventName.ENDPOINT_DECISION,
+                EventName.STT_START,
+                EventName.STT_END,
+                EventName.LLM_REQUEST_START,
+                EventName.LLM_FIRST_TOKEN,
+                EventName.LLM_STREAM_END,
+                EventName.TTS_REQUEST_START,
+                EventName.TTS_FIRST_CHUNK,
+                EventName.TTS_SYNTH_END,
+                EventName.PLAYBACK_ONSET,
+                EventName.PLAYBACK_FINISHED,
+            ]
         present_events = [e for e in ordered_events if e in timestamps]
         is_strictly_ordered = all(
             timestamps[present_events[i]] <= timestamps[present_events[i + 1]]
@@ -342,6 +429,12 @@ def main() -> None:
         default=0.0,
         help="inject artificial queue delay in milliseconds to validate timing instrumentation",
     )
+    parser.add_argument(
+        "--stream-tts",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable overlapped streaming sentence-chunked TTS (default: True; pass --no-stream-tts for baseline sequential mode)",
+    )
     args = parser.parse_args()
 
     agent = VoiceAgentCoordinator(
@@ -349,6 +442,7 @@ def main() -> None:
         pre_roll_ms=args.pre_roll_ms,
         max_history_turns=args.max_history_turns,
         inject_delay_ms=args.inject_delay_ms,
+        stream_tts=args.stream_tts,
     )
     agent.loop()
 

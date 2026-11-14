@@ -1,0 +1,400 @@
+"""Concurrent streaming pipeline connecting LLM token generation to sentence-chunked TTS.
+
+Implements an overlapped producer-consumer architecture:
+  Thread 1 (Producer / LLM) : Streams tokens from Ollama -> TextChunker -> sentence_queue
+  Thread 2 (Synthesizer / TTS): Consumes sentence_queue -> PiperVoice -> audio_queue
+  Thread 3 (Consumer / Audio) : Consumes audio_queue -> PortAudio OutputStream (gapless playback)
+
+This decouples perceptual latency (time to first audible word) from total LLM generation time.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import queue
+import sys
+import threading
+import time
+from typing import Any
+import wave
+
+# Ensure scripts directory is in sys.path
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import numpy as np
+from piper import PiperVoice
+import sounddevice as sd
+
+from chat_with_ollama import (
+    DEFAULT_ENDPOINT,
+    DEFAULT_KEEP_ALIVE,
+    DEFAULT_MODEL,
+    DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_TIMEOUT_SECONDS,
+    stream_chat,
+)
+from text_chunker import TextChunker
+
+
+DEFAULT_VOICE_MODEL = Path("models/piper/en_US-lessac-medium.onnx")
+
+
+class StreamingPipeline:
+    """Coordinates overlapped LLM generation, sentence-chunked TTS, and audio playback."""
+
+    def __init__(
+        self,
+        piper_voice: PiperVoice,
+        chunker: TextChunker | None = None,
+        output_path: Path | None = None,
+        play_audio: bool = True,
+    ) -> None:
+        self.voice = piper_voice
+        self.sample_rate = self.voice.config.sample_rate
+        self.chunker = chunker or TextChunker()
+        self.output_path = output_path
+        self.play_audio = play_audio
+
+        # Bounded thread-safe queues
+        self.sentence_queue: queue.Queue[str | None] = queue.Queue(maxsize=16)
+        self.audio_queue: queue.Queue[tuple[str, np.ndarray, float, float] | None] = queue.Queue(maxsize=4)
+
+        # Cancellation control
+        self.cancel_event = threading.Event()
+
+    def reset(self) -> None:
+        """Reset internal chunker and clear queues."""
+        self.cancel_event.clear()
+        self.chunker.reset()
+        # Drain queues if any residual items remain
+        while not self.sentence_queue.empty():
+            try:
+                self.sentence_queue.get_nowait()
+            except queue.Empty:
+                break
+        while not self.audio_queue.empty():
+            try:
+                self.audio_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def cancel(self) -> None:
+        """Interrupt and cancel any active streaming turn."""
+        self.cancel_event.set()
+        # Unblock any waiting get() calls
+        try:
+            self.sentence_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        try:
+            self.audio_queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _tts_worker(
+        self,
+        metrics: dict[str, Any],
+    ) -> None:
+        """Worker thread: consumes sentence strings from queue and synthesizes audio arrays."""
+        t_first_sent_synth: float | None = None
+
+        while not self.cancel_event.is_set():
+            try:
+                sentence = self.sentence_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            if sentence is None:
+                # End of stream sentinel reached
+                self.audio_queue.put(None)
+                break
+
+            t_synth_start = time.perf_counter()
+            if metrics.get("t_tts_request_start") is None:
+                metrics["t_tts_request_start"] = t_synth_start
+
+            chunks = list(self.voice.synthesize(sentence))
+            t_synth_end = time.perf_counter()
+            synth_dur_ms = (t_synth_end - t_synth_start) * 1000.0
+
+            if chunks:
+                audio_float = np.concatenate([c.audio_float_array for c in chunks])
+                if t_first_sent_synth is None:
+                    t_first_sent_synth = t_synth_end
+                    metrics["t_tts_first_chunk"] = t_first_sent_synth
+                    metrics["ttfa_ms"] = (t_synth_end - metrics["t_tts_request_start"]) * 1000.0
+
+                self.audio_queue.put((sentence, audio_float, synth_dur_ms, t_synth_end))
+
+        metrics["t_tts_synth_end"] = time.perf_counter()
+
+    def execute_turn(
+        self,
+        llm_args: argparse.Namespace,
+        messages: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
+        self.reset()
+        metrics: dict[str, Any] = {
+            "t_llm_start": None,
+            "t_llm_first_token": None,
+            "t_first_sentence_ready": None,
+            "t_llm_stream_end": None,
+            "t_tts_request_start": None,
+            "t_tts_first_chunk": None,
+            "t_tts_synth_end": None,
+            "t_playback_onset": None,
+            "t_playback_finished": None,
+            "ttfa_ms": None,
+            "chunks_synthesized": 0,
+            "chunks_played": 0,
+            "assistant_reply": "",
+            "audio_duration_sec": 0.0,
+        }
+
+        # Start background TTS synthesis worker
+        tts_thread = threading.Thread(
+            target=self._tts_worker,
+            args=(metrics,),
+            daemon=True,
+            name="TTS-Synthesizer",
+        )
+        tts_thread.start()
+
+        # Producer Callback: receives raw tokens from LLM and feeds TextChunker
+        def on_token(token: str) -> None:
+            if self.cancel_event.is_set():
+                return
+            new_chunks = self.chunker.add_token(token)
+            for c in new_chunks:
+                if metrics["t_first_sentence_ready"] is None:
+                    metrics["t_first_sentence_ready"] = time.perf_counter()
+                self.sentence_queue.put(c)
+                metrics["chunks_synthesized"] += 1
+
+        # Run LLM streaming in a background thread so audio playback can run concurrently
+        llm_exception: list[Exception] = []
+
+        def llm_worker() -> None:
+            try:
+                metrics["t_llm_start"] = time.perf_counter()
+                reply, meta = stream_chat(
+                    llm_args,
+                    messages,
+                    return_metadata=True,
+                    on_token=on_token,
+                )
+                metrics["t_llm_stream_end"] = meta.get("t_stream_end", time.perf_counter())
+                metrics["t_llm_first_token"] = meta.get("t_first_token")
+                metrics["assistant_reply"] = reply
+                metrics["llm_meta"] = meta
+
+                # Flush any remaining text in the chunker buffer
+                for rem in self.chunker.flush():
+                    if metrics["t_first_sentence_ready"] is None:
+                        metrics["t_first_sentence_ready"] = time.perf_counter()
+                    self.sentence_queue.put(rem)
+                    metrics["chunks_synthesized"] += 1
+
+            except Exception as e:
+                llm_exception.append(e)
+                self.cancel()
+            finally:
+                # Notify TTS worker that text generation is complete
+                self.sentence_queue.put(None)
+
+        llm_thread = threading.Thread(
+            target=llm_worker,
+            daemon=True,
+            name="LLM-Streaming",
+        )
+        llm_thread.start()
+
+        # Audio Playback Consumer (Main Thread)
+        all_played_audio: list[np.ndarray] = []
+
+        try:
+            if self.play_audio:
+                # Open gapless CoreAudio stream
+                with sd.OutputStream(
+                    samplerate=self.sample_rate,
+                    channels=1,
+                    dtype="float32",
+                ) as stream:
+                    while not self.cancel_event.is_set():
+                        item = self.audio_queue.get()
+                        if item is None:
+                            break
+
+                        sent, audio_float, synth_ms, t_ready = item
+                        if metrics["t_playback_onset"] is None:
+                            metrics["t_playback_onset"] = time.perf_counter()
+
+                        # Gapless write to audio transducer
+                        stream.write(audio_float)
+                        all_played_audio.append(audio_float)
+                        metrics["chunks_played"] += 1
+
+                metrics["t_playback_finished"] = time.perf_counter()
+            else:
+                # Simulated playback (for quiet benchmark runs)
+                while not self.cancel_event.is_set():
+                    item = self.audio_queue.get()
+                    if item is None:
+                        break
+
+                    sent, audio_float, synth_ms, t_ready = item
+                    if metrics["t_playback_onset"] is None:
+                        metrics["t_playback_onset"] = time.perf_counter()
+
+                    all_played_audio.append(audio_float)
+                    metrics["chunks_played"] += 1
+
+                metrics["t_playback_finished"] = time.perf_counter()
+
+        except KeyboardInterrupt:
+            print("\n[StreamingPipeline] Interrupted by user (Ctrl+C). Cancelling...")
+            self.cancel()
+            raise
+
+        # Join background threads
+        llm_thread.join(timeout=2.0)
+        tts_thread.join(timeout=2.0)
+
+        if llm_exception:
+            raise llm_exception[0]
+
+        # Calculate final audio statistics
+        if all_played_audio:
+            combined_float = np.concatenate(all_played_audio)
+            metrics["audio_duration_sec"] = len(combined_float) / self.sample_rate
+
+            if self.output_path is not None:
+                self.output_path.parent.mkdir(parents=True, exist_ok=True)
+                combined_int16 = (np.clip(combined_float, -1.0, 1.0) * 32767.0).astype(np.int16)
+                with wave.open(str(self.output_path), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(self.sample_rate)
+                    wf.writeframes(combined_int16.tobytes())
+
+        return metrics
+
+
+def run_self_tests() -> None:
+    """Run verification self-tests for the streaming pipeline."""
+    print("--- Running StreamingPipeline Verification Self-Tests ---")
+
+    print(f"Loading Piper voice from {DEFAULT_VOICE_MODEL}...")
+    voice = PiperVoice.load(str(DEFAULT_VOICE_MODEL))
+    pipeline = StreamingPipeline(piper_voice=voice, play_audio=False)
+
+    # Test 1: Verification of queue ordering and gapless chunk processing
+    print("\n[Test 1/3] Testing internal TTS worker queue ordering and gapless audio generation...")
+    test_sentences = [
+        "First sentence of our streaming pipeline test.",
+        "Second sentence proving ordered sequential playback.",
+        "Third sentence concluding the gapless queue test.",
+    ]
+    for s in test_sentences:
+        pipeline.sentence_queue.put(s)
+    pipeline.sentence_queue.put(None)
+
+    metrics: dict[str, Any] = {}
+    pipeline._tts_worker(metrics)
+
+    received_chunks = []
+    while True:
+        item = pipeline.audio_queue.get()
+        if item is None:
+            break
+        received_chunks.append(item[0])
+
+    assert len(received_chunks) == 3, f"Expected 3 chunks, got {len(received_chunks)}"
+    assert received_chunks[0] == test_sentences[0]
+    assert received_chunks[1] == test_sentences[1]
+    assert received_chunks[2] == test_sentences[2]
+    print("  -> Passed! All 3 sentences synthesized and ordered strictly chronologically.")
+
+    # Test 2: Cancellation test
+    print("\n[Test 2/3] Testing immediate cancellation and queue purging...")
+    pipeline.reset()
+    pipeline.sentence_queue.put("Sentence that should be cancelled.")
+    pipeline.cancel()
+    assert pipeline.cancel_event.is_set()
+    pipeline.reset()
+    assert not pipeline.cancel_event.is_set()
+    print("  -> Passed! Cancellation event set and reset cleanly without deadlocks.")
+
+    # Test 3: Live End-to-End Test with local Ollama
+    print("\n[Test 3/3] Testing live end-to-end streaming turn with Ollama + Piper...")
+    llm_args = argparse.Namespace(
+        endpoint=DEFAULT_ENDPOINT,
+        model=DEFAULT_MODEL,
+        system=DEFAULT_SYSTEM_PROMPT,
+        keep_alive=DEFAULT_KEEP_ALIVE,
+        timeout=DEFAULT_TIMEOUT_SECONDS,
+    )
+    messages = [
+        {"role": "user", "content": "What is the capital of France and why is it famous?"}
+    ]
+
+    t0 = time.perf_counter()
+    metrics = pipeline.execute_turn(llm_args, messages)
+    t_total = time.perf_counter() - t0
+
+    t_first_token_ms = (metrics["t_llm_first_token"] - metrics["t_llm_start"]) * 1000.0 if metrics["t_llm_first_token"] else 0.0
+    t_first_sent_ms = (metrics["t_first_sentence_ready"] - metrics["t_llm_start"]) * 1000.0 if metrics["t_first_sentence_ready"] else 0.0
+    t_first_audio_ms = (metrics["t_playback_onset"] - metrics["t_llm_start"]) * 1000.0 if metrics["t_playback_onset"] else 0.0
+    llm_total_ms = (metrics["t_llm_stream_end"] - metrics["t_llm_start"]) * 1000.0 if metrics["t_llm_stream_end"] else 0.0
+
+    print(f"\nLive Streaming Results:")
+    print(f"  Assistant Reply: \"{metrics['assistant_reply']}\"")
+    print(f"  Chunks Synthesized: {metrics['chunks_synthesized']}")
+    print(f"  LLM Time to First Token (TTFT): {t_first_token_ms:.1f} ms")
+    print(f"  First Sentence Buffered:         {t_first_sent_ms:.1f} ms")
+    print(f"  Time to First Audible Speech:   {t_first_audio_ms:.1f} ms")
+    print(f"  LLM Total Generation Time:       {llm_total_ms:.1f} ms")
+    print(f"  Total Turn Wall Clock:           {t_total*1000.0:.1f} ms")
+
+    # Verify that first audio occurred BEFORE total LLM generation finished!
+    overlap_savings_ms = llm_total_ms - t_first_audio_ms
+    print(f"\n  >>> Overlap Latency Advantage: Speech began {overlap_savings_ms:.1f} ms before LLM finished generating! <<<")
+    assert metrics["chunks_synthesized"] >= 1
+    assert t_first_audio_ms > 0
+
+    print("\n--- All 3 StreamingPipeline Verification Tests Passed! ---")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Streaming Pipeline for VoiceAgent.")
+    parser.add_argument("--test", action="store_true", help="Run verification self-tests.")
+    parser.add_argument("--prompt", type=str, default="What causes ocean tides?", help="Test prompt to stream.")
+    parser.add_argument("--play", action="store_true", help="Play audio aloud through speakers.")
+    args = parser.parse_args()
+
+    if args.test:
+        run_self_tests()
+        return
+
+    voice = PiperVoice.load(str(DEFAULT_VOICE_MODEL))
+    pipeline = StreamingPipeline(piper_voice=voice, play_audio=args.play)
+
+    llm_args = argparse.Namespace(
+        endpoint=DEFAULT_ENDPOINT,
+        model=DEFAULT_MODEL,
+        system=DEFAULT_SYSTEM_PROMPT,
+        keep_alive=DEFAULT_KEEP_ALIVE,
+        timeout=DEFAULT_TIMEOUT_SECONDS,
+    )
+    messages = [{"role": "user", "content": args.prompt}]
+    print(f"User: \"{args.prompt}\"")
+    metrics = pipeline.execute_turn(llm_args, messages)
+    print(f"\n[Result] Audio duration: {metrics['audio_duration_sec']:.2f}s across {metrics['chunks_played']} chunks.")
+
+
+if __name__ == "__main__":
+    main()

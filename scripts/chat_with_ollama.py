@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 import time
-from typing import Any, Literal, overload
+from typing import Any, Callable, Literal, overload
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -91,6 +91,7 @@ def stream_chat(
     args: argparse.Namespace,
     messages: list[dict[str, str]],
     return_metadata: Literal[False] = False,
+    on_token: Callable[[str], None] | None = None,
 ) -> str: ...
 
 
@@ -99,6 +100,7 @@ def stream_chat(
     args: argparse.Namespace,
     messages: list[dict[str, str]],
     return_metadata: Literal[True],
+    on_token: Callable[[str], None] | None = None,
 ) -> tuple[str, dict[str, Any]]: ...
 
 
@@ -106,6 +108,7 @@ def stream_chat(
     args: argparse.Namespace,
     messages: list[dict[str, str]],
     return_metadata: bool = False,
+    on_token: Callable[[str], None] | None = None,
 ) -> str | tuple[str, dict[str, Any]]:
     """Print one assistant reply as chunks arrive and return its full text (and optional metadata)."""
     request = Request(
@@ -153,6 +156,8 @@ def stream_chat(
                     first_text_seconds = time.perf_counter() - request_started
                 text_parts.append(content)
                 print(content, end="", flush=True)
+                if on_token is not None:
+                    on_token(content)
 
             if chunk.get("done") is True:
                 final_chunk = chunk

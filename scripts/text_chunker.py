@@ -1,0 +1,301 @@
+"""Streaming sentence and phrase boundary chunker for real-time TTS pipelining.
+
+Accumulates streamed LLM tokens into complete, natural speakable chunks.
+- Prevents premature splits on titles/abbreviations (e.g. Dr., Mr., vs.) and decimal numbers (e.g. 3.14).
+- Respects acronyms (e.g. U.S., A.I.) while detecting true sentence ends when followed by capitalized words.
+- Falls back to clause or word boundaries for long sentences to prevent audio playback stalls.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+# Ensure scripts directory is in sys.path
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from synthesize_speech import sanitize_text_for_tts
+
+# Titles and honorifics that NEVER end a sentence, even when followed by a capital letter
+HONORIFIC_TITLES = {
+    "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "gen", "col",
+    "capt", "sgt", "lt", "dept", "univ", "st", "vs",
+}
+
+# Regex to detect acronyms like U.S., U.K., A.I., e.g., i.e.
+ACRONYM_PATTERN = re.compile(r"^(?:[A-Za-z]\.){2,}$")
+
+# Abbreviations that can end a sentence IF followed by an uppercase letter
+TERMINAL_ABBREVIATIONS = {
+    "am", "pm", "etc", "inc", "ltd", "corp", "approx", "est",
+}
+
+
+def is_sentence_boundary(word_with_dot: str, following_char: str, is_final: bool) -> bool:
+    """Determine whether a period at the end of word_with_dot is a true sentence boundary."""
+    if is_final and not following_char:
+        return True
+
+    clean = word_with_dot.lower().replace(".", "")
+
+    # 1. Honorific titles are never sentence boundaries
+    if clean in HONORIFIC_TITLES:
+        return False
+
+    # 2. Single-letter initials (like "J. Smith" or "W. Bush") are not sentence boundaries
+    if len(clean) == 1 and clean.isalpha():
+        return False
+
+    # 3. Numbers with decimals (e.g. 3.14, $5.50)
+    if re.match(r"^\$?\d+(?:\.\d+)?$", word_with_dot):
+        return False
+
+    # 4. Acronyms (e.g. U.S., e.g.) or abbreviations like etc., pm, am:
+    if ACRONYM_PATTERN.match(word_with_dot) or clean in TERMINAL_ABBREVIATIONS:
+        return following_char.isupper() if following_char else is_final
+
+    # 5. Standard word ending in period
+    if following_char:
+        return following_char.isupper() or following_char in "\"'\n("
+
+    return is_final
+
+
+class TextChunker:
+    """Accumulates streaming tokens and yields speakable phrases and sentences."""
+
+    def __init__(
+        self,
+        min_words_clause: int = 10,
+        max_words_force_split: int = 22,
+        sanitize: bool = True,
+    ) -> None:
+        self.min_words_clause = min_words_clause
+        self.max_words_force_split = max_words_force_split
+        self.sanitize = sanitize
+        self.buffer: str = ""
+
+    def reset(self) -> None:
+        """Clear the internal accumulator."""
+        self.buffer = ""
+
+    def add_token(self, token: str) -> list[str]:
+        """Add a streaming token to the accumulator and return any completed chunks."""
+        self.buffer += token
+        return self._extract_chunks(is_final=False)
+
+    def flush(self) -> list[str]:
+        """Flush any remaining text in the buffer as the final chunk upon stream completion."""
+        chunks = self._extract_chunks(is_final=True)
+        remainder = self.buffer.strip()
+        if remainder:
+            cleaned = sanitize_text_for_tts(remainder) if self.sanitize else remainder
+            if cleaned:
+                chunks.append(cleaned)
+            self.buffer = ""
+        return chunks
+
+    def _extract_chunks(self, is_final: bool) -> list[str]:
+        chunks: list[str] = []
+        while True:
+            split_idx = self._find_split_point(self.buffer, is_final=is_final)
+            if split_idx is None:
+                break
+            raw_chunk = self.buffer[:split_idx].strip()
+            self.buffer = self.buffer[split_idx:].lstrip()
+
+            cleaned = sanitize_text_for_tts(raw_chunk) if self.sanitize else raw_chunk
+            if cleaned:
+                chunks.append(cleaned)
+        return chunks
+
+    def _find_split_point(self, text: str, is_final: bool) -> int | None:
+        """Find the earliest safe split boundary in the given text buffer."""
+        if not text.strip():
+            return None
+
+        # Rule 1: Explicit newlines always mark phrase/paragraph boundaries
+        nl_pos = text.find("\n")
+        if nl_pos != -1:
+            return nl_pos + 1
+
+        # Rule 2: Terminal punctuation (. ? !)
+        for match in re.finditer(r"([.?!])(\s*|$)", text):
+            punc = match.group(1)
+            pos = match.end(1)
+            after = text[pos:].lstrip()
+            following_char = after[0] if after else ""
+
+            # If there is no following character and the stream is not finished,
+            # wait for the next token to ensure we don't prematurely split an abbreviation.
+            if not following_char and not is_final:
+                continue
+
+            # '?' and '!' are unambiguous sentence boundaries
+            if punc in ("?", "!"):
+                return pos
+
+            # For '.', inspect the preceding word
+            prefix = text[:pos]
+            last_word = prefix.split()[-1] if prefix.split() else ""
+            if is_sentence_boundary(last_word, following_char, is_final):
+                return pos
+
+        # Rule 3: Secondary clause boundaries for long sentences (comma, semicolon, colon, dash)
+        words = text.split()
+        if len(words) >= self.min_words_clause:
+            for match in re.finditer(r"([,;:\u2014]|\s-\s)(\s*|$)", text):
+                pos = match.end(1)
+                clause_words = text[:pos].split()
+                # Ensure the preceding clause has enough substantive words (>= 6 words)
+                if len(clause_words) >= 6:
+                    after = text[pos:].lstrip()
+                    if after or is_final:
+                        return pos
+
+        # Rule 4: Run-on safety split if sentence exceeds max_words_force_split without punctuation
+        if len(words) >= self.max_words_force_split:
+            target_words = words[:self.min_words_clause]
+            pattern = r"^\s*" + r"\s+".join(re.escape(w) for w in target_words)
+            m = re.match(pattern, text)
+            if m:
+                return m.end()
+
+        return None
+
+
+def run_self_tests() -> None:
+    """Run thorough unit tests validating chunking, abbreviations, numbers, and fallbacks."""
+    print("--- Running TextChunker Unit Tests ---")
+    chunker = TextChunker()
+
+    # Test 1: Standard multi-sentence input
+    s1 = "Water boils at 100 degrees Celsius. Steam expands rapidly! Does that make sense?"
+    chunks = []
+    for char in s1:
+        chunks.extend(chunker.add_token(char))
+    chunks.extend(chunker.flush())
+    assert len(chunks) == 3, f"Test 1 failed: expected 3 chunks, got {len(chunks)}: {chunks}"
+    assert chunks[0] == "Water boils at 100 degrees Celsius."
+    assert chunks[1] == "Steam expands rapidly!"
+    assert chunks[2] == "Does that make sense?"
+    print("  [Pass 1/8] Standard multi-sentence splitting (. ? !)")
+
+    # Test 2: Titles and honorifics (Dr., Mr., Prof.)
+    chunker.reset()
+    s2 = "Dr. Smith and Mr. Jones met Prof. Higgins at the clinic."
+    chunks = []
+    for tok in s2.split(" "):
+        chunks.extend(chunker.add_token(tok + " "))
+    chunks.extend(chunker.flush())
+    assert len(chunks) == 1, f"Test 2 failed: expected 1 chunk, got {len(chunks)}: {chunks}"
+    assert "Dr. Smith" in chunks[0]
+    print("  [Pass 2/8] Honorific titles preserved without premature splitting (Dr., Mr., Prof.)")
+
+    # Test 3: Acronyms and decimals (U.S., 3.14, $10.50)
+    chunker.reset()
+    s3 = "The U.S. rocket cost $3.14 million. The launch succeeded."
+    chunks = []
+    for tok in s3.split(" "):
+        chunks.extend(chunker.add_token(tok + " "))
+    chunks.extend(chunker.flush())
+    assert len(chunks) == 2, f"Test 3 failed: expected 2 chunks, got {len(chunks)}: {chunks}"
+    assert chunks[0] == "The U.S. rocket cost $3.14 million."
+    assert chunks[1] == "The launch succeeded."
+    print("  [Pass 3/8] Acronyms and decimal numbers handled correctly (U.S., $3.14)")
+
+    # Test 4: Terminal abbreviations followed by uppercase (PM., etc.)
+    chunker.reset()
+    s4 = "The train arrives at 4 PM. We will depart immediately."
+    chunks = []
+    for tok in s4.split(" "):
+        chunks.extend(chunker.add_token(tok + " "))
+    chunks.extend(chunker.flush())
+    assert len(chunks) == 2, f"Test 4 failed: expected 2 chunks, got {len(chunks)}: {chunks}"
+    assert chunks[0] == "The train arrives at 4 PM."
+    assert chunks[1] == "We will depart immediately."
+    print("  [Pass 4/8] Terminal abbreviations (PM., etc.) split when ending a sentence")
+
+    # Test 5: Clause fallback on long sentences with commas
+    chunker.reset()
+    s5 = (
+        "Speech recognition converts audio into text, "
+        "while speech synthesis converts text back into spoken sound, "
+        "enabling voice assistants to communicate naturally."
+    )
+    chunks = []
+    for tok in s5.split(" "):
+        chunks.extend(chunker.add_token(tok + " "))
+    chunks.extend(chunker.flush())
+    assert len(chunks) >= 2, f"Test 5 failed: expected >= 2 chunks, got {len(chunks)}: {chunks}"
+    print(f"  [Pass 5/8] Long sentence clause fallback ({len(chunks)} clauses yielded)")
+
+    # Test 6: Run-on sentence without any punctuation
+    chunker.reset()
+    s6 = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two twenty-three twenty-four"
+    chunks = []
+    for tok in s6.split(" "):
+        chunks.extend(chunker.add_token(tok + " "))
+    chunks.extend(chunker.flush())
+    assert len(chunks) >= 2, f"Test 6 failed: expected force split, got {len(chunks)}: {chunks}"
+    print(f"  [Pass 6/8] Run-on sentence force-split safety ({len(chunks)} chunks yielded)")
+
+    # Test 7: Sanitization (emojis and markdown stripped)
+    chunker.reset()
+    s7 = "Hello **world**! 😊 How are you?"
+    chunks = []
+    for tok in s7.split(" "):
+        chunks.extend(chunker.add_token(tok + " "))
+    chunks.extend(chunker.flush())
+    assert len(chunks) == 2
+    assert "😊" not in chunks[0]
+    assert "**" not in chunks[0]
+    assert chunks[0] == "Hello world!"
+    print("  [Pass 7/8] Integrated text sanitization (emojis and markdown removed)")
+
+    # Test 8: Partial buffer flush and clean reset
+    chunker.reset()
+    chunker.add_token("An unfinished sentence without dot")
+    assert len(chunker.buffer) > 0
+    flushed = chunker.flush()
+    assert len(flushed) == 1
+    assert flushed[0] == "An unfinished sentence without dot"
+    assert len(chunker.buffer) == 0
+    chunker.reset()
+    assert len(chunker.buffer) == 0
+    print("  [Pass 8/8] Partial buffer flush and clean reset verified")
+
+    print("\n--- All 8 TextChunker Unit Tests Passed Successfully! ---")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Streaming Text Chunker for TTS Pipelining.")
+    parser.add_argument("--test", action="store_true", help="Run comprehensive unit tests.")
+    args = parser.parse_args()
+
+    if args.test:
+        run_self_tests()
+        return
+
+    # Interactive simulation from stdin
+    print("Enter text to simulate streaming chunk extraction (Ctrl+D to finish):")
+    chunker = TextChunker()
+    try:
+        for line in sys.stdin:
+            for word in line.split(" "):
+                chunks = chunker.add_token(word + " ")
+                for c in chunks:
+                    print(f"  -> [Chunk]: \"{c}\"")
+        for c in chunker.flush():
+            print(f"  -> [Final Chunk]: \"{c}\"")
+    except KeyboardInterrupt:
+        print("\nExiting.")
+
+
+if __name__ == "__main__":
+    main()
