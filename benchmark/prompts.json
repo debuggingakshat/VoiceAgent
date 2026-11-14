@@ -1,0 +1,188 @@
+[
+  {
+    "id": 1,
+    "name": "01_hello",
+    "category": "A_short_snappy",
+    "prompt_text": "Hello.",
+    "reset_history_before": true,
+    "description": "Single-word greeting to measure cold-start latency and pipeline startup floor.",
+    "expected_behavior": "Cold start; Ollama model load overhead expected on first run."
+  },
+  {
+    "id": 2,
+    "name": "02_time_query",
+    "category": "A_short_snappy",
+    "prompt_text": "What time is it?",
+    "reset_history_before": true,
+    "description": "Short 4-word functional command.",
+    "expected_behavior": "Warm pipeline; minimal STT and rapid TTFT response."
+  },
+  {
+    "id": 3,
+    "name": "03_thank_you",
+    "category": "A_short_snappy",
+    "prompt_text": "Thank you.",
+    "reset_history_before": true,
+    "description": "Short conversational closing.",
+    "expected_behavior": "Fast polite response."
+  },
+  {
+    "id": 4,
+    "name": "04_ocean_tides",
+    "category": "B_medium_info",
+    "prompt_text": "What causes ocean tides?",
+    "reset_history_before": true,
+    "description": "Standard scientific factual inquiry.",
+    "expected_behavior": "Concise factual answer explaining gravitational pull."
+  },
+  {
+    "id": 5,
+    "name": "05_moon_distance",
+    "category": "B_medium_info",
+    "prompt_text": "How far is the Moon from Earth?",
+    "reset_history_before": true,
+    "description": "Numerical distance retrieval query.",
+    "expected_behavior": "Prompt response providing distance in kilometers or miles."
+  },
+  {
+    "id": 6,
+    "name": "06_bread_ingredients",
+    "category": "B_medium_info",
+    "prompt_text": "What ingredients are needed to make bread?",
+    "reset_history_before": true,
+    "description": "List-oriented everyday query.",
+    "expected_behavior": "Single sentence summarizing flour, water, yeast, and salt."
+  },
+  {
+    "id": 7,
+    "name": "07_autumn_leaves",
+    "category": "B_medium_info",
+    "prompt_text": "Why do leaves change color in the autumn?",
+    "reset_history_before": true,
+    "description": "Biological explanation query.",
+    "expected_behavior": "Explanation of chlorophyll breakdown."
+  },
+  {
+    "id": 8,
+    "name": "08_train_velocities",
+    "category": "C_long_complex",
+    "prompt_text": "If a train leaves Chicago at sixty miles per hour heading east and another leaves New York at eighty miles per hour heading west, how do their speeds add up?",
+    "reset_history_before": true,
+    "description": "Word problem with multiple numerical clauses and geographic names.",
+    "expected_behavior": "Longer STT decode time; tests relative velocity reasoning."
+  },
+  {
+    "id": 9,
+    "name": "09_physics_comparison",
+    "category": "C_long_complex",
+    "prompt_text": "Can you explain the main differences between classical mechanics and quantum mechanics in terms of predictability?",
+    "reset_history_before": true,
+    "description": "High-complexity philosophical and scientific contrast query.",
+    "expected_behavior": "Tests LLM depth and checks if response stays concise under prompt constraints."
+  },
+  {
+    "id": 10,
+    "name": "10_compiler_pipeline",
+    "category": "C_long_complex",
+    "prompt_text": "What are the key steps involved when a computer compiles source code into machine-executable binary instructions?",
+    "reset_history_before": true,
+    "description": "Multi-stage technical explanation query.",
+    "expected_behavior": "Tests STT accuracy on software terminology and synthesis duration for multi-phase summary."
+  },
+  {
+    "id": 11,
+    "name": "11_pause_500ms_weather",
+    "category": "D_pause_stress",
+    "prompt_text": "I want to know what the weather is tomorrow.",
+    "pause_parts": ["I want to know", "what the weather is tomorrow."],
+    "pause_ms": 500,
+    "reset_history_before": true,
+    "description": "Human intra-sentence breath hesitation with 500 ms pause.",
+    "expected_behavior": "VAD should survive: 500 ms pause is below the 800 ms silence cutoff."
+  },
+  {
+    "id": 12,
+    "name": "12_pause_750ms_telephone",
+    "category": "D_pause_stress",
+    "prompt_text": "Could you tell me who invented the telephone?",
+    "pause_parts": ["Could you tell me", "who invented the telephone?"],
+    "pause_ms": 750,
+    "reset_history_before": true,
+    "description": "Critical threshold pause with 750 ms silence (near 800 ms cutoff boundary).",
+    "expected_behavior": "Stress test: verifies whether VAD bridge window survives close to the edge."
+  },
+  {
+    "id": 13,
+    "name": "13_pause_1000ms_airplane",
+    "category": "D_pause_stress",
+    "prompt_text": "Can you explain how airplanes stay in the air?",
+    "pause_parts": ["Can you explain", "how airplanes stay in the air?"],
+    "pause_ms": 1000,
+    "reset_history_before": true,
+    "description": "Deliberate boundary breach with 1000 ms pause exceeding 800 ms cutoff.",
+    "expected_behavior": "Intentional failure test: VAD is expected to cut off prematurely after 'Can you explain'."
+  },
+  {
+    "id": 14,
+    "name": "14_context_turn1_jupiter",
+    "category": "E_multi_turn",
+    "prompt_text": "Tell me about the planet Jupiter.",
+    "reset_history_before": true,
+    "description": "Multi-turn sequence Turn 1: Establishes base entity context.",
+    "expected_behavior": "Cold topic establishment; seeds conversation history."
+  },
+  {
+    "id": 15,
+    "name": "15_context_turn2_moons",
+    "category": "E_multi_turn",
+    "prompt_text": "How many moons does it have?",
+    "reset_history_before": false,
+    "description": "Multi-turn sequence Turn 2: Pronominal reference ('it') requiring Turn 1 memory.",
+    "expected_behavior": "Must correctly answer about Jupiter's moons without asking for entity clarification."
+  },
+  {
+    "id": 16,
+    "name": "16_context_turn3_largest_moon",
+    "category": "E_multi_turn",
+    "prompt_text": "Which of those moons is the largest?",
+    "reset_history_before": false,
+    "description": "Multi-turn sequence Turn 3: Chained reference ('those moons') requiring Turns 1 and 2 memory.",
+    "expected_behavior": "Must identify Ganymede; tests multi-turn KV cache reuse and latency."
+  },
+  {
+    "id": 17,
+    "name": "17_homophone_light_flight",
+    "category": "F_acoustic_challenge",
+    "prompt_text": "The flight was at eight at night, not the light.",
+    "reset_history_before": true,
+    "description": "Acoustic homophone discrimination test ('flight' vs 'light' vs 'night').",
+    "expected_behavior": "Tests Whisper phonetic boundary decoding."
+  },
+  {
+    "id": 18,
+    "name": "18_digits_serial_number",
+    "category": "F_acoustic_challenge",
+    "prompt_text": "My serial number is four nine two seven three zero.",
+    "reset_history_before": true,
+    "description": "Spoken discrete digit sequence.",
+    "expected_behavior": "Tests digit transcription and concise confirmation."
+  },
+  {
+    "id": 19,
+    "name": "19_rare_words_mitochondrial",
+    "category": "F_acoustic_challenge",
+    "prompt_text": "Can you explain mitochondrial DNA replication?",
+    "reset_history_before": true,
+    "description": "Specialized multi-syllabic biological vocabulary.",
+    "expected_behavior": "Tests STT vocabulary coverage and pronunciation synthesis."
+  },
+  {
+    "id": 20,
+    "name": "20_driving_hail_precautions",
+    "category": "F_acoustic_challenge",
+    "prompt_text": "Are there any precautions for driving in heavy hail?",
+    "reset_history_before": true,
+    "description": "Situational safety query with compound nouns.",
+    "expected_behavior": "Actionable safety advice under concise spoken constraints."
+  }
+]
