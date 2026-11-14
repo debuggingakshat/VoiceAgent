@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import sys
 import time
 import wave
@@ -14,6 +15,19 @@ from piper.voice import PiperVoice
 
 
 DEFAULT_MODEL_PATH = Path("models/piper/en_US-lessac-medium.onnx")
+
+
+def sanitize_text_for_tts(text: str) -> str:
+    """Strip emojis, markdown formatting, and redundant whitespace before TTS synthesis."""
+    # Remove emojis and miscellaneous pictographs/symbols
+    emoji_pattern = re.compile(
+        r"[\U00010000-\U0010ffff]|[\u2600-\u27bf]|[\ufe00-\ufe0f]|[\u200d]"
+    )
+    cleaned = emoji_pattern.sub("", text)
+    # Strip markdown symbols (*, _, ~, #, `)
+    cleaned = re.sub(r"[*_~#`]", "", cleaned)
+    # Collapse multiple whitespace and newlines into single spaces
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def save_pcm16_wav(path: Path, pcm_bytes: bytes, sample_rate: int, channels: int = 1) -> None:
@@ -33,9 +47,9 @@ def synthesize_and_play(
     play_audio: bool = True,
 ) -> dict[str, float]:
     """Synthesize text into speech chunks, optionally play and save, and return timing metrics."""
-    cleaned_text = text.strip()
+    cleaned_text = sanitize_text_for_tts(text)
     if not cleaned_text:
-        print("Empty text provided; skipping synthesis.")
+        print("Empty text provided (or text contained only emojis); skipping synthesis.")
         return {}
 
     t_synth_start = time.perf_counter()

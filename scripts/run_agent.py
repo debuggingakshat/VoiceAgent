@@ -32,7 +32,11 @@ from detect_speech import (
     SileroVAD,
     listen_and_endpoint,
 )
-from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL, synthesize_and_play
+from synthesize_speech import (
+    DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
+    sanitize_text_for_tts,
+    synthesize_and_play,
+)
 from transcribe_audio import transcribe
 
 
@@ -163,10 +167,15 @@ class VoiceAgentCoordinator:
         # ----------------------------------------------------
         # STATE 4: SYNTHESIZING & PLAYING (Piper TTS + sounddevice)
         # ----------------------------------------------------
+        clean_reply = sanitize_text_for_tts(assistant_reply)
+        if not clean_reply:
+            print("[TTS] Reply contained only emojis/symbols; skipping synthesis.")
+            return True
+
         print("[State: SYNTHESIZING & PLAYING] Vocalizing answer through headphones...")
         tts_metrics = synthesize_and_play(
             voice=self.piper_voice,
-            text=assistant_reply,
+            text=clean_reply,
             output_path=Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav"),
             play_audio=True,
         )
@@ -177,7 +186,7 @@ class VoiceAgentCoordinator:
         # Update bounded in-memory conversation history
         self.history.extend([
             {"role": "user", "content": transcript},
-            {"role": "assistant", "content": assistant_reply},
+            {"role": "assistant", "content": clean_reply},
         ])
         self.history = self.history[-(self.max_history_turns * 2):]
 
