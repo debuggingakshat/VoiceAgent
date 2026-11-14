@@ -1,0 +1,309 @@
+"""Voice Activity Detection and turn endpointing using Silero VAD (ONNX)."""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from pathlib import Path
+import sys
+import time
+import wave
+
+import numpy as np
+import onnxruntime as ort
+import sounddevice as sd
+
+from play_audio import load_pcm16_wav
+
+
+DEFAULT_VAD_MODEL = Path("models/vad/silero_vad.onnx")
+SAMPLE_RATE = 16_000
+FRAME_SIZE = 512  # 32 ms at 16 kHz
+CONTEXT_SIZE = 64  # Silero VAD v5 context prepending
+
+
+class SileroVAD:
+    """Lightweight wrapper for Silero VAD v5 ONNX model using NumPy and onnxruntime."""
+
+    def __init__(self, model_path: Path = DEFAULT_VAD_MODEL) -> None:
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Silero VAD model not found at: {model_path}")
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        self.session = ort.InferenceSession(str(model_path), sess_options=opts)
+        self.sr_tensor = np.array(SAMPLE_RATE, dtype=np.int64)
+        self.state = np.zeros((2, 1, 128), dtype=np.float32)
+        self.context = np.zeros((1, CONTEXT_SIZE), dtype=np.float32)
+
+    def reset(self) -> None:
+        """Reset internal recurrent states and context."""
+        self.state.fill(0)
+        self.context.fill(0)
+
+    def step(self, chunk: np.ndarray) -> float:
+        """Process one 512-sample (32 ms) mono float32 frame and return speech probability."""
+        if chunk.ndim == 1:
+            chunk = chunk.reshape(1, -1)
+        if chunk.shape[1] != FRAME_SIZE:
+            raise ValueError(f"Expected frame of {FRAME_SIZE} samples, received {chunk.shape[1]}")
+
+        # Prepend previous 64-sample context as expected by Silero v5
+        x = np.concatenate([self.context, chunk.astype(np.float32)], axis=1)
+        out, self.state = self.session.run(
+            None,
+            {"input": x, "state": self.state, "sr": self.sr_tensor},
+        )
+        self.context = x[:, -CONTEXT_SIZE:]
+        return float(out[0][0])
+
+
+def analyze_file(file_path: Path, vad: SileroVAD, threshold: float = 0.5) -> None:
+    """Analyze speech activity across a recorded WAV file and display an ASCII timeline."""
+    samples, sr = load_pcm16_wav(file_path)
+    if sr != SAMPLE_RATE:
+        print(f"Warning: File sample rate is {sr} Hz. Silero VAD requires 16000 Hz.")
+        return
+
+    flat_samples = samples.flatten()
+    vad.reset()
+
+    probs: list[float] = []
+    chunk_count = len(flat_samples) // FRAME_SIZE
+
+    for i in range(chunk_count):
+        chunk = flat_samples[i * FRAME_SIZE : (i + 1) * FRAME_SIZE]
+        prob = vad.step(chunk)
+        probs.append(prob)
+
+    speech_frames = sum(p >= threshold for p in probs)
+    total_sec = len(flat_samples) / SAMPLE_RATE
+    speech_sec = speech_frames * (FRAME_SIZE / SAMPLE_RATE)
+
+    print(f"\n--- VAD File Analysis: {file_path.name} ---")
+    print(f"Total duration: {total_sec:.2f} s ({len(probs)} 32-ms frames)")
+    print(f"Speech detected: {speech_sec:.2f} s ({speech_frames}/{len(probs)} frames, {speech_frames/len(probs)*100:.1f}%)")
+    print(f"Max speech probability: {max(probs):.4f}")
+    print(f"Min speech probability: {min(probs):.4f}")
+
+    # Generate an ASCII timeline: '#' = speech, '.' = silence
+    # Aggregate into blocks of ~200 ms (6 frames)
+    block_size = 6
+    timeline = ""
+    for b in range(0, len(probs), block_size):
+        block = probs[b : b + block_size]
+        avg_p = sum(block) / len(block)
+        timeline += "#" if avg_p >= threshold else "."
+
+    print(f"\nTimeline (each character ~192 ms, '#' = speech, '.' = silence):")
+    print(f"[{timeline}]")
+
+
+def listen_and_endpoint(
+    vad: SileroVAD,
+    output_path: Path | None = None,
+    threshold: float = 0.5,
+    silence_threshold_ms: float = 500.0,
+    pre_roll_ms: float = 300.0,
+    min_speech_ms: float = 250.0,
+    max_turn_sec: float = 15.0,
+    listen_timeout_sec: float = 30.0,
+    input_device: str | int | None = None,
+) -> tuple[np.ndarray, dict[str, float]] | None:
+    """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
+    pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
+    silence_frames_needed = int(silence_threshold_ms / 32.0)
+    min_speech_frames = int(min_speech_ms / 32.0)
+    max_speech_frames = int(max_turn_sec * (SAMPLE_RATE / FRAME_SIZE))
+    max_listen_frames = int(listen_timeout_sec * (SAMPLE_RATE / FRAME_SIZE))
+
+    pre_roll_buffer: deque[np.ndarray] = deque(maxlen=pre_roll_frames)
+    speech_frames: list[np.ndarray] = []
+
+    state = "LISTENING"  # LISTENING -> IN_SPEECH -> ENDPOINT
+    silence_counter = 0
+    speech_frame_count = 0
+    vad.reset()
+
+    last_speech_time: float | None = None
+    turn_start_time: float | None = None
+
+    device_info = sd.query_devices(kind="input")
+    print(f"\nListening on: {device_info['name']}")
+    print(f"Waiting for you to speak... (timeout: {listen_timeout_sec:g}s)")
+    print(f"[Settings: threshold={threshold}, silence_cutoff={silence_threshold_ms:.0f}ms, pre_roll={pre_roll_ms:.0f}ms]")
+
+    stream = sd.InputStream(
+        device=input_device,
+        samplerate=SAMPLE_RATE,
+        channels=1,
+        dtype="float32",
+        blocksize=FRAME_SIZE,
+    )
+
+    with stream:
+        listen_frame_count = 0
+        while True:
+            audio_chunk, overflowed = stream.read(FRAME_SIZE)
+            chunk_flat = audio_chunk.flatten()
+            now = time.perf_counter()
+            prob = vad.step(chunk_flat)
+
+            if state == "LISTENING":
+                listen_frame_count += 1
+                pre_roll_buffer.append(chunk_flat)
+
+                if prob >= threshold:
+                    state = "IN_SPEECH"
+                    turn_start_time = now
+                    last_speech_time = now
+                    speech_frame_count = 1
+                    silence_counter = 0
+                    speech_frames.extend(pre_roll_buffer)
+                    print(f"\n>>> Speech detected! (VAD prob: {prob:.2f}) - Speak now...")
+                elif listen_frame_count >= max_listen_frames:
+                    print(f"\nNo speech detected within {listen_timeout_sec:g} seconds. Exiting.")
+                    return None
+
+            elif state == "IN_SPEECH":
+                speech_frames.append(chunk_flat)
+                if prob >= threshold:
+                    speech_frame_count += 1
+                    silence_counter = 0
+                    last_speech_time = now
+                else:
+                    silence_counter += 1
+
+                # Check if silence threshold has elapsed
+                if silence_counter >= silence_frames_needed:
+                    decision_time = now
+                    if speech_frame_count >= min_speech_frames:
+                        state = "ENDPOINT"
+                        endpoint_delay_ms = (decision_time - (last_speech_time or decision_time)) * 1000.0
+                        total_speech_sec = len(speech_frames) * FRAME_SIZE / SAMPLE_RATE
+                        print(">>> End of speech detected (silence threshold elapsed)!")
+                        print(f"\n--- Turn Endpoint Metrics ---")
+                        print(f"Spoken audio duration: {total_speech_sec:.2f} s ({len(speech_frames)} frames)")
+                        print(f"Endpointing decision delay: {endpoint_delay_ms:.2f} ms")
+                        print(f"Speech frames detected: {speech_frame_count} ({speech_frame_count * 0.032:.2f} s active speech)")
+
+                        captured_audio = np.concatenate(speech_frames)
+
+                        if output_path is not None:
+                            output_path.parent.mkdir(parents=True, exist_ok=True)
+                            pcm16 = (captured_audio * 32767.0).clip(-32768, 32767).astype(np.int16)
+                            with wave.open(str(output_path), "wb") as wf:
+                                wf.setnchannels(1)
+                                wf.setsampwidth(2)
+                                wf.setframerate(SAMPLE_RATE)
+                                wf.writeframes(pcm16.tobytes())
+                            print(f"Saved turn audio: {output_path}")
+
+                        return captured_audio, {
+                            "audio_duration_sec": total_speech_sec,
+                            "endpoint_delay_ms": endpoint_delay_ms,
+                            "speech_frames": speech_frame_count,
+                        }
+                    else:
+                        # Brief transient noise (<250 ms) -> discard and continue listening
+                        print("\n[Ignored brief noise < min duration; resuming listening...]")
+                        state = "LISTENING"
+                        speech_frames.clear()
+                        pre_roll_buffer.clear()
+                        silence_counter = 0
+                        speech_frame_count = 0
+
+                elif len(speech_frames) >= max_speech_frames:
+                    print(f"\n>>> Reached maximum speech duration ({max_turn_sec:g}s). Finalizing turn.")
+                    decision_time = now
+                    endpoint_delay_ms = 0.0
+                    total_speech_sec = len(speech_frames) * FRAME_SIZE / SAMPLE_RATE
+                    captured_audio = np.concatenate(speech_frames)
+
+                    if output_path is not None:
+                        output_path.parent.mkdir(parents=True, exist_ok=True)
+                        pcm16 = (captured_audio * 32767.0).clip(-32768, 32767).astype(np.int16)
+                        with wave.open(str(output_path), "wb") as wf:
+                            wf.setnchannels(1)
+                            wf.setsampwidth(2)
+                            wf.setframerate(SAMPLE_RATE)
+                            wf.writeframes(pcm16.tobytes())
+                        print(f"Saved turn audio: {output_path}")
+
+                    return captured_audio, {
+                        "audio_duration_sec": total_speech_sec,
+                        "endpoint_delay_ms": endpoint_delay_ms,
+                        "speech_frames": speech_frame_count,
+                    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Voice Activity Detection and turn endpointing using Silero VAD."
+    )
+    parser.add_argument(
+        "--file",
+        type=Path,
+        default=None,
+        help="path to 16 kHz WAV file to analyze offline",
+    )
+    parser.add_argument(
+        "--listen",
+        action="store_true",
+        help="listen live to the microphone and capture one speech turn using VAD endpointing",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("recordings/processed/vad_captured_turn.wav"),
+        help="output WAV path for captured speech turn (default: recordings/processed/vad_captured_turn.wav)",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=0.5,
+        help="VAD speech probability threshold (default: 0.5)",
+    )
+    parser.add_argument(
+        "--silence-ms",
+        type=float,
+        default=500.0,
+        help="continuous silence in milliseconds to declare turn completion (default: 500 ms)",
+    )
+    parser.add_argument(
+        "--pre-roll-ms",
+        type=float,
+        default=300.0,
+        help="audio pre-roll in milliseconds to retain before speech onset (default: 300 ms)",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    vad = SileroVAD(DEFAULT_VAD_MODEL)
+
+    if args.file is not None:
+        if not args.file.is_file():
+            raise SystemExit(f"Audio file not found: {args.file}")
+        analyze_file(args.file, vad, threshold=args.threshold)
+        return
+
+    if args.listen:
+        listen_and_endpoint(
+            vad,
+            output_path=args.output,
+            threshold=args.threshold,
+            silence_threshold_ms=args.silence_ms,
+            pre_roll_ms=args.pre_roll_ms,
+        )
+        return
+
+    # If neither flag passed, default to showing help or running a demo on a recorded file
+    parser = argparse.ArgumentParser()
+    print("Provide either --file <path_to_wav> to inspect an audio clip, or --listen to capture live speech.")
+    print("Run with --help for all available options.")
+
+
+if __name__ == "__main__":
+    main()
