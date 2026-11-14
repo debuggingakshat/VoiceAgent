@@ -7,6 +7,7 @@ from collections import deque
 from pathlib import Path
 import sys
 import time
+from typing import Any
 import wave
 
 # Ensure scripts directory is in sys.path so sibling imports resolve cleanly
@@ -116,7 +117,7 @@ def listen_and_endpoint(
     max_turn_sec: float = 15.0,
     listen_timeout_sec: float = 30.0,
     input_device: str | int | None = None,
-) -> tuple[np.ndarray, dict[str, float]] | None:
+) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
     silence_frames_needed = int(silence_threshold_ms / 32.0)
@@ -210,6 +211,9 @@ def listen_and_endpoint(
                             "audio_duration_sec": total_speech_sec,
                             "endpoint_delay_ms": endpoint_delay_ms,
                             "speech_frames": speech_frame_count,
+                            "t_speech_start": turn_start_time,
+                            "t_last_speech": last_speech_time or decision_time,
+                            "t_decision": decision_time,
                         }
                     else:
                         # Brief transient noise (<250 ms) -> discard and continue listening
@@ -241,6 +245,9 @@ def listen_and_endpoint(
                         "audio_duration_sec": total_speech_sec,
                         "endpoint_delay_ms": endpoint_delay_ms,
                         "speech_frames": speech_frame_count,
+                        "t_speech_start": turn_start_time,
+                        "t_last_speech": last_speech_time or decision_time,
+                        "t_decision": decision_time,
                     }
 
 

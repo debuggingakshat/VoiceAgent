@@ -32,6 +32,7 @@ from detect_speech import (
     SileroVAD,
     listen_and_endpoint,
 )
+from latency_logger import EventName, LatencyLogger
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
     sanitize_text_for_tts,
@@ -52,12 +53,15 @@ class VoiceAgentCoordinator:
         silence_threshold_ms: float = 800.0,
         pre_roll_ms: float = 300.0,
         max_history_turns: int = 3,
+        inject_delay_ms: float = 0.0,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
         self.pre_roll_ms = pre_roll_ms
         self.max_history_turns = max_history_turns
+        self.inject_delay_ms = inject_delay_ms
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
+        self.logger = LatencyLogger()
 
         # LLM Arguments namespace
         self.llm_args = argparse.Namespace(
@@ -100,6 +104,7 @@ class VoiceAgentCoordinator:
         """Execute one complete conversational turn sequentially. Returns False if exiting."""
         self.turn_counter += 1
         turn_id = f"Turn-{self.turn_counter}"
+        collector = self.logger.new_turn(self.turn_counter)
         print(f"\n{'='*25} {turn_id} {'='*25}")
 
         # ----------------------------------------------------
@@ -123,15 +128,30 @@ class VoiceAgentCoordinator:
         vad_delay_ms = vad_metrics["endpoint_delay_ms"]
         audio_dur_sec = vad_metrics["audio_duration_sec"]
 
+        # Record VAD timing events
+        collector.record_event(EventName.SPEECH_START, vad_metrics.get("t_speech_start"))
+        collector.record_event(EventName.LAST_SPEECH_SAMPLE, vad_metrics.get("t_last_speech"))
+        collector.record_event(EventName.ENDPOINT_DECISION, vad_metrics.get("t_decision"))
+        collector.set_metadata("audio_duration_sec", audio_dur_sec)
+        collector.set_metadata("speech_frames", vad_metrics.get("speech_frames"))
+
         # ----------------------------------------------------
         # STATE 2: TRANSCRIBING (Whisper STT)
         # ----------------------------------------------------
         print(f"[State: TRANSCRIBING] Transcribing {audio_dur_sec:.2f}s audio with Whisper...")
         t_stt_start = time.perf_counter()
+        collector.record_event(EventName.STT_START, t_stt_start)
+
         transcript, stt_latency_ms, stt_engine = transcribe(captured_audio)
+
+        t_stt_end = time.perf_counter()
+        collector.record_event(EventName.STT_END, t_stt_end)
+        collector.set_metadata("stt_engine", stt_engine)
         
         if not transcript:
             print("[STT] No intelligible speech recognized (audio was silence or inaudible). Skipping turn.")
+            collector.set_metadata("empty_stt", True)
+            collector.finish(include_transcripts=False)
             return True
 
         print(f"User Said: \"{transcript}\" ({stt_latency_ms:.1f} ms via {stt_engine})")
@@ -140,28 +160,53 @@ class VoiceAgentCoordinator:
         cleaned_transcript_lower = transcript.strip().lower()
         if cleaned_transcript_lower in ("exit", "exit.", "quit", "quit.", "goodbye", "goodbye."):
             print("\n[Coordinator] Exit command detected. Shutting down gracefully.")
+            collector.set_transcripts(transcript, "Goodbye.")
+            collector.finish(include_transcripts=False)
             return False
         if "reset conversation" in cleaned_transcript_lower or cleaned_transcript_lower == "reset.":
             self.reset_history()
+            collector.set_transcripts(transcript, "Conversation history reset.")
+            collector.finish(include_transcripts=False)
             return True
 
         # ----------------------------------------------------
         # STATE 3: GENERATING RESPONSE (Ollama Qwen LLM)
         # ----------------------------------------------------
+        if self.inject_delay_ms > 0:
+            print(f"[Timing Validation] Injecting {self.inject_delay_ms:.0f} ms artificial delay before LLM request...")
+            time.sleep(self.inject_delay_ms / 1000.0)
+
         print("[State: GENERATING] Requesting response from local Qwen...")
         messages = [*self.history, {"role": "user", "content": transcript}]
         
         t_llm_start = time.perf_counter()
+        collector.record_event(EventName.LLM_REQUEST_START, t_llm_start)
         try:
-            assistant_reply = stream_chat(self.llm_args, messages).strip()
+            llm_result = stream_chat(self.llm_args, messages, return_metadata=True)
+            if isinstance(llm_result, tuple):
+                assistant_reply, llm_meta = llm_result
+            else:
+                assistant_reply, llm_meta = llm_result, {}
+            assistant_reply = assistant_reply.strip()
         except Exception as error:
             print(f"[LLM Error] Failed to generate response: {error}")
+            collector.set_metadata("llm_error", str(error))
+            collector.finish(include_transcripts=False)
             return True
         t_llm_end = time.perf_counter()
         llm_latency_ms = (t_llm_end - t_llm_start) * 1000.0
 
+        if llm_meta.get("t_first_token"):
+            collector.record_event(EventName.LLM_FIRST_TOKEN, llm_meta["t_first_token"])
+        collector.record_event(EventName.LLM_STREAM_END, llm_meta.get("t_stream_end", t_llm_end))
+        collector.set_metadata("prompt_tokens", llm_meta.get("prompt_tokens"))
+        collector.set_metadata("output_tokens", llm_meta.get("output_tokens"))
+        collector.set_metadata("ollama_load_ms", llm_meta.get("load_duration_ms"))
+
         if not assistant_reply:
             print("[LLM] Empty response returned; skipping synthesis.")
+            collector.set_metadata("empty_llm", True)
+            collector.finish(include_transcripts=False)
             return True
 
         # ----------------------------------------------------
@@ -170,6 +215,8 @@ class VoiceAgentCoordinator:
         clean_reply = sanitize_text_for_tts(assistant_reply)
         if not clean_reply:
             print("[TTS] Reply contained only emojis/symbols; skipping synthesis.")
+            collector.set_metadata("empty_clean_reply", True)
+            collector.finish(include_transcripts=False)
             return True
 
         print("[State: SYNTHESIZING & PLAYING] Vocalizing answer through headphones...")
@@ -179,6 +226,15 @@ class VoiceAgentCoordinator:
             output_path=Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav"),
             play_audio=True,
         )
+
+        if tts_metrics:
+            collector.record_event(EventName.TTS_REQUEST_START, tts_metrics.get("t_synth_start"))
+            collector.record_event(EventName.TTS_FIRST_CHUNK, tts_metrics.get("t_first_chunk"))
+            collector.record_event(EventName.TTS_SYNTH_END, tts_metrics.get("t_synth_end"))
+            collector.record_event(EventName.PLAYBACK_ONSET, tts_metrics.get("t_play_start"))
+            collector.record_event(EventName.PLAYBACK_FINISHED, tts_metrics.get("t_play_end"))
+            collector.set_metadata("tts_audio_duration_sec", tts_metrics.get("audio_duration_sec"))
+            collector.set_metadata("tts_rtf", tts_metrics.get("rtf"))
 
         # ----------------------------------------------------
         # STATE 5: CONVERSATION STATE UPDATE & METRICS SUMMARY
@@ -202,6 +258,46 @@ class VoiceAgentCoordinator:
         print(f"---------------------------------------------")
         print(f"Total Time to Audible Speech:   {total_time_to_first_audio_ms:>8.1f} ms ({total_time_to_first_audio_ms/1000.0:.2f} s)")
         print(f"{'='*59}")
+
+        # Finalize and log structured telemetry record
+        collector.set_transcripts(transcript, clean_reply)
+        record = collector.finish(include_transcripts=False)
+        print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
+
+        # Timing validation: assert monotonic forward progression
+        timestamps = record.timestamps_mono
+        ordered_events = [
+            EventName.SPEECH_START,
+            EventName.LAST_SPEECH_SAMPLE,
+            EventName.ENDPOINT_DECISION,
+            EventName.STT_START,
+            EventName.STT_END,
+            EventName.LLM_REQUEST_START,
+            EventName.LLM_FIRST_TOKEN,
+            EventName.LLM_STREAM_END,
+            EventName.TTS_REQUEST_START,
+            EventName.TTS_FIRST_CHUNK,
+            EventName.TTS_SYNTH_END,
+            EventName.PLAYBACK_ONSET,
+            EventName.PLAYBACK_FINISHED,
+        ]
+        present_events = [e for e in ordered_events if e in timestamps]
+        is_strictly_ordered = all(
+            timestamps[present_events[i]] <= timestamps[present_events[i + 1]]
+            for i in range(len(present_events) - 1)
+        )
+        if is_strictly_ordered:
+            print(f"[Timing Validation] Monotonic order verified ({len(present_events)} events in forward progression).")
+        else:
+            print("[Timing Warning] Monotonic ordering anomaly detected!")
+
+        if self.inject_delay_ms > 0:
+            measured_queue = record.durations_ms.get("queue_stt_to_llm_ms", 0.0)
+            delta_err = abs(measured_queue - self.inject_delay_ms)
+            print(
+                f"[Timing Validation] Injected delay: {self.inject_delay_ms:.1f} ms | "
+                f"Measured queue: {measured_queue:.1f} ms (Delta: {delta_err:.2f} ms)"
+            )
 
         # Half-duplex buffer flush: small pause to ensure audio devices settle
         time.sleep(0.1)
@@ -240,12 +336,19 @@ def main() -> None:
         default=3,
         help="maximum dialogue turns retained in memory (default: 3)",
     )
+    parser.add_argument(
+        "--inject-delay-ms",
+        type=float,
+        default=0.0,
+        help="inject artificial queue delay in milliseconds to validate timing instrumentation",
+    )
     args = parser.parse_args()
 
     agent = VoiceAgentCoordinator(
         silence_threshold_ms=args.silence_ms,
         pre_roll_ms=args.pre_roll_ms,
         max_history_turns=args.max_history_turns,
+        inject_delay_ms=args.inject_delay_ms,
     )
     agent.loop()
 

@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 import time
-from typing import Any
+from typing import Any, Literal, overload
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -86,8 +86,28 @@ def print_final_metrics(
     print(f"Completion reason: {final_chunk.get('done_reason', 'not reported')}")
 
 
-def stream_chat(args: argparse.Namespace, messages: list[dict[str, str]]) -> str:
-    """Print one assistant reply as chunks arrive and return its full text."""
+@overload
+def stream_chat(
+    args: argparse.Namespace,
+    messages: list[dict[str, str]],
+    return_metadata: Literal[False] = False,
+) -> str: ...
+
+
+@overload
+def stream_chat(
+    args: argparse.Namespace,
+    messages: list[dict[str, str]],
+    return_metadata: Literal[True],
+) -> tuple[str, dict[str, Any]]: ...
+
+
+def stream_chat(
+    args: argparse.Namespace,
+    messages: list[dict[str, str]],
+    return_metadata: bool = False,
+) -> str | tuple[str, dict[str, Any]]:
+    """Print one assistant reply as chunks arrive and return its full text (and optional metadata)."""
     request = Request(
         args.endpoint,
         data=request_body(args, messages),
@@ -98,6 +118,7 @@ def stream_chat(args: argparse.Namespace, messages: list[dict[str, str]]) -> str
     first_text_seconds: float | None = None
     text_parts: list[str] = []
     final_chunk: dict[str, Any] | None = None
+    in_thinking_block = False
 
     print(f"Model: {args.model}")
     print(f"Endpoint: {args.endpoint}")
@@ -113,9 +134,22 @@ def stream_chat(args: argparse.Namespace, messages: list[dict[str, str]]) -> str
             except json.JSONDecodeError as error:
                 raise RuntimeError("Ollama returned an invalid JSON stream.") from error
 
+            # Ignore dedicated Ollama thinking fields if present
             content = chunk.get("message", {}).get("content", "")
+
+            # Filter out inline <think> ... </think> reasoning blocks
+            if "<think>" in content:
+                in_thinking_block = True
+                content = content.replace("<think>", "")
+            if "</think>" in content:
+                in_thinking_block = False
+                content = content.split("</think>", 1)[-1]
+
+            if in_thinking_block:
+                continue
+
             if content:
-                if first_text_seconds is None:
+                if first_text_seconds is None and content.strip():
                     first_text_seconds = time.perf_counter() - request_started
                 text_parts.append(content)
                 print(content, end="", flush=True)
@@ -132,7 +166,24 @@ def stream_chat(args: argparse.Namespace, messages: list[dict[str, str]]) -> str
         first_text_seconds=first_text_seconds,
         total_seconds=total_seconds,
     )
-    return "".join(text_parts)
+    full_text = "".join(text_parts)
+    if not return_metadata:
+        return full_text
+
+    t_first_token = request_started + first_text_seconds if first_text_seconds is not None else None
+    metadata = {
+        "t_request_start": request_started,
+        "t_first_token": t_first_token,
+        "t_stream_end": request_started + total_seconds,
+        "ttft_ms": first_text_seconds * 1000.0 if first_text_seconds is not None else None,
+        "total_ms": total_seconds * 1000.0,
+        "prompt_tokens": final_chunk.get("prompt_eval_count", 0),
+        "output_tokens": final_chunk.get("eval_count", 0),
+        "load_duration_ms": (final_chunk.get("load_duration") or 0) / 1_000_000.0,
+        "prompt_eval_duration_ms": (final_chunk.get("prompt_eval_duration") or 0) / 1_000_000.0,
+        "eval_duration_ms": (final_chunk.get("eval_duration") or 0) / 1_000_000.0,
+    }
+    return full_text, metadata
 
 
 def parse_args() -> argparse.Namespace:

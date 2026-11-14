@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from typing import Any
 import wave
 
 import numpy as np
@@ -45,7 +46,7 @@ def synthesize_and_play(
     text: str,
     output_path: Path | None = None,
     play_audio: bool = True,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     """Synthesize text into speech chunks, optionally play and save, and return timing metrics."""
     cleaned_text = sanitize_text_for_tts(text)
     if not cleaned_text:
@@ -87,19 +88,29 @@ def synthesize_and_play(
         save_pcm16_wav(output_path, combined_int16.tobytes(), sample_rate, channels=1)
         print(f"Saved audio: {output_path}")
 
+    t_play_start: float | None = None
+    t_play_end: float | None = None
     if play_audio:
         print("Playing audio through default output...")
         t_play_start = time.perf_counter()
         sd.play(combined_float, sample_rate)
         sd.wait()
-        play_ms = (time.perf_counter() - t_play_start) * 1000.0
+        t_play_end = time.perf_counter()
+        play_ms = (t_play_end - t_play_start) * 1000.0
         print(f"Playback finished in {play_ms:.2f} ms.")
+
+    t_first_chunk = t_synth_start + ((first_chunk_time or total_synth_ms) / 1000.0)
 
     return {
         "ttfa_ms": first_chunk_time or total_synth_ms,
         "total_synth_ms": total_synth_ms,
         "audio_duration_sec": audio_duration_sec,
         "rtf": rtf,
+        "t_synth_start": t_synth_start,
+        "t_first_chunk": t_first_chunk,
+        "t_synth_end": t_synth_end,
+        "t_play_start": t_play_start,
+        "t_play_end": t_play_end,
     }
 
 
