@@ -33,5 +33,9 @@ dist/
 # External source repositories and their local builds
 /external/
 
+# IDE and editor settings
+.vscode/
+.idea/
+
 # macOS
 .DS_Store

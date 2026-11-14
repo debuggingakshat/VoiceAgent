@@ -9,6 +9,11 @@ import sys
 import time
 import wave
 
+# Ensure scripts directory is in sys.path so sibling imports resolve cleanly
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
 import numpy as np
 import onnxruntime as ort
 import sounddevice as sd
@@ -33,13 +38,13 @@ class SileroVAD:
         opts.intra_op_num_threads = 1
         self.session = ort.InferenceSession(str(model_path), sess_options=opts)
         self.sr_tensor = np.array(SAMPLE_RATE, dtype=np.int64)
-        self.state = np.zeros((2, 1, 128), dtype=np.float32)
-        self.context = np.zeros((1, CONTEXT_SIZE), dtype=np.float32)
+        self.state: np.ndarray = np.zeros((2, 1, 128), dtype=np.float32)
+        self.context: np.ndarray = np.zeros((1, CONTEXT_SIZE), dtype=np.float32)
 
     def reset(self) -> None:
         """Reset internal recurrent states and context."""
-        self.state.fill(0)
-        self.context.fill(0)
+        self.state = np.zeros((2, 1, 128), dtype=np.float32)
+        self.context = np.zeros((1, CONTEXT_SIZE), dtype=np.float32)
 
     def step(self, chunk: np.ndarray) -> float:
         """Process one 512-sample (32 ms) mono float32 frame and return speech probability."""
@@ -50,12 +55,14 @@ class SileroVAD:
 
         # Prepend previous 64-sample context as expected by Silero v5
         x = np.concatenate([self.context, chunk.astype(np.float32)], axis=1)
-        out, self.state = self.session.run(
+        outputs = self.session.run(
             None,
             {"input": x, "state": self.state, "sr": self.sr_tensor},
         )
+        out_array = np.asarray(outputs[0], dtype=np.float32)
+        self.state = np.asarray(outputs[1], dtype=np.float32)
         self.context = x[:, -CONTEXT_SIZE:]
-        return float(out[0][0])
+        return float(out_array[0, 0])
 
 
 def analyze_file(file_path: Path, vad: SileroVAD, threshold: float = 0.5) -> None:
