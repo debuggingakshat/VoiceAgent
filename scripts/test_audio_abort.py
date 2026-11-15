@@ -149,9 +149,50 @@ def run_full_duplex_test() -> tuple[int, int, bool]:
     return mic_frames_captured, output_frames_written, is_stable
 
 
+def run_queue_purge_test(voice_model_path: Path) -> bool:
+    """Test 3: Verify atomic queue purging, thread cancellation, and drain safety."""
+    print("\n[Test 3/3] Verifying atomic queue purging and thread cancellation...")
+    from streaming_pipeline import StreamingPipeline
+
+    voice = PiperVoice.load(str(voice_model_path))
+    pipeline = StreamingPipeline(piper_voice=voice, play_audio=False)
+
+    # Pre-fill queues with simulated pending sentences and audio blocks
+    pipeline.sentence_queue.put("Sentence 1 to be discarded")
+    pipeline.sentence_queue.put("Sentence 2 to be discarded")
+    dummy_audio = np.zeros(1024, dtype=np.float32)
+    pipeline.audio_queue.put(("Sentence 1", dummy_audio, 50.0, time.perf_counter()))
+
+    # Trigger cancel()
+    t0 = time.perf_counter()
+    pipeline.cancel()
+    t1 = time.perf_counter()
+    purge_dur_ms = (t1 - t0) * 1000.0
+
+    # Verify queues are purged
+    sentence_remaining = []
+    while not pipeline.sentence_queue.empty():
+        item = pipeline.sentence_queue.get_nowait()
+        if item is not None:
+            sentence_remaining.append(item)
+
+    audio_remaining = []
+    while not pipeline.audio_queue.empty():
+        item = pipeline.audio_queue.get_nowait()
+        if item is not None:
+            audio_remaining.append(item)
+
+    is_purged = (len(sentence_remaining) == 0) and (len(audio_remaining) == 0) and pipeline.cancel_event.is_set()
+    print(f"  -> Queue purge and cancellation completed in {purge_dur_ms:.3f} ms")
+    print(f"  -> Pending sentences discarded: {is_purged} (Remaining: {sentence_remaining})")
+    print(f"  -> Pending audio blocks discarded: {is_purged} (Remaining: {len(audio_remaining)})")
+    print(f"  -> Atomic cancellation verified: {is_purged}")
+    return is_purged
+
+
 def run_live_interruption_test(voice_model_path: Path, vad_model_path: Path) -> None:
-    """Test 3: Interactive spoken test - agent speaks, user interrupts into mic."""
-    print("\n[Test 3/3] Interactive Spoken Interruption (Barge-In) Test")
+    """Interactive spoken test: agent speaks, user interrupts into mic."""
+    print("\n[Live Test] Interactive Spoken Interruption (Barge-In) Test")
     print("Tip: Put on headphones. The agent will begin speaking a long paragraph.")
     print("Speak into your microphone at any time (e.g. 'Wait!' or 'Stop!') to trigger immediate abort.\n")
 
@@ -203,9 +244,10 @@ def run_live_interruption_test(voice_model_path: Path, vad_model_path: Path) -> 
     th = threading.Thread(target=playback_thread, daemon=True)
     th.start()
 
-    # Concurrently monitor microphone with Silero VAD
+    # Concurrently monitor microphone with Silero VAD (Stage 13: 160 ms sustained watermark, prob >= 0.80)
     sustained_speech_frames = 0
-    required_frames = 4  # ~128 ms of continuous speech required to abort
+    required_frames = 5  # 5 frames * 32 ms = 160 ms
+    prob_threshold = 0.80
 
     with sd.InputStream(
         samplerate=VAD_SAMPLE_RATE,
@@ -218,7 +260,7 @@ def run_live_interruption_test(voice_model_path: Path, vad_model_path: Path) -> 
             chunk_flat = data.flatten()
             prob = vad.step(chunk_flat)
 
-            if prob >= 0.70:
+            if prob >= prob_threshold:
                 if sustained_speech_frames == 0:
                     t_interruption_onset = time.perf_counter()
                 sustained_speech_frames += 1
@@ -232,6 +274,7 @@ def run_live_interruption_test(voice_model_path: Path, vad_model_path: Path) -> 
                     print("\n>>> BARGE-IN DETECTED! <<< User interrupted while agent was speaking!")
                     break
             else:
+                # Reset counter if acoustic disturbance drops (coughs, microphone taps)
                 sustained_speech_frames = 0
 
     th.join(timeout=1.0)
@@ -262,11 +305,13 @@ def main() -> None:
     # Run automated self-tests
     lat_ms, clean_abort = run_abort_timing_test()
     mic_frames, out_frames, duplex_ok = run_full_duplex_test()
+    purge_ok = run_queue_purge_test(args.voice_model)
 
     assert clean_abort, "Abort test failed!"
     assert duplex_ok, "Full-duplex test failed!"
+    assert purge_ok, "Queue purge test failed!"
 
-    print("\n--- Automated Full-Duplex & Abort Tests Passed Successfully! ---")
+    print("\n--- Automated Full-Duplex, Abort & Queue Purging Tests Passed Successfully! ---")
 
     if args.live:
         run_live_interruption_test(args.voice_model, args.vad_model)

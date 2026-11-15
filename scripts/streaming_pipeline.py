@@ -94,6 +94,19 @@ class StreamingPipeline:
                     self.active_stream.abort()
             except Exception:
                 pass
+
+        # Atomically purge and drain sentence_queue and audio_queue
+        while not self.sentence_queue.empty():
+            try:
+                self.sentence_queue.get_nowait()
+            except queue.Empty:
+                break
+        while not self.audio_queue.empty():
+            try:
+                self.audio_queue.get_nowait()
+            except queue.Empty:
+                break
+
         # Unblock any waiting get() calls
         try:
             self.sentence_queue.put_nowait(None)
@@ -117,9 +130,12 @@ class StreamingPipeline:
             except queue.Empty:
                 continue
 
-            if sentence is None:
-                # End of stream sentinel reached
-                self.audio_queue.put(None)
+            if sentence is None or self.cancel_event.is_set():
+                # End of stream sentinel reached or cancelled
+                try:
+                    self.audio_queue.put_nowait(None)
+                except queue.Full:
+                    pass
                 break
 
             t_synth_start = time.perf_counter()
@@ -130,6 +146,9 @@ class StreamingPipeline:
             t_synth_end = time.perf_counter()
             synth_dur_ms = (t_synth_end - t_synth_start) * 1000.0
 
+            if self.cancel_event.is_set():
+                break
+
             if chunks:
                 audio_float = np.concatenate([c.audio_float_array for c in chunks])
                 if t_first_sent_synth is None:
@@ -137,7 +156,8 @@ class StreamingPipeline:
                     metrics["t_tts_first_chunk"] = t_first_sent_synth
                     metrics["ttfa_ms"] = (t_synth_end - metrics["t_tts_request_start"]) * 1000.0
 
-                self.audio_queue.put((sentence, audio_float, synth_dur_ms, t_synth_end))
+                if not self.cancel_event.is_set():
+                    self.audio_queue.put((sentence, audio_float, synth_dur_ms, t_synth_end))
 
         metrics["t_tts_synth_end"] = time.perf_counter()
 
@@ -147,6 +167,8 @@ class StreamingPipeline:
         messages: list[dict[str, str]],
         vad: SileroVAD | None = None,
         enable_barge_in: bool = True,
+        interruption_watermark_ms: float = 160.0,
+        interruption_prob_threshold: float = 0.80,
     ) -> dict[str, Any]:
         """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
         self.reset()
@@ -169,6 +191,7 @@ class StreamingPipeline:
             "t_interruption_onset": None,
             "t_interruption_abort": None,
             "interruption_latency_ms": None,
+            "interruption_sustained_ms": None,
             "interruption_audio": None,
         }
 
@@ -203,25 +226,30 @@ class StreamingPipeline:
                     messages,
                     return_metadata=True,
                     on_token=on_token,
+                    cancel_event=self.cancel_event,
                 )
                 metrics["t_llm_stream_end"] = meta.get("t_stream_end", time.perf_counter())
                 metrics["t_llm_first_token"] = meta.get("t_first_token")
                 metrics["assistant_reply"] = reply
                 metrics["llm_meta"] = meta
 
-                # Flush any remaining text in the chunker buffer
-                for rem in self.chunker.flush():
-                    if metrics["t_first_sentence_ready"] is None:
-                        metrics["t_first_sentence_ready"] = time.perf_counter()
-                    self.sentence_queue.put(rem)
-                    metrics["chunks_synthesized"] += 1
+                if not self.cancel_event.is_set():
+                    # Flush any remaining text in the chunker buffer
+                    for rem in self.chunker.flush():
+                        if metrics["t_first_sentence_ready"] is None:
+                            metrics["t_first_sentence_ready"] = time.perf_counter()
+                        self.sentence_queue.put(rem)
+                        metrics["chunks_synthesized"] += 1
 
             except Exception as e:
                 llm_exception.append(e)
                 self.cancel()
             finally:
                 # Notify TTS worker that text generation is complete
-                self.sentence_queue.put(None)
+                try:
+                    self.sentence_queue.put_nowait(None)
+                except queue.Full:
+                    pass
 
         llm_thread = threading.Thread(
             target=llm_worker,
@@ -237,6 +265,7 @@ class StreamingPipeline:
             "detected": False,
             "t_onset": None,
             "t_abort": None,
+            "sustained_ms": 0.0,
             "audio_frames": [],
         }
 
@@ -252,6 +281,8 @@ class StreamingPipeline:
                     self.active_stream = stream
 
                     if enable_barge_in and vad is not None:
+                        required_frames = max(1, int(interruption_watermark_ms / 32.0))
+
                         def monitor_mic() -> None:
                             try:
                                 with sd.InputStream(
@@ -261,13 +292,12 @@ class StreamingPipeline:
                                     blocksize=FRAME_SIZE,
                                 ) as in_stream:
                                     sustained_frames = 0
-                                    required_frames = 4  # 128 ms sustained speech qualification
                                     while not self.cancel_event.is_set() and (self.active_stream and self.active_stream.active):
                                         data, _ = in_stream.read(FRAME_SIZE)
                                         chunk_flat = data.flatten()
                                         prob = vad.step(chunk_flat)
 
-                                        if prob >= 0.75:
+                                        if prob >= interruption_prob_threshold:
                                             if sustained_frames == 0:
                                                 interruption_data["t_onset"] = time.perf_counter()
                                             sustained_frames += 1
@@ -276,9 +306,11 @@ class StreamingPipeline:
                                             if sustained_frames >= required_frames:
                                                 interruption_data["detected"] = True
                                                 interruption_data["t_abort"] = time.perf_counter()
+                                                interruption_data["sustained_ms"] = sustained_frames * 32.0
                                                 self.cancel()
                                                 break
                                         else:
+                                            # Transient acoustic noise filter: reset if not sustained
                                             sustained_frames = 0
                                             interruption_data["audio_frames"].clear()
                             except Exception:
@@ -353,6 +385,7 @@ class StreamingPipeline:
             metrics["interrupted"] = True
             metrics["t_interruption_onset"] = interruption_data["t_onset"]
             metrics["t_interruption_abort"] = interruption_data["t_abort"]
+            metrics["interruption_sustained_ms"] = interruption_data.get("sustained_ms", 0.0)
             if interruption_data["t_onset"] and interruption_data["t_abort"]:
                 metrics["interruption_latency_ms"] = (interruption_data["t_abort"] - interruption_data["t_onset"]) * 1000.0
             if interruption_data["audio_frames"]:

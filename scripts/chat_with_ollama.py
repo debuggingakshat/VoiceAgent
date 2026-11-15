@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from typing import Any, Callable, Literal, overload
 from urllib.error import HTTPError, URLError
@@ -92,6 +93,7 @@ def stream_chat(
     messages: list[dict[str, str]],
     return_metadata: Literal[False] = False,
     on_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str: ...
 
 
@@ -101,6 +103,7 @@ def stream_chat(
     messages: list[dict[str, str]],
     return_metadata: Literal[True],
     on_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str, dict[str, Any]]: ...
 
 
@@ -109,6 +112,7 @@ def stream_chat(
     messages: list[dict[str, str]],
     return_metadata: bool = False,
     on_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str | tuple[str, dict[str, Any]]:
     """Print one assistant reply as chunks arrive and return its full text (and optional metadata)."""
     request = Request(
@@ -130,6 +134,8 @@ def stream_chat(
 
     with urlopen(request, timeout=args.timeout) as response:
         for raw_line in response:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if not raw_line.strip():
                 continue
             try:
@@ -163,6 +169,25 @@ def stream_chat(
                 final_chunk = chunk
 
     total_seconds = time.perf_counter() - request_started
+
+    if cancel_event is not None and cancel_event.is_set():
+        full_text = "".join(text_parts)
+        if not return_metadata:
+            return full_text
+        t_first_token = request_started + first_text_seconds if first_text_seconds is not None else None
+        return full_text, {
+            "t_request_start": request_started,
+            "t_first_token": t_first_token,
+            "t_stream_end": time.perf_counter(),
+            "cancelled": True,
+            "prompt_tokens": None,
+            "output_tokens": len(text_parts),
+            "total_duration_ms": total_seconds * 1000.0,
+            "load_duration_ms": None,
+            "prompt_eval_duration_ms": None,
+            "eval_duration_ms": None,
+        }
+
     if final_chunk is None:
         raise RuntimeError("Ollama ended the stream without a final done chunk.")
 
