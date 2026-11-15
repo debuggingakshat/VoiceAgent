@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -56,12 +57,14 @@ class VoiceAgentCoordinator:
         max_history_turns: int = 3,
         inject_delay_ms: float = 0.0,
         stream_tts: bool = True,
+        listen_timeout_sec: float = 20.0,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
         self.pre_roll_ms = pre_roll_ms
         self.max_history_turns = max_history_turns
         self.inject_delay_ms = inject_delay_ms
         self.stream_tts = stream_tts
+        self.listen_timeout_sec = listen_timeout_sec
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
         self.logger = LatencyLogger()
@@ -104,7 +107,10 @@ class VoiceAgentCoordinator:
         print("\nAll components ready! Starting conversational loop.")
         mode_str = "Streaming Pipelined TTS (overlapped)" if self.stream_tts else "Sequential Baseline"
         print(f"Mode: {mode_str}")
-        print(f"Settings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, History limit={self.max_history_turns} turns.")
+        print(
+            f"Settings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, "
+            f"History limit={self.max_history_turns} turns, Inactivity timeout={self.listen_timeout_sec:.0f}s."
+        )
         print("Tip: Use headphones for the best experience. Press Ctrl+C at any time to exit.\n")
 
     def reset_history(self) -> None:
@@ -129,12 +135,12 @@ class VoiceAgentCoordinator:
             threshold=0.5,
             silence_threshold_ms=self.silence_threshold_ms,
             pre_roll_ms=self.pre_roll_ms,
-            listen_timeout_sec=60.0,
+            listen_timeout_sec=self.listen_timeout_sec,
         )
 
         if endpoint_result is None:
-            print("[State: IDLE] No speech detected during listening window.")
-            return True
+            print(f"\n[State: IDLE] No speech detected within {self.listen_timeout_sec:.0f} seconds. Exiting cleanly.")
+            return False
 
         captured_audio, vad_metrics = endpoint_result
         vad_delay_ms = vad_metrics["endpoint_delay_ms"]
@@ -168,14 +174,27 @@ class VoiceAgentCoordinator:
 
         print(f"User Said: \"{transcript}\" ({stt_latency_ms:.1f} ms via {stt_engine})")
 
-        # Check for user voice commands
-        cleaned_transcript_lower = transcript.strip().lower()
-        if cleaned_transcript_lower in ("exit", "exit.", "quit", "quit.", "goodbye", "goodbye."):
+        # Check for user voice commands (strip punctuation and normalize)
+        norm_transcript = re.sub(r"[^\w\s]", "", transcript.lower()).strip()
+        words = norm_transcript.split()
+
+        is_exit = (
+            norm_transcript in ("exit", "quit", "goodbye", "bye", "bye bye")
+            or (len(words) <= 3 and any(w in ("exit", "quit", "goodbye", "bye") for w in words))
+            or norm_transcript.endswith(" goodbye")
+            or norm_transcript.endswith(" bye")
+        )
+        if is_exit:
             print("\n[Coordinator] Exit command detected. Shutting down gracefully.")
             collector.set_transcripts(transcript, "Goodbye.")
             collector.finish(include_transcripts=False)
             return False
-        if "reset conversation" in cleaned_transcript_lower or cleaned_transcript_lower == "reset.":
+
+        is_reset = (
+            "reset conversation" in norm_transcript
+            or norm_transcript in ("reset", "clear history", "reset history")
+        )
+        if is_reset:
             self.reset_history()
             collector.set_transcripts(transcript, "Conversation history reset.")
             collector.finish(include_transcripts=False)
@@ -336,6 +355,14 @@ class VoiceAgentCoordinator:
         record = collector.finish(include_transcripts=False)
         print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
 
+        # Update bounded conversational history
+        if transcript and clean_reply:
+            self.history.extend([
+                {"role": "user", "content": transcript},
+                {"role": "assistant", "content": clean_reply},
+            ])
+            self.history = self.history[-(self.max_history_turns * 2):]
+
         # Timing validation: assert monotonic forward progression
         timestamps = record.timestamps_mono
         if self.stream_tts:
@@ -435,6 +462,12 @@ def main() -> None:
         default=True,
         help="enable overlapped streaming sentence-chunked TTS (default: True; pass --no-stream-tts for baseline sequential mode)",
     )
+    parser.add_argument(
+        "--listen-timeout-sec",
+        type=float,
+        default=20.0,
+        help="inactivity timeout in seconds before ending session if no speech is detected (default: 20s)",
+    )
     args = parser.parse_args()
 
     agent = VoiceAgentCoordinator(
@@ -443,6 +476,7 @@ def main() -> None:
         max_history_turns=args.max_history_turns,
         inject_delay_ms=args.inject_delay_ms,
         stream_tts=args.stream_tts,
+        listen_timeout_sec=args.listen_timeout_sec,
     )
     agent.loop()
 
