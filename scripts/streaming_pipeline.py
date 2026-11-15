@@ -36,6 +36,7 @@ from chat_with_ollama import (
     DEFAULT_TIMEOUT_SECONDS,
     stream_chat,
 )
+from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMPLE_RATE, SileroVAD
 from text_chunker import TextChunker
 
 
@@ -62,12 +63,14 @@ class StreamingPipeline:
         self.sentence_queue: queue.Queue[str | None] = queue.Queue(maxsize=16)
         self.audio_queue: queue.Queue[tuple[str, np.ndarray, float, float] | None] = queue.Queue(maxsize=4)
 
-        # Cancellation control
+        # Cancellation control & active hardware stream handle for instant abort
         self.cancel_event = threading.Event()
+        self.active_stream: sd.OutputStream | None = None
 
     def reset(self) -> None:
         """Reset internal chunker and clear queues."""
         self.cancel_event.clear()
+        self.active_stream = None
         self.chunker.reset()
         # Drain queues if any residual items remain
         while not self.sentence_queue.empty():
@@ -84,6 +87,13 @@ class StreamingPipeline:
     def cancel(self) -> None:
         """Interrupt and cancel any active streaming turn."""
         self.cancel_event.set()
+        # Immediately abort PortAudio hardware output if active
+        if self.active_stream is not None:
+            try:
+                if self.active_stream.active:
+                    self.active_stream.abort()
+            except Exception:
+                pass
         # Unblock any waiting get() calls
         try:
             self.sentence_queue.put_nowait(None)
@@ -135,6 +145,8 @@ class StreamingPipeline:
         self,
         llm_args: argparse.Namespace,
         messages: list[dict[str, str]],
+        vad: SileroVAD | None = None,
+        enable_barge_in: bool = True,
     ) -> dict[str, Any]:
         """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
         self.reset()
@@ -153,6 +165,11 @@ class StreamingPipeline:
             "chunks_played": 0,
             "assistant_reply": "",
             "audio_duration_sec": 0.0,
+            "interrupted": False,
+            "t_interruption_onset": None,
+            "t_interruption_abort": None,
+            "interruption_latency_ms": None,
+            "interruption_audio": None,
         }
 
         # Start background TTS synthesis worker
@@ -215,6 +232,13 @@ class StreamingPipeline:
 
         # Audio Playback Consumer (Main Thread)
         all_played_audio: list[np.ndarray] = []
+        barge_in_thread: threading.Thread | None = None
+        interruption_data: dict[str, Any] = {
+            "detected": False,
+            "t_onset": None,
+            "t_abort": None,
+            "audio_frames": [],
+        }
 
         try:
             if self.play_audio:
@@ -223,9 +247,58 @@ class StreamingPipeline:
                     samplerate=self.sample_rate,
                     channels=1,
                     dtype="float32",
+                    blocksize=1024,
                 ) as stream:
+                    self.active_stream = stream
+
+                    if enable_barge_in and vad is not None:
+                        def monitor_mic() -> None:
+                            try:
+                                with sd.InputStream(
+                                    samplerate=VAD_SAMPLE_RATE,
+                                    channels=1,
+                                    dtype="float32",
+                                    blocksize=FRAME_SIZE,
+                                ) as in_stream:
+                                    sustained_frames = 0
+                                    required_frames = 4  # 128 ms sustained speech qualification
+                                    while not self.cancel_event.is_set() and (self.active_stream and self.active_stream.active):
+                                        data, _ = in_stream.read(FRAME_SIZE)
+                                        chunk_flat = data.flatten()
+                                        prob = vad.step(chunk_flat)
+
+                                        if prob >= 0.75:
+                                            if sustained_frames == 0:
+                                                interruption_data["t_onset"] = time.perf_counter()
+                                            sustained_frames += 1
+                                            interruption_data["audio_frames"].append(chunk_flat)
+
+                                            if sustained_frames >= required_frames:
+                                                interruption_data["detected"] = True
+                                                interruption_data["t_abort"] = time.perf_counter()
+                                                self.cancel()
+                                                break
+                                        else:
+                                            sustained_frames = 0
+                                            interruption_data["audio_frames"].clear()
+                            except Exception:
+                                pass
+
+                        barge_in_thread = threading.Thread(
+                            target=monitor_mic,
+                            daemon=True,
+                            name="BargeIn-MicMonitor",
+                        )
+                        barge_in_thread.start()
+
                     while not self.cancel_event.is_set():
-                        item = self.audio_queue.get()
+                        try:
+                            item = self.audio_queue.get(timeout=0.1)
+                        except queue.Empty:
+                            if not llm_thread.is_alive() and not tts_thread.is_alive() and self.audio_queue.empty():
+                                break
+                            continue
+
                         if item is None:
                             break
 
@@ -233,10 +306,26 @@ class StreamingPipeline:
                         if metrics["t_playback_onset"] is None:
                             metrics["t_playback_onset"] = time.perf_counter()
 
-                        # Gapless write to audio transducer
-                        stream.write(audio_float)
-                        all_played_audio.append(audio_float)
-                        metrics["chunks_played"] += 1
+                        # Write in 1024-sample blocks so abort halts within ~46 ms
+                        try:
+                            offset = 0
+                            chunk_size = 1024
+                            while offset < len(audio_float) and not self.cancel_event.is_set():
+                                blk = audio_float[offset : offset + chunk_size]
+                                if len(blk) < chunk_size:
+                                    blk = np.pad(blk, (0, chunk_size - len(blk)))
+                                stream.write(blk)
+                                offset += chunk_size
+                            all_played_audio.append(audio_float[:offset])
+                            metrics["chunks_played"] += 1
+                        except (sd.PortAudioError, Exception):
+                            if self.cancel_event.is_set():
+                                break
+                            raise
+
+                self.active_stream = None
+                if barge_in_thread and barge_in_thread.is_alive():
+                    barge_in_thread.join(timeout=0.5)
 
                 metrics["t_playback_finished"] = time.perf_counter()
             else:
@@ -259,6 +348,15 @@ class StreamingPipeline:
             print("\n[StreamingPipeline] Interrupted by user (Ctrl+C). Cancelling...")
             self.cancel()
             raise
+
+        if interruption_data["detected"]:
+            metrics["interrupted"] = True
+            metrics["t_interruption_onset"] = interruption_data["t_onset"]
+            metrics["t_interruption_abort"] = interruption_data["t_abort"]
+            if interruption_data["t_onset"] and interruption_data["t_abort"]:
+                metrics["interruption_latency_ms"] = (interruption_data["t_abort"] - interruption_data["t_onset"]) * 1000.0
+            if interruption_data["audio_frames"]:
+                metrics["interruption_audio"] = np.concatenate(interruption_data["audio_frames"])
 
         # Join background threads
         llm_thread.join(timeout=2.0)

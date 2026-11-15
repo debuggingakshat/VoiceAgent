@@ -58,6 +58,7 @@ class VoiceAgentCoordinator:
         inject_delay_ms: float = 0.0,
         stream_tts: bool = True,
         listen_timeout_sec: float = 20.0,
+        enable_barge_in: bool = True,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
         self.pre_roll_ms = pre_roll_ms
@@ -65,6 +66,7 @@ class VoiceAgentCoordinator:
         self.inject_delay_ms = inject_delay_ms
         self.stream_tts = stream_tts
         self.listen_timeout_sec = listen_timeout_sec
+        self.enable_barge_in = enable_barge_in
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
         self.logger = LatencyLogger()
@@ -219,7 +221,12 @@ class VoiceAgentCoordinator:
             self.streaming_pipeline.output_path = output_wav
 
             try:
-                stream_metrics = self.streaming_pipeline.execute_turn(self.llm_args, messages)
+                stream_metrics = self.streaming_pipeline.execute_turn(
+                    self.llm_args,
+                    messages,
+                    vad=self.vad,
+                    enable_barge_in=self.enable_barge_in,
+                )
             except Exception as error:
                 print(f"[Streaming Error] Failed during turn execution: {error}")
                 collector.set_metadata("stream_error", str(error))
@@ -248,6 +255,11 @@ class VoiceAgentCoordinator:
             collector.set_metadata("tts_audio_duration_sec", stream_metrics.get("audio_duration_sec"))
             collector.set_metadata("chunks_synthesized", stream_metrics.get("chunks_synthesized"))
             collector.set_metadata("chunks_played", stream_metrics.get("chunks_played"))
+            if stream_metrics.get("interrupted"):
+                interrupt_lat = stream_metrics.get("interruption_latency_ms", 0.0)
+                collector.set_metadata("interrupted", True)
+                collector.set_metadata("interruption_latency_ms", interrupt_lat)
+                print(f"\n>>> [BARGE-IN DETECTED] Playback halted by user interruption! Latency: {interrupt_lat:.1f} ms <<<")
 
             # Calculate pipelined timing
             t_first_audio = stream_metrics.get("t_playback_onset")
@@ -468,6 +480,12 @@ def main() -> None:
         default=20.0,
         help="inactivity timeout in seconds before ending session if no speech is detected (default: 20s)",
     )
+    parser.add_argument(
+        "--barge-in",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable full-duplex live barge-in / interruption detection during speech playback (default: True)",
+    )
     args = parser.parse_args()
 
     agent = VoiceAgentCoordinator(
@@ -477,6 +495,7 @@ def main() -> None:
         inject_delay_ms=args.inject_delay_ms,
         stream_tts=args.stream_tts,
         listen_timeout_sec=args.listen_timeout_sec,
+        enable_barge_in=args.barge_in,
     )
     agent.loop()
 
