@@ -94,6 +94,7 @@ def stream_chat(
     return_metadata: Literal[False] = False,
     on_token: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    verbose: bool = True,
 ) -> str: ...
 
 
@@ -104,6 +105,7 @@ def stream_chat(
     return_metadata: Literal[True],
     on_token: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    verbose: bool = True,
 ) -> tuple[str, dict[str, Any]]: ...
 
 
@@ -113,6 +115,7 @@ def stream_chat(
     return_metadata: bool = False,
     on_token: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    verbose: bool = True,
 ) -> str | tuple[str, dict[str, Any]]:
     """Print one assistant reply as chunks arrive and return its full text (and optional metadata)."""
     request = Request(
@@ -127,10 +130,13 @@ def stream_chat(
     final_chunk: dict[str, Any] | None = None
     in_thinking_block = False
 
-    print(f"Model: {args.model}")
-    print(f"Endpoint: {args.endpoint}")
-    print(f"Keep-alive: {args.keep_alive}")
-    print("Assistant: ", end="", flush=True)
+    if verbose:
+        print(f"Model: {args.model}")
+        print(f"Endpoint: {args.endpoint}")
+        print(f"Keep-alive: {args.keep_alive}")
+        print("Assistant: ", end="", flush=True)
+    else:
+        print("\033[1;92m🤖 Assistant:\033[0m ", end="", flush=True)
 
     with urlopen(request, timeout=args.timeout) as response:
         for raw_line in response:
@@ -191,11 +197,12 @@ def stream_chat(
     if final_chunk is None:
         raise RuntimeError("Ollama ended the stream without a final done chunk.")
 
-    print_final_metrics(
-        final_chunk,
-        first_text_seconds=first_text_seconds,
-        total_seconds=total_seconds,
-    )
+    if verbose:
+        print_final_metrics(
+            final_chunk,
+            first_text_seconds=first_text_seconds,
+            total_seconds=total_seconds,
+        )
     full_text = "".join(text_parts)
     if not return_metadata:
         return full_text
@@ -208,6 +215,7 @@ def stream_chat(
         "ttft_ms": first_text_seconds * 1000.0 if first_text_seconds is not None else None,
         "total_ms": total_seconds * 1000.0,
         "prompt_tokens": final_chunk.get("prompt_eval_count", 0),
+        "cached_prompt_tokens": final_chunk.get("prompt_eval_cached_count", 0),
         "output_tokens": final_chunk.get("eval_count", 0),
         "load_duration_ms": (final_chunk.get("load_duration") or 0) / 1_000_000.0,
         "prompt_eval_duration_ms": (final_chunk.get("prompt_eval_duration") or 0) / 1_000_000.0,

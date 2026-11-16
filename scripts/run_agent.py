@@ -47,6 +47,68 @@ from synthesize_speech import (
 from transcribe_audio import transcribe
 
 
+def print_turn_scorecard(
+    turn_id: str,
+    vad_delay_ms: float,
+    is_fast_turn: bool,
+    stt_latency_ms: float,
+    stt_engine: str,
+    ttft_ms: float,
+    llm_model: str,
+    ttfa_ms: float,
+    total_time_ms: float,
+    overlap_ms: float = 0.0,
+    llm_total_ms: float = 0.0,
+    is_streaming: bool = True,
+    user_audio_sec: float = 0.0,
+    user_frames: int = 0,
+    assistant_audio_sec: float = 0.0,
+    chunks_count: int = 0,
+    llm_meta: dict[str, Any] | None = None,
+) -> None:
+    """Print high-contrast, beautiful latency scorecard box for the turn."""
+    vad_badge = "\033[1;96m⚡ [FAST 288ms PATH]\033[0m" if is_fast_turn else "\033[33m🛡️  [SAFE 800ms BUFFER]\033[0m"
+    total_badge = "\033[1;92m🚀 [SUB-SECOND!]\033[0m" if total_time_ms < 1000.0 else "\033[1;96m✨ [OPTIMIZED]\033[0m"
+    tts_desc = "phrase streaming onset" if is_streaming else "first chunk synthesis"
+
+    meta = llm_meta or {}
+    output_tokens = int(meta.get("output_tokens") or 0)
+    prompt_tokens = int(meta.get("prompt_tokens") or 0)
+    cached_tokens = int(meta.get("cached_prompt_tokens") or 0)
+    load_ms = float(meta.get("load_duration_ms") or 0.0)
+    prompt_eval_ms = float(meta.get("prompt_eval_duration_ms") or 0.0)
+    eval_ms = float(meta.get("eval_duration_ms") or 0.0)
+
+    # Throughput and caching
+    tok_per_sec = (output_tokens / (eval_ms / 1000.0)) if eval_ms > 0 else 0.0
+    cache_pct = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+
+    print(f"\n\033[1;36m┌──────────────────────── {turn_id} Latency Scorecard ────────────────────────┐\033[0m")
+    print(f"│  1. Endpointing Silence Delay:   {vad_delay_ms:>7.1f} ms   {vad_badge}")
+    print(f"│  2. Speech-to-Text (STT):        {stt_latency_ms:>7.1f} ms   \033[2m({stt_engine})\033[0m")
+    print(f"│  3. LLM First Token (TTFT):      {ttft_ms:>7.1f} ms   \033[2m({llm_model})\033[0m")
+    print(f"│  4. First Audio TTS (TTFA):      {ttfa_ms:>7.1f} ms   \033[2m({tts_desc})\033[0m")
+    print(f"\033[1;36m├──────────────────────────────────────────────────────────────────────────┤\033[0m")
+    print(f"│  \033[1;93m⚡ Total Time to Audible Speech: {total_time_ms:>7.1f} ms ({total_time_ms/1000.0:.2f} s)\033[0m  {total_badge}")
+    if overlap_ms > 0:
+        print(f"│  \033[1;92m✨ Overlap Advantage: Speech began {overlap_ms:.1f} ms before LLM finished generating!\033[0m")
+
+    # System & Model Telemetry Section
+    print(f"\033[1;36m├──────────────────────────────────────────────────────────────────────────┤\033[0m")
+    print(f"│  \033[1;35m📊 System & Model Telemetry:\033[0m")
+    if output_tokens > 0:
+        speed_str = f"{tok_per_sec:.1f} tok/s" if tok_per_sec > 0 else "N/A"
+        print(f"│  • \033[1mTokens:\033[0m  {output_tokens} output tokens ({speed_str}) | LLM gen: {llm_total_ms:.1f} ms (load: {load_ms:.1f} ms)")
+    if prompt_tokens > 0:
+        print(f"│  • \033[1mContext:\033[0m {cached_tokens} / {prompt_tokens} prompt tokens cached ({cache_pct:.1f}% cache hit rate)")
+    if prompt_eval_ms > 0 or eval_ms > 0:
+        print(f"│  • \033[1mEval:\033[0m    Prompt eval: {prompt_eval_ms:.1f} ms | Output eval: {eval_ms:.1f} ms")
+    if user_audio_sec > 0 or assistant_audio_sec > 0:
+        chunks_str = f" ({chunks_count} chunks)" if chunks_count > 0 else ""
+        print(f"│  • \033[1mAudio:\033[0m   User: {user_audio_sec:.2f}s ({user_frames} frames) | Assistant: {assistant_audio_sec:.2f}s{chunks_str}")
+    print(f"\033[1;36m└──────────────────────────────────────────────────────────────────────────┘\033[0m\n")
+
+
 class VoiceAgentCoordinator:
     """Manages the full sequential conversational loop and state machine."""
 
@@ -67,6 +129,7 @@ class VoiceAgentCoordinator:
         listen_timeout_sec: float = 20.0,
         enable_barge_in: bool = True,
         interruption_watermark_ms: float = 160.0,
+        verbose: bool = False,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
         self.pre_roll_ms = pre_roll_ms
@@ -79,6 +142,7 @@ class VoiceAgentCoordinator:
         self.listen_timeout_sec = listen_timeout_sec
         self.enable_barge_in = enable_barge_in
         self.interruption_watermark_ms = interruption_watermark_ms
+        self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
         self.logger = LatencyLogger()
@@ -92,6 +156,7 @@ class VoiceAgentCoordinator:
             keep_alive="10m",
             endpoint=ollama_endpoint,
             timeout=30.0,
+            verbose=verbose,
         )
 
         print("Initializing local voice agent components...")
@@ -130,12 +195,16 @@ class VoiceAgentCoordinator:
         if self.stream_tts:
             mode_parts.append("Phrase-Pipelined TTS" if self.phrase_tts else "Sentence-Pipelined TTS")
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
-        print(f"Mode: {mode_str}")
+        print(f"\033[1;32mMode:\033[0m {mode_str}")
         print(
-            f"Settings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, "
-            f"History limit={self.max_history_turns} turns, Inactivity timeout={self.listen_timeout_sec:.0f}s."
+            f"\033[2mSettings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, "
+            f"History limit={self.max_history_turns} turns, Inactivity timeout={self.listen_timeout_sec:.0f}s.\033[0m"
         )
-        print("Tip: Use headphones for the best experience. Press Ctrl+C at any time to exit.\n")
+        print("\033[36mTip:\033[0m Use headphones for the best experience. Press Ctrl+C at any time to exit.")
+        if not self.verbose:
+            print("\033[2m(Run with --verbose to view granular Ollama token metrics & debug frames)\033[0m\n")
+        else:
+            print("\033[33m(Verbose mode active: displaying granular model & timing breakdowns)\033[0m\n")
 
     def reset_history(self) -> None:
         """Clear conversational context from process memory."""
@@ -147,12 +216,13 @@ class VoiceAgentCoordinator:
         self.turn_counter += 1
         turn_id = f"Turn-{self.turn_counter}"
         collector = self.logger.new_turn(self.turn_counter)
-        print(f"\n{'='*25} {turn_id} {'='*25}")
+        print(f"\n\033[1;34m{'='*25} {turn_id} {'='*25}\033[0m")
 
         # ----------------------------------------------------
         # STATE 1: LISTENING & ENDPOINTING (VAD)
         # ----------------------------------------------------
-        print("[State: LISTENING] Speak into your microphone...")
+        if self.verbose:
+            print("[State: LISTENING] Speak into your microphone...")
         endpoint_result = listen_and_endpoint(
             vad=self.vad,
             output_path=Path(f"recordings/processed/turn_{self.turn_counter}_user.wav"),
@@ -162,6 +232,7 @@ class VoiceAgentCoordinator:
             listen_timeout_sec=self.listen_timeout_sec,
             streaming_stt=self.streaming_stt if self.stream_stt else None,
             turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
+            verbose=self.verbose,
         )
 
         if endpoint_result is None:
@@ -190,7 +261,8 @@ class VoiceAgentCoordinator:
             stt_latency_ms = float(vad_metrics.get("stream_stt_lat_ms") or 0.0)
             stt_engine = "whisper-streaming (overlapped)"
         else:
-            print(f"[State: TRANSCRIBING] Transcribing {audio_dur_sec:.2f}s audio with Whisper...")
+            if self.verbose:
+                print(f"[State: TRANSCRIBING] Transcribing {audio_dur_sec:.2f}s audio with Whisper...")
             transcript, stt_latency_ms, stt_engine = transcribe(captured_audio)
 
         t_stt_end = time.perf_counter()
@@ -203,7 +275,7 @@ class VoiceAgentCoordinator:
             collector.finish(include_transcripts=False)
             return True
 
-        print(f"User Said: \"{transcript}\" ({stt_latency_ms:.1f} ms via {stt_engine})")
+        print(f"\n\033[1;96m👤 User Said:\033[0m \"\033[1m{transcript}\033[0m\" \033[2m({stt_latency_ms:.1f} ms via {stt_engine})\033[0m")
 
         # Check for user voice commands (strip punctuation and normalize)
         norm_transcript = re.sub(r"[^\w\s]", "", transcript.lower()).strip()
@@ -257,7 +329,8 @@ class VoiceAgentCoordinator:
             print(f"[Timing Validation] Injecting {self.inject_delay_ms:.0f} ms artificial delay before LLM request...")
             time.sleep(self.inject_delay_ms / 1000.0)
 
-        print("[State: GENERATING] Requesting response from local Qwen...")
+        if self.verbose:
+            print("[State: GENERATING] Requesting response from local Qwen...")
         messages = [*self.history, {"role": "user", "content": transcript}]
 
         stream_metrics: dict[str, Any] = {}
@@ -267,7 +340,8 @@ class VoiceAgentCoordinator:
             # ----------------------------------------------------
             # STATE 3 & 4: STREAMING GENERATION & PIPELINED SYNTHESIS
             # ----------------------------------------------------
-            print("[State: GENERATING & VOCALIZING] Streaming response with pipelined TTS...")
+            if self.verbose:
+                print("[State: GENERATING & VOCALIZING] Streaming response with pipelined TTS...")
             output_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
             self.streaming_pipeline.output_path = output_wav
 
@@ -315,9 +389,9 @@ class VoiceAgentCoordinator:
                 collector.set_metadata("interruption_sustained_ms", sustained_ms)
                 spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
                 print(
-                    f"\n>>> [BARGE-IN DETECTED] Playback halted by user interruption! "
-                    f"Latency: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms) <<<\n"
-                    f"[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\""
+                    f"\n\033[1;91m🛑 [BARGE-IN DETECTED] Playback halted by user interruption!\033[0m "
+                    f"\033[93mLatency: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms)\033[0m\n"
+                    f"\033[2m[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\"\033[0m\n"
                 )
 
             # Calculate pipelined timing
@@ -333,17 +407,26 @@ class VoiceAgentCoordinator:
             llm_latency_ms = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_llm_start"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_llm_start")) else 0.0
             overlap_ms = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_playback_onset"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_playback_onset")) else 0.0
 
-            print(f"\n--- {turn_id} Pipelined Latency Breakdown ---")
-            print(f"1. Endpointing Silence Delay:   {vad_delay_ms:>8.1f} ms")
-            print(f"2. Speech-to-Text (STT):        {stt_latency_ms:>8.1f} ms")
-            print(f"3. LLM Time to First Token:     {ttft_ms:>8.1f} ms")
-            print(f"4. First Sentence TTS (TTFA):   {ttfa_ms:>8.1f} ms")
-            print(f"---------------------------------------------")
-            print(f"Total Time to Audible Speech:   {total_time_to_first_audio_ms:>8.1f} ms ({total_time_to_first_audio_ms/1000.0:.2f} s)")
-            print(f"   (LLM total generation:       {llm_latency_ms:>8.1f} ms)")
-            if overlap_ms > 0:
-                print(f"   >>> Overlap Advantage: Speech began {overlap_ms:.1f} ms before LLM finished generating! <<<")
-            print(f"{'='*59}")
+            is_fast = bool(vad_metrics.get("turn_predicted_fast", False))
+            print_turn_scorecard(
+                turn_id=turn_id,
+                vad_delay_ms=vad_delay_ms,
+                is_fast_turn=is_fast,
+                stt_latency_ms=stt_latency_ms,
+                stt_engine=stt_engine,
+                ttft_ms=ttft_ms,
+                llm_model=self.llm_args.model,
+                ttfa_ms=ttfa_ms,
+                total_time_ms=total_time_to_first_audio_ms,
+                overlap_ms=overlap_ms,
+                llm_total_ms=llm_latency_ms,
+                is_streaming=True,
+                user_audio_sec=audio_dur_sec,
+                user_frames=vad_metrics.get("speech_frames", 0),
+                assistant_audio_sec=float(stream_metrics.get("audio_duration_sec") or 0.0),
+                chunks_count=int(stream_metrics.get("chunks_played") or 0),
+                llm_meta=llm_meta,
+            )
 
         else:
             # ----------------------------------------------------
@@ -391,7 +474,8 @@ class VoiceAgentCoordinator:
                 collector.finish(include_transcripts=False)
                 return True
 
-            print("[State: SYNTHESIZING & PLAYING] Vocalizing answer through headphones...")
+            if self.verbose:
+                print("[State: SYNTHESIZING & PLAYING] Vocalizing answer through headphones...")
             tts_metrics = synthesize_and_play(
                 voice=self.piper_voice,
                 text=clean_reply,
@@ -408,18 +492,32 @@ class VoiceAgentCoordinator:
                 collector.set_metadata("tts_audio_duration_sec", tts_metrics.get("audio_duration_sec"))
                 collector.set_metadata("tts_rtf", tts_metrics.get("rtf"))
 
-            # Calculate sequential timeline to first audible sound
-            ttfa_ms = tts_metrics.get("ttfa_ms", 0.0)
-            total_time_to_first_audio_ms = vad_delay_ms + stt_latency_ms + llm_latency_ms + ttfa_ms
+            print(f"\033[1;92m🤖 Assistant:\033[0m {clean_reply}")
 
-            print(f"\n--- {turn_id} Latency Breakdown ---")
-            print(f"1. Endpointing Silence Delay:   {vad_delay_ms:>8.1f} ms")
-            print(f"2. Speech-to-Text (STT):        {stt_latency_ms:>8.1f} ms")
-            print(f"3. Language Model (LLM Total):  {llm_latency_ms:>8.1f} ms")
-            print(f"4. Text-to-Speech (TTFA):       {ttfa_ms:>8.1f} ms")
-            print(f"---------------------------------------------")
-            print(f"Total Time to Audible Speech:   {total_time_to_first_audio_ms:>8.1f} ms ({total_time_to_first_audio_ms/1000.0:.2f} s)")
-            print(f"{'='*59}")
+            # Calculate sequential timeline to first audible sound
+            ttfa_ms = tts_metrics.get("ttfa_ms", 0.0) if tts_metrics else 0.0
+            total_time_to_first_audio_ms = vad_delay_ms + stt_latency_ms + llm_latency_ms + ttfa_ms
+            is_fast = bool(vad_metrics.get("turn_predicted_fast", False))
+
+            print_turn_scorecard(
+                turn_id=turn_id,
+                vad_delay_ms=vad_delay_ms,
+                is_fast_turn=is_fast,
+                stt_latency_ms=stt_latency_ms,
+                stt_engine=stt_engine,
+                ttft_ms=llm_latency_ms,
+                llm_model=self.llm_args.model,
+                ttfa_ms=ttfa_ms,
+                total_time_ms=total_time_to_first_audio_ms,
+                overlap_ms=0.0,
+                llm_total_ms=llm_latency_ms,
+                is_streaming=False,
+                user_audio_sec=audio_dur_sec,
+                user_frames=vad_metrics.get("speech_frames", 0),
+                assistant_audio_sec=float(tts_metrics.get("audio_duration_sec") or 0.0) if tts_metrics else 0.0,
+                chunks_count=1,
+                llm_meta=llm_meta,
+            )
 
         # Determine actual spoken reply to record in telemetry and dialogue history
         if self.stream_tts:
@@ -430,7 +528,8 @@ class VoiceAgentCoordinator:
         # Finalize and log structured telemetry record
         collector.set_transcripts(transcript, recorded_reply)
         record = collector.finish(include_transcripts=False)
-        print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
+        if self.verbose:
+            print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
 
         # Update bounded conversational history
         if transcript and recorded_reply:
@@ -477,10 +576,11 @@ class VoiceAgentCoordinator:
             timestamps[present_events[i]] <= timestamps[present_events[i + 1]]
             for i in range(len(present_events) - 1)
         )
-        if is_strictly_ordered:
-            print(f"[Timing Validation] Monotonic order verified ({len(present_events)} events in forward progression).")
-        else:
-            print("[Timing Warning] Monotonic ordering anomaly detected!")
+        if self.verbose:
+            if is_strictly_ordered:
+                print(f"[Timing Validation] Monotonic order verified ({len(present_events)} events in forward progression).")
+            else:
+                print("[Timing Warning] Monotonic ordering anomaly detected!")
 
         if self.inject_delay_ms > 0:
             measured_queue = record.durations_ms.get("queue_stt_to_llm_ms", 0.0)
@@ -575,6 +675,13 @@ def main() -> None:
         default=160.0,
         help="minimum contiguous speech duration in milliseconds to qualify an interruption and reject transient clicks (default: 160 ms)",
     )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="display granular model token counts, Ollama server stream timings, and debug frames",
+    )
     args = parser.parse_args()
 
     agent = VoiceAgentCoordinator(
@@ -589,6 +696,7 @@ def main() -> None:
         listen_timeout_sec=args.listen_timeout_sec,
         enable_barge_in=args.barge_in,
         interruption_watermark_ms=args.interruption_watermark_ms,
+        verbose=args.verbose,
     )
     agent.loop()
 

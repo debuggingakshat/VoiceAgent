@@ -119,6 +119,7 @@ def listen_and_endpoint(
     input_device: str | int | None = None,
     streaming_stt: Any | None = None,
     turn_predictor: Any | None = None,
+    verbose: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
@@ -141,9 +142,12 @@ def listen_and_endpoint(
     turn_start_time: float | None = None
 
     device_info = sd.query_devices(kind="input")
-    print(f"\nListening on: {device_info['name']}")
-    print(f"Waiting for you to speak... (timeout: {listen_timeout_sec:g}s)")
-    print(f"[Settings: threshold={threshold}, silence_cutoff={silence_threshold_ms:.0f}ms, pre_roll={pre_roll_ms:.0f}ms]")
+    if verbose:
+        print(f"\nListening on: {device_info['name']}")
+        print(f"Waiting for you to speak... (timeout: {listen_timeout_sec:g}s)")
+        print(f"[Settings: threshold={threshold}, silence_cutoff={silence_threshold_ms:.0f}ms, pre_roll={pre_roll_ms:.0f}ms]")
+    else:
+        print(f"\n\033[1;36m🎤 Listening on: {device_info['name']}...\033[0m")
 
     stream = sd.InputStream(
         device=input_device,
@@ -176,7 +180,10 @@ def listen_and_endpoint(
                         streaming_stt.reset()
                         for pr_frame in pre_roll_buffer:
                             streaming_stt.feed_frame(pr_frame)
-                    print(f"\n>>> Speech detected! (VAD prob: {prob:.2f}) - Speak now...")
+                    if verbose:
+                        print(f"\n>>> Speech detected! (VAD prob: {prob:.2f}) - Speak now...")
+                    else:
+                        print("\n\033[32m>>> Speech detected! Speak now...\033[0m")
                 elif listen_frame_count >= max_listen_frames:
                     print(f"\nNo speech detected within {listen_timeout_sec:g} seconds. Exiting.")
                     return None
@@ -228,11 +235,12 @@ def listen_and_endpoint(
                         if streaming_stt is not None:
                             stream_text, stream_lat_ms = streaming_stt.finalize()
 
-                        print(">>> End of speech detected (silence threshold elapsed)!")
-                        print(f"\n--- Turn Endpoint Metrics ---")
-                        print(f"Spoken audio duration: {total_speech_sec:.2f} s ({len(speech_frames)} frames)")
-                        print(f"Endpointing decision delay: {endpoint_delay_ms:.2f} ms")
-                        print(f"Speech frames detected: {speech_frame_count} ({speech_frame_count * 0.032:.2f} s active speech)")
+                        print("\033[33m>>> End of speech detected (silence threshold elapsed)!\033[0m")
+                        if verbose:
+                            print(f"\n--- Turn Endpoint Metrics ---")
+                            print(f"Spoken audio duration: {total_speech_sec:.2f} s ({len(speech_frames)} frames)")
+                            print(f"Endpointing decision delay: {endpoint_delay_ms:.2f} ms")
+                            print(f"Speech frames detected: {speech_frame_count} ({speech_frame_count * 0.032:.2f} s active speech)")
 
                         captured_audio = np.concatenate(speech_frames)
 
@@ -244,7 +252,8 @@ def listen_and_endpoint(
                                 wf.setsampwidth(2)
                                 wf.setframerate(SAMPLE_RATE)
                                 wf.writeframes(pcm16.tobytes())
-                            print(f"Saved turn audio: {output_path}")
+                            if verbose:
+                                print(f"Saved turn audio: {output_path}")
 
                         return captured_audio, {
                             "audio_duration_sec": total_speech_sec,

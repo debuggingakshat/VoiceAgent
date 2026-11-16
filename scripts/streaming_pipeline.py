@@ -225,12 +225,14 @@ class StreamingPipeline:
         def llm_worker() -> None:
             try:
                 metrics["t_llm_start"] = time.perf_counter()
+                is_verbose = getattr(llm_args, "verbose", True)
                 reply, meta = stream_chat(
                     llm_args,
                     messages,
                     return_metadata=True,
                     on_token=on_token,
                     cancel_event=self.cancel_event,
+                    verbose=is_verbose,
                 )
                 metrics["t_llm_stream_end"] = meta.get("t_stream_end", time.perf_counter())
                 metrics["t_llm_first_token"] = meta.get("t_first_token")
