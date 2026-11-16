@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from typing import Any
 
 # Ensure scripts directory is in sys.path so sibling imports resolve cleanly
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -35,6 +36,7 @@ from detect_speech import (
 )
 from latency_logger import EventName, LatencyLogger
 from streaming_pipeline import StreamingPipeline
+from streaming_stt import StreamingSTT
 from text_chunker import is_stall_phrase
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
@@ -58,6 +60,7 @@ class VoiceAgentCoordinator:
         max_history_turns: int = 3,
         inject_delay_ms: float = 0.0,
         stream_tts: bool = True,
+        stream_stt: bool = True,
         listen_timeout_sec: float = 20.0,
         enable_barge_in: bool = True,
         interruption_watermark_ms: float = 160.0,
@@ -67,12 +70,14 @@ class VoiceAgentCoordinator:
         self.max_history_turns = max_history_turns
         self.inject_delay_ms = inject_delay_ms
         self.stream_tts = stream_tts
+        self.stream_stt = stream_stt
         self.listen_timeout_sec = listen_timeout_sec
         self.enable_barge_in = enable_barge_in
         self.interruption_watermark_ms = interruption_watermark_ms
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
         self.logger = LatencyLogger()
+        self.streaming_stt = StreamingSTT() if stream_stt else None
 
         # LLM Arguments namespace
         self.llm_args = argparse.Namespace(
@@ -110,7 +115,12 @@ class VoiceAgentCoordinator:
             )
 
         print("\nAll components ready! Starting conversational loop.")
-        mode_str = "Streaming Pipelined TTS (overlapped)" if self.stream_tts else "Sequential Baseline"
+        mode_parts = []
+        if self.stream_stt:
+            mode_parts.append("Overlapped STT")
+        if self.stream_tts:
+            mode_parts.append("Pipelined TTS")
+        mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
         print(f"Mode: {mode_str}")
         print(
             f"Settings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, "
@@ -141,6 +151,7 @@ class VoiceAgentCoordinator:
             silence_threshold_ms=self.silence_threshold_ms,
             pre_roll_ms=self.pre_roll_ms,
             listen_timeout_sec=self.listen_timeout_sec,
+            streaming_stt=self.streaming_stt if self.stream_stt else None,
         )
 
         if endpoint_result is None:
@@ -161,11 +172,16 @@ class VoiceAgentCoordinator:
         # ----------------------------------------------------
         # STATE 2: TRANSCRIBING (Whisper STT)
         # ----------------------------------------------------
-        print(f"[State: TRANSCRIBING] Transcribing {audio_dur_sec:.2f}s audio with Whisper...")
         t_stt_start = time.perf_counter()
         collector.record_event(EventName.STT_START, t_stt_start)
 
-        transcript, stt_latency_ms, stt_engine = transcribe(captured_audio)
+        if self.stream_stt and vad_metrics.get("stream_text") is not None:
+            transcript = str(vad_metrics["stream_text"])
+            stt_latency_ms = float(vad_metrics.get("stream_stt_lat_ms") or 0.0)
+            stt_engine = "whisper-streaming (overlapped)"
+        else:
+            print(f"[State: TRANSCRIBING] Transcribing {audio_dur_sec:.2f}s audio with Whisper...")
+            transcript, stt_latency_ms, stt_engine = transcribe(captured_audio)
 
         t_stt_end = time.perf_counter()
         collector.record_event(EventName.STT_END, t_stt_end)
@@ -233,6 +249,9 @@ class VoiceAgentCoordinator:
 
         print("[State: GENERATING] Requesting response from local Qwen...")
         messages = [*self.history, {"role": "user", "content": transcript}]
+
+        stream_metrics: dict[str, Any] = {}
+        clean_reply: str = ""
 
         if self.stream_tts:
             # ----------------------------------------------------
@@ -511,6 +530,12 @@ def main() -> None:
         help="enable overlapped streaming sentence-chunked TTS (default: True; pass --no-stream-tts for baseline sequential mode)",
     )
     parser.add_argument(
+        "--stream-stt",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable overlapped rolling chunked STT during speech capture (default: True; pass --no-stream-stt for batch mode)",
+    )
+    parser.add_argument(
         "--listen-timeout-sec",
         type=float,
         default=20.0,
@@ -536,6 +561,7 @@ def main() -> None:
         max_history_turns=args.max_history_turns,
         inject_delay_ms=args.inject_delay_ms,
         stream_tts=args.stream_tts,
+        stream_stt=args.stream_stt,
         listen_timeout_sec=args.listen_timeout_sec,
         enable_barge_in=args.barge_in,
         interruption_watermark_ms=args.interruption_watermark_ms,

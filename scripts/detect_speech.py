@@ -117,6 +117,7 @@ def listen_and_endpoint(
     max_turn_sec: float = 15.0,
     listen_timeout_sec: float = 30.0,
     input_device: str | int | None = None,
+    streaming_stt: Any | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
@@ -168,6 +169,10 @@ def listen_and_endpoint(
                     speech_frame_count = 1
                     silence_counter = 0
                     speech_frames.extend(pre_roll_buffer)
+                    if streaming_stt is not None:
+                        streaming_stt.reset()
+                        for pr_frame in pre_roll_buffer:
+                            streaming_stt.feed_frame(pr_frame)
                     print(f"\n>>> Speech detected! (VAD prob: {prob:.2f}) - Speak now...")
                 elif listen_frame_count >= max_listen_frames:
                     print(f"\nNo speech detected within {listen_timeout_sec:g} seconds. Exiting.")
@@ -175,12 +180,18 @@ def listen_and_endpoint(
 
             elif state == "IN_SPEECH":
                 speech_frames.append(chunk_flat)
+                if streaming_stt is not None:
+                    streaming_stt.feed_frame(chunk_flat)
+
                 if prob >= threshold:
                     speech_frame_count += 1
                     silence_counter = 0
                     last_speech_time = now
                 else:
                     silence_counter += 1
+                    if silence_counter == 4 and streaming_stt is not None:
+                        # Eager pause pre-dispatch (~128 ms into pause)
+                        streaming_stt.trigger_pause()
 
                 # Check if silence threshold has elapsed
                 if silence_counter >= silence_frames_needed:
@@ -189,6 +200,13 @@ def listen_and_endpoint(
                         state = "ENDPOINT"
                         endpoint_delay_ms = (decision_time - (last_speech_time or decision_time)) * 1000.0
                         total_speech_sec = len(speech_frames) * FRAME_SIZE / SAMPLE_RATE
+
+                        # Finalize streaming STT if active
+                        stream_text: str | None = None
+                        stream_lat_ms: float = 0.0
+                        if streaming_stt is not None:
+                            stream_text, stream_lat_ms = streaming_stt.finalize()
+
                         print(">>> End of speech detected (silence threshold elapsed)!")
                         print(f"\n--- Turn Endpoint Metrics ---")
                         print(f"Spoken audio duration: {total_speech_sec:.2f} s ({len(speech_frames)} frames)")
@@ -214,6 +232,8 @@ def listen_and_endpoint(
                             "t_speech_start": turn_start_time,
                             "t_last_speech": last_speech_time or decision_time,
                             "t_decision": decision_time,
+                            "stream_text": stream_text,
+                            "stream_stt_lat_ms": stream_lat_ms,
                         }
                     else:
                         # Brief transient noise (<250 ms) -> discard and continue listening
@@ -223,6 +243,8 @@ def listen_and_endpoint(
                         pre_roll_buffer.clear()
                         silence_counter = 0
                         speech_frame_count = 0
+                        if streaming_stt is not None:
+                            streaming_stt.reset()
 
                 elif len(speech_frames) >= max_speech_frames:
                     print(f"\n>>> Reached maximum speech duration ({max_turn_sec:g}s). Finalizing turn.")
@@ -230,6 +252,11 @@ def listen_and_endpoint(
                     endpoint_delay_ms = 0.0
                     total_speech_sec = len(speech_frames) * FRAME_SIZE / SAMPLE_RATE
                     captured_audio = np.concatenate(speech_frames)
+
+                    stream_text: str | None = None
+                    stream_lat_ms: float = 0.0
+                    if streaming_stt is not None:
+                        stream_text, stream_lat_ms = streaming_stt.finalize()
 
                     if output_path is not None:
                         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -248,6 +275,8 @@ def listen_and_endpoint(
                         "t_speech_start": turn_start_time,
                         "t_last_speech": last_speech_time or decision_time,
                         "t_decision": decision_time,
+                        "stream_text": stream_text,
+                        "stream_stt_lat_ms": stream_lat_ms,
                     }
 
 
