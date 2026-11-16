@@ -93,7 +93,7 @@ def truncate_sentence_to_duration(
     if not words:
         return ""
 
-    num_words = max(1, int(round(fraction * len(words))))
+    num_words = max(1, round(fraction * len(words)))
     vocalized_words = words[:num_words]
     truncated_text = " ".join(vocalized_words)
 
