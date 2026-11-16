@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import wave
 
@@ -18,10 +19,104 @@ import numpy as np
 
 DEFAULT_MODEL_PATH = Path("external/whisper.cpp/models/ggml-base.en.bin")
 DEFAULT_CLI_PATH = Path("external/whisper.cpp/build/bin/whisper-cli")
+DEFAULT_SERVER_BINARY = Path("external/whisper.cpp/build/bin/whisper-server")
 DEFAULT_SERVER_URL = "http://127.0.0.1:8080/inference"
 
 # Common whisper non-speech tags to filter
 NON_SPEECH_PATTERN = re.compile(r"^\s*(\[inaudible\]|\[blank_audio\]|\(music\)|\(applause\)|\(bell\))\s*$", re.IGNORECASE)
+
+
+class WhisperServerManager:
+    """Manages the lifecycle of a local resident whisper-server background process."""
+
+    def __init__(
+        self,
+        server_binary: Path = DEFAULT_SERVER_BINARY,
+        model_path: Path = DEFAULT_MODEL_PATH,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+    ) -> None:
+        self.server_binary = server_binary
+        self.model_path = model_path
+        self.host = host
+        self.port = port
+        self.url = f"http://{host}:{port}/inference"
+        self.process: subprocess.Popen[bytes] | None = None
+        self._owns_process = False
+
+    def is_running(self) -> bool:
+        """Check if whisper-server is already active and responding on loopback."""
+        try:
+            req = Request(self.url)
+            urlopen(req, timeout=0.5)
+            return True
+        except HTTPError:
+            # Server responded with 404/405, meaning the HTTP port is bound and active
+            return True
+        except Exception:
+            return False
+
+    def ensure_running(self, timeout_sec: float = 4.0) -> bool:
+        """Ensure whisper-server is running, launching it if necessary."""
+        if self.is_running():
+            return True
+
+        if not self.server_binary.is_file():
+            return False
+        if not self.model_path.is_file():
+            return False
+
+        cmd = [
+            str(self.server_binary),
+            "-m", str(self.model_path),
+            "--host", self.host,
+            "--port", str(self.port),
+            "-t", "4",
+            "-nt",
+        ]
+        self.process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self._owns_process = True
+
+        # Wait for port to become active
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < timeout_sec:
+            if self.is_running():
+                return True
+            time.sleep(0.08)
+
+        return False
+
+    def shutdown(self) -> None:
+        """Terminate the server process if launched by this manager."""
+        if self._owns_process and self.process is not None:
+            try:
+                self.process.terminate()
+                self.process.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self.process.kill()
+                except Exception:
+                    pass
+            finally:
+                self.process = None
+                self._owns_process = False
+
+
+# Module-level default manager
+_DEFAULT_MANAGER: WhisperServerManager | None = None
+
+
+def get_default_server_manager() -> WhisperServerManager:
+    """Get or initialize the process-wide WhisperServerManager."""
+    global _DEFAULT_MANAGER
+    if _DEFAULT_MANAGER is None:
+        _DEFAULT_MANAGER = WhisperServerManager()
+        atexit.register(_DEFAULT_MANAGER.shutdown)
+    return _DEFAULT_MANAGER
 
 
 def clean_transcript(raw_text: str) -> str:
@@ -114,6 +209,7 @@ def transcribe(
     audio: Path | np.ndarray,
     server_url: str = DEFAULT_SERVER_URL,
     allow_cli_fallback: bool = True,
+    autostart_server: bool = True,
 ) -> tuple[str, float, str]:
     """Transcribe audio (path or numpy array) returning (clean_text, latency_ms, engine_used)."""
     t0 = time.perf_counter()
@@ -127,6 +223,11 @@ def transcribe(
         wav_path = None
     else:
         raise TypeError(f"Expected Path or numpy.ndarray, got {type(audio)}")
+
+    # Ensure resident whisper-server is active if requested
+    if autostart_server and server_url == DEFAULT_SERVER_URL:
+        manager = get_default_server_manager()
+        manager.ensure_running()
 
     # Attempt 1: Try persistent whisper-server
     try:
