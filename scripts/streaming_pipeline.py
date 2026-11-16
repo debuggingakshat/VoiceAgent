@@ -52,10 +52,11 @@ class StreamingPipeline:
         chunker: TextChunker | None = None,
         output_path: Path | None = None,
         play_audio: bool = True,
+        enable_phrase_streaming: bool = True,
     ) -> None:
         self.voice = piper_voice
         self.sample_rate = self.voice.config.sample_rate
-        self.chunker = chunker or TextChunker()
+        self.chunker = chunker or TextChunker(enable_phrase_streaming=enable_phrase_streaming)
         self.output_path = output_path
         self.play_audio = play_audio
 

@@ -140,15 +140,23 @@ class TextChunker:
         min_words_clause: int = 10,
         max_words_force_split: int = 22,
         sanitize: bool = True,
+        enable_phrase_streaming: bool = False,
+        first_chunk_min_words: int = 3,
+        first_chunk_max_words: int = 5,
     ) -> None:
         self.min_words_clause = min_words_clause
         self.max_words_force_split = max_words_force_split
         self.sanitize = sanitize
+        self.enable_phrase_streaming = enable_phrase_streaming
+        self.first_chunk_min_words = first_chunk_min_words
+        self.first_chunk_max_words = first_chunk_max_words
         self.buffer: str = ""
+        self.is_first_chunk: bool = True
 
     def reset(self) -> None:
         """Clear the internal accumulator."""
         self.buffer = ""
+        self.is_first_chunk = True
 
     def add_token(self, token: str) -> list[str]:
         """Add a streaming token to the accumulator and return any completed chunks."""
@@ -178,6 +186,7 @@ class TextChunker:
             cleaned = sanitize_text_for_tts(raw_chunk) if self.sanitize else raw_chunk
             if cleaned:
                 chunks.append(cleaned)
+                self.is_first_chunk = False
         return chunks
 
     def _find_split_point(self, text: str, is_final: bool) -> int | None:
@@ -211,6 +220,31 @@ class TextChunker:
             last_word = prefix.split()[-1] if prefix.split() else ""
             if is_sentence_boundary(last_word, following_char, is_final):
                 return pos
+
+        # Rule 2B: First-chunk phrase streaming (early 3-5 word clause dispatch for TTFA reduction)
+        if self.enable_phrase_streaming and self.is_first_chunk:
+            # Check early clause break: comma, semicolon, colon, em-dash
+            match_clause = re.search(r"([,;:\u2014]|\s-\s)(\s*|$)", text)
+            if match_clause:
+                pos = match_clause.end(1)
+                prefix_words = text[:pos].split()
+                if len(prefix_words) >= 1:
+                    after = text[pos:].lstrip()
+                    if after or is_final:
+                        return pos
+
+            # Check word count threshold (3 to 5 words) on word boundary
+            words = text.split()
+            if len(words) >= self.first_chunk_max_words:
+                target_count = min(self.first_chunk_max_words, max(self.first_chunk_min_words, 4))
+                target_words = words[:target_count]
+                pattern = r"^\s*" + r"\s+".join(re.escape(w) for w in target_words)
+                m = re.match(pattern, text)
+                if m:
+                    pos = m.end()
+                    after = text[pos:]
+                    if after.startswith(" ") or after.startswith("\t") or is_final or len(words) > target_count:
+                        return pos
 
         # Rule 3: Secondary clause boundaries for long sentences (comma, semicolon, colon, dash)
         words = text.split()
@@ -352,9 +386,20 @@ def run_self_tests() -> None:
     assert is_stall_phrase("Wait wait stop!") is True
     assert is_stall_phrase("Wait, can we move it to Monday?") is False
     assert is_stall_phrase("What time is the flight?") is False
-    print("  [Pass 10/10] Stall phrase detection vs substantive query discrimination verified")
+    print("  [Pass 10/11] Stall phrase detection vs substantive query discrimination verified")
 
-    print("\n--- All 10 TextChunker Unit Tests Passed Successfully! ---")
+    # Test 11: Phrase-level streaming (3-5 word early dispatch)
+    phrase_chunker = TextChunker(enable_phrase_streaming=True)
+    s11 = "Planes fly using wings that generate lift from air movement. Engines provide thrust."
+    p_chunks = []
+    for tok in s11.split(" "):
+        p_chunks.extend(phrase_chunker.add_token(tok + " "))
+    p_chunks.extend(phrase_chunker.flush())
+    assert len(p_chunks) >= 2, f"Expected phrase chunks, got {p_chunks}"
+    assert len(p_chunks[0].split()) <= 5, f"Expected first phrase <= 5 words, got {p_chunks[0]}"
+    print(f"  [Pass 11/11] Phrase-level streaming verified (First phrase: \"{p_chunks[0]}\", {len(p_chunks[0].split())} words)")
+
+    print("\n--- All 11 TextChunker Unit Tests Passed Successfully! ---")
 
 
 def main() -> None:

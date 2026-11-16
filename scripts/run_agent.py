@@ -61,6 +61,7 @@ class VoiceAgentCoordinator:
         inject_delay_ms: float = 0.0,
         stream_tts: bool = True,
         stream_stt: bool = True,
+        phrase_tts: bool = True,
         listen_timeout_sec: float = 20.0,
         enable_barge_in: bool = True,
         interruption_watermark_ms: float = 160.0,
@@ -71,6 +72,7 @@ class VoiceAgentCoordinator:
         self.inject_delay_ms = inject_delay_ms
         self.stream_tts = stream_tts
         self.stream_stt = stream_stt
+        self.phrase_tts = phrase_tts
         self.listen_timeout_sec = listen_timeout_sec
         self.enable_barge_in = enable_barge_in
         self.interruption_watermark_ms = interruption_watermark_ms
@@ -112,6 +114,7 @@ class VoiceAgentCoordinator:
             self.streaming_pipeline = StreamingPipeline(
                 piper_voice=self.piper_voice,
                 play_audio=True,
+                enable_phrase_streaming=self.phrase_tts,
             )
 
         print("\nAll components ready! Starting conversational loop.")
@@ -119,7 +122,7 @@ class VoiceAgentCoordinator:
         if self.stream_stt:
             mode_parts.append("Overlapped STT")
         if self.stream_tts:
-            mode_parts.append("Pipelined TTS")
+            mode_parts.append("Phrase-Pipelined TTS" if self.phrase_tts else "Sentence-Pipelined TTS")
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
         print(f"Mode: {mode_str}")
         print(
@@ -536,6 +539,12 @@ def main() -> None:
         help="enable overlapped rolling chunked STT during speech capture (default: True; pass --no-stream-stt for batch mode)",
     )
     parser.add_argument(
+        "--phrase-tts",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable ultra-low latency phrase-level TTS streaming (3-5 words) (default: True; pass --no-phrase-tts for sentence chunking)",
+    )
+    parser.add_argument(
         "--listen-timeout-sec",
         type=float,
         default=20.0,
@@ -562,6 +571,7 @@ def main() -> None:
         inject_delay_ms=args.inject_delay_ms,
         stream_tts=args.stream_tts,
         stream_stt=args.stream_stt,
+        phrase_tts=args.phrase_tts,
         listen_timeout_sec=args.listen_timeout_sec,
         enable_barge_in=args.barge_in,
         interruption_watermark_ms=args.interruption_watermark_ms,
