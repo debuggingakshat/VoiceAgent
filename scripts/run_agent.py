@@ -38,6 +38,7 @@ from latency_logger import EventName, LatencyLogger
 from streaming_pipeline import StreamingPipeline
 from streaming_stt import StreamingSTT
 from text_chunker import is_stall_phrase
+from turn_predictor import TurnPredictor
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
     sanitize_text_for_tts,
@@ -62,6 +63,7 @@ class VoiceAgentCoordinator:
         stream_tts: bool = True,
         stream_stt: bool = True,
         phrase_tts: bool = True,
+        dynamic_turn_prediction: bool = True,
         listen_timeout_sec: float = 20.0,
         enable_barge_in: bool = True,
         interruption_watermark_ms: float = 160.0,
@@ -73,6 +75,7 @@ class VoiceAgentCoordinator:
         self.stream_tts = stream_tts
         self.stream_stt = stream_stt
         self.phrase_tts = phrase_tts
+        self.dynamic_turn_prediction = dynamic_turn_prediction
         self.listen_timeout_sec = listen_timeout_sec
         self.enable_barge_in = enable_barge_in
         self.interruption_watermark_ms = interruption_watermark_ms
@@ -80,6 +83,7 @@ class VoiceAgentCoordinator:
         self.turn_counter = 0
         self.logger = LatencyLogger()
         self.streaming_stt = StreamingSTT() if stream_stt else None
+        self.turn_predictor = TurnPredictor(base_silence_ms=silence_threshold_ms, fast_silence_ms=288.0) if dynamic_turn_prediction else None
 
         # LLM Arguments namespace
         self.llm_args = argparse.Namespace(
@@ -121,6 +125,8 @@ class VoiceAgentCoordinator:
         mode_parts = []
         if self.stream_stt:
             mode_parts.append("Overlapped STT")
+        if self.dynamic_turn_prediction:
+            mode_parts.append("Dynamic Turn Prediction (288ms)")
         if self.stream_tts:
             mode_parts.append("Phrase-Pipelined TTS" if self.phrase_tts else "Sentence-Pipelined TTS")
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
@@ -155,6 +161,7 @@ class VoiceAgentCoordinator:
             pre_roll_ms=self.pre_roll_ms,
             listen_timeout_sec=self.listen_timeout_sec,
             streaming_stt=self.streaming_stt if self.stream_stt else None,
+            turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
         )
 
         if endpoint_result is None:
@@ -545,6 +552,12 @@ def main() -> None:
         help="enable ultra-low latency phrase-level TTS streaming (3-5 words) (default: True; pass --no-phrase-tts for sentence chunking)",
     )
     parser.add_argument(
+        "--dynamic-endpointing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable dynamic syntactic/prosodic turn prediction to reduce silence cutoff to 288 ms (default: True)",
+    )
+    parser.add_argument(
         "--listen-timeout-sec",
         type=float,
         default=20.0,
@@ -572,6 +585,7 @@ def main() -> None:
         stream_tts=args.stream_tts,
         stream_stt=args.stream_stt,
         phrase_tts=args.phrase_tts,
+        dynamic_turn_prediction=args.dynamic_endpointing,
         listen_timeout_sec=args.listen_timeout_sec,
         enable_barge_in=args.barge_in,
         interruption_watermark_ms=args.interruption_watermark_ms,

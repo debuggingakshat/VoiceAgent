@@ -118,6 +118,7 @@ def listen_and_endpoint(
     listen_timeout_sec: float = 30.0,
     input_device: str | int | None = None,
     streaming_stt: Any | None = None,
+    turn_predictor: Any | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
@@ -132,6 +133,8 @@ def listen_and_endpoint(
     state = "LISTENING"  # LISTENING -> IN_SPEECH -> ENDPOINT
     silence_counter = 0
     speech_frame_count = 0
+    turn_predicted_fast = False
+    turn_prediction_reason = "static_silence_cutoff"
     vad.reset()
 
     last_speech_time: float | None = None
@@ -193,6 +196,24 @@ def listen_and_endpoint(
                         # Eager pause pre-dispatch (~128 ms into pause)
                         streaming_stt.trigger_pause()
 
+                    # Dynamic turn prediction evaluation at ~256 ms of silence
+                    if (
+                        turn_predictor is not None
+                        and streaming_stt is not None
+                        and silence_counter >= 8
+                        and not turn_predicted_fast
+                    ):
+                        partial_txt = streaming_stt.get_partial_transcript()
+                        is_complete, _, reason = turn_predictor.evaluate_turn(
+                            partial_txt, speech_frames
+                        )
+                        if is_complete:
+                            silence_frames_needed = max(
+                                silence_counter, turn_predictor.get_frames_needed(True)
+                            )
+                            turn_predicted_fast = True
+                            turn_prediction_reason = reason
+
                 # Check if silence threshold has elapsed
                 if silence_counter >= silence_frames_needed:
                     decision_time = now
@@ -234,6 +255,8 @@ def listen_and_endpoint(
                             "t_decision": decision_time,
                             "stream_text": stream_text,
                             "stream_stt_lat_ms": stream_lat_ms,
+                            "turn_predicted_fast": turn_predicted_fast,
+                            "turn_prediction_reason": turn_prediction_reason,
                         }
                     else:
                         # Brief transient noise (<250 ms) -> discard and continue listening
@@ -243,6 +266,8 @@ def listen_and_endpoint(
                         pre_roll_buffer.clear()
                         silence_counter = 0
                         speech_frame_count = 0
+                        turn_predicted_fast = False
+                        turn_prediction_reason = "static_silence_cutoff"
                         if streaming_stt is not None:
                             streaming_stt.reset()
 
