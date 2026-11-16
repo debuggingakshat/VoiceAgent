@@ -190,6 +190,29 @@ def run_queue_purge_test(voice_model_path: Path) -> bool:
     return is_purged
 
 
+def run_partial_context_test() -> bool:
+    """Test 4: Verify sample-accurate audio-to-text mapping and partial context preservation."""
+    print("\n[Test 4/4] Verifying sample-accurate partial context preservation...")
+    from text_chunker import is_stall_phrase, truncate_sentence_to_duration
+
+    sent = "Your appointment is currently scheduled for Friday at three PM."
+    total_samples = 44100  # 2.0s @ 22.05 kHz
+    truncated = truncate_sentence_to_duration(sent, samples_played=22050, total_samples=total_samples)
+
+    assert "— [interrupted]" in truncated
+    assert "scheduled" in truncated or "Friday" in truncated
+    assert not truncated.endswith("three PM.— [interrupted]")
+
+    assert is_stall_phrase("Wait.") is True
+    assert is_stall_phrase("Hold on") is True
+    assert is_stall_phrase("Wait, what is 2+2?") is False
+
+    print(f"  -> Truncated spoken sentence: \"{truncated}\"")
+    print("  -> Partial context preservation verified: True")
+    print("  -> Stall phrase edge case handled: True")
+    return True
+
+
 def run_live_interruption_test(voice_model_path: Path, vad_model_path: Path) -> None:
     """Interactive spoken test: agent speaks, user interrupts into mic."""
     print("\n[Live Test] Interactive Spoken Interruption (Barge-In) Test")
@@ -306,12 +329,14 @@ def main() -> None:
     lat_ms, clean_abort = run_abort_timing_test()
     mic_frames, out_frames, duplex_ok = run_full_duplex_test()
     purge_ok = run_queue_purge_test(args.voice_model)
+    context_ok = run_partial_context_test()
 
     assert clean_abort, "Abort test failed!"
     assert duplex_ok, "Full-duplex test failed!"
     assert purge_ok, "Queue purge test failed!"
+    assert context_ok, "Partial context test failed!"
 
-    print("\n--- Automated Full-Duplex, Abort & Queue Purging Tests Passed Successfully! ---")
+    print("\n--- Automated Full-Duplex, Abort, Queue Purging & Context Tests Passed Successfully! ---")
 
     if args.live:
         run_live_interruption_test(args.voice_model, args.vad_model)

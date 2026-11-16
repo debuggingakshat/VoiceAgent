@@ -37,7 +37,7 @@ from chat_with_ollama import (
     stream_chat,
 )
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMPLE_RATE, SileroVAD
-from text_chunker import TextChunker
+from text_chunker import TextChunker, truncate_sentence_to_duration
 
 
 DEFAULT_VOICE_MODEL = Path("models/piper/en_US-lessac-medium.onnx")
@@ -186,6 +186,9 @@ class StreamingPipeline:
             "chunks_synthesized": 0,
             "chunks_played": 0,
             "assistant_reply": "",
+            "spoken_reply": "",
+            "played_chunks": [],
+            "samples_played_total": 0,
             "audio_duration_sec": 0.0,
             "interrupted": False,
             "t_interruption_onset": None,
@@ -260,6 +263,7 @@ class StreamingPipeline:
 
         # Audio Playback Consumer (Main Thread)
         all_played_audio: list[np.ndarray] = []
+        played_chunks: list[dict[str, Any]] = []
         barge_in_thread: threading.Thread | None = None
         interruption_data: dict[str, Any] = {
             "detected": False,
@@ -339,19 +343,38 @@ class StreamingPipeline:
                             metrics["t_playback_onset"] = time.perf_counter()
 
                         # Write in 1024-sample blocks so abort halts within ~46 ms
+                        samples_written = 0
+                        offset = 0
+                        chunk_size = 1024
                         try:
-                            offset = 0
-                            chunk_size = 1024
                             while offset < len(audio_float) and not self.cancel_event.is_set():
                                 blk = audio_float[offset : offset + chunk_size]
                                 if len(blk) < chunk_size:
                                     blk = np.pad(blk, (0, chunk_size - len(blk)))
                                 stream.write(blk)
                                 offset += chunk_size
-                            all_played_audio.append(audio_float[:offset])
+
+                            samples_written = min(offset, len(audio_float))
+                            if samples_written > 0:
+                                all_played_audio.append(audio_float[:samples_written])
                             metrics["chunks_played"] += 1
+                            played_chunks.append({
+                                "text": sent,
+                                "total_samples": len(audio_float),
+                                "samples_played": samples_written,
+                                "completed": samples_written >= len(audio_float),
+                            })
                         except (sd.PortAudioError, Exception):
                             if self.cancel_event.is_set():
+                                samples_written = min(offset, len(audio_float))
+                                if samples_written > 0:
+                                    all_played_audio.append(audio_float[:samples_written])
+                                played_chunks.append({
+                                    "text": sent,
+                                    "total_samples": len(audio_float),
+                                    "samples_played": samples_written,
+                                    "completed": False,
+                                })
                                 break
                             raise
 
@@ -373,6 +396,12 @@ class StreamingPipeline:
 
                     all_played_audio.append(audio_float)
                     metrics["chunks_played"] += 1
+                    played_chunks.append({
+                        "text": sent,
+                        "total_samples": len(audio_float),
+                        "samples_played": len(audio_float),
+                        "completed": True,
+                    })
 
                 metrics["t_playback_finished"] = time.perf_counter()
 
@@ -390,6 +419,30 @@ class StreamingPipeline:
                 metrics["interruption_latency_ms"] = (interruption_data["t_abort"] - interruption_data["t_onset"]) * 1000.0
             if interruption_data["audio_frames"]:
                 metrics["interruption_audio"] = np.concatenate(interruption_data["audio_frames"])
+
+        # Construct sample-accurate vocalized text reflecting what the user actually heard
+        spoken_parts: list[str] = []
+        total_samples_played = sum(c["samples_played"] for c in played_chunks)
+        for chunk_info in played_chunks:
+            if chunk_info["completed"]:
+                spoken_parts.append(chunk_info["text"])
+            else:
+                truncated = truncate_sentence_to_duration(
+                    sentence=chunk_info["text"],
+                    samples_played=chunk_info["samples_played"],
+                    total_samples=chunk_info["total_samples"],
+                )
+                if truncated:
+                    spoken_parts.append(truncated)
+                break
+
+        spoken_reply = " ".join(spoken_parts).strip()
+        if interruption_data["detected"] and not spoken_reply:
+            spoken_reply = "[interrupted before speaking]"
+
+        metrics["spoken_reply"] = spoken_reply if spoken_reply else metrics["assistant_reply"]
+        metrics["played_chunks"] = played_chunks
+        metrics["samples_played_total"] = total_samples_played
 
         # Join background threads
         llm_thread.join(timeout=2.0)

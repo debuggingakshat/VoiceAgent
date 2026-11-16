@@ -35,6 +35,72 @@ TERMINAL_ABBREVIATIONS = {
     "am", "pm", "etc", "inc", "ltd", "corp", "approx", "est",
 }
 
+# Common conversational stall / hold phrases used during interruptions
+STALL_PHRASES = {
+    "wait", "wait a second", "wait a minute", "wait a moment",
+    "hold on", "hang on", "one second", "one moment",
+    "just a second", "just a moment", "stop", "pause",
+    "give me a second", "give me a minute", "shh",
+}
+
+
+def is_stall_phrase(text: str) -> bool:
+    """Detect if a user utterance is a short hold/pause request rather than a query.
+    
+    Examples:
+        - "Wait." -> True (user wants the agent to pause)
+        - "Hold on please." -> True
+        - "Wait, can we move it to Monday?" -> False (user asked a substantive question)
+    """
+    normalized = re.sub(r"[^\w\s]", "", text.strip().lower())
+    if not normalized:
+        return False
+    if normalized in STALL_PHRASES:
+        return True
+    tokens = normalized.split()
+    if tokens and tokens[0] in {"wait", "stop", "pause"} and len(tokens) <= 3:
+        return True
+    if len(tokens) >= 2 and f"{tokens[0]} {tokens[1]}" in {"hold on", "hang on", "one second"} and len(tokens) <= 3:
+        return True
+    return False
+
+
+def truncate_sentence_to_duration(
+    sentence: str,
+    samples_played: int,
+    total_samples: int,
+    interrupted_tag: str = "— [interrupted]",
+) -> str:
+    """Map played audio samples to words actually vocalized before interruption.
+
+    Args:
+        sentence: The text of the sentence chunk that was playing.
+        samples_played: Audio samples delivered to hardware before abort.
+        total_samples: Total audio samples synthesized for this sentence.
+        interrupted_tag: Marker appended to the truncated text to inform LLM context.
+
+    Returns:
+        The vocalized portion of the sentence, or empty string if aborted before speaking.
+    """
+    clean_sent = sentence.strip()
+    if not clean_sent or total_samples <= 0 or samples_played <= 0:
+        return ""
+    if samples_played >= total_samples:
+        return clean_sent
+
+    fraction = min(1.0, max(0.0, samples_played / total_samples))
+    words = clean_sent.split()
+    if not words:
+        return ""
+
+    num_words = max(1, int(round(fraction * len(words))))
+    vocalized_words = words[:num_words]
+    truncated_text = " ".join(vocalized_words)
+
+    # Clean trailing punctuation before adding interruption dash
+    truncated_text = re.sub(r"[,;:\.\?!]+$", "", truncated_text)
+    return f"{truncated_text}{interrupted_tag}"
+
 
 def is_sentence_boundary(word_with_dot: str, following_char: str, is_final: bool) -> bool:
     """Determine whether a period at the end of word_with_dot is a true sentence boundary."""
@@ -268,9 +334,27 @@ def run_self_tests() -> None:
     assert len(chunker.buffer) == 0
     chunker.reset()
     assert len(chunker.buffer) == 0
-    print("  [Pass 8/8] Partial buffer flush and clean reset verified")
+    print("  [Pass 8/10] Partial buffer flush and clean reset verified")
 
-    print("\n--- All 8 TextChunker Unit Tests Passed Successfully! ---")
+    # Test 9: Sample-accurate sentence truncation for partial context preservation
+    test_sent = "Your appointment is currently scheduled for Friday at three PM."
+    t_full = truncate_sentence_to_duration(test_sent, 44100, 44100)
+    assert t_full == test_sent, f"Expected full sentence, got {t_full}"
+    t_zero = truncate_sentence_to_duration(test_sent, 0, 44100)
+    assert t_zero == "", f"Expected empty on 0 samples, got {t_zero}"
+    t_half = truncate_sentence_to_duration(test_sent, 22050, 44100)
+    assert "scheduled— [interrupted]" in t_half or "Friday— [interrupted]" in t_half, f"Got: {t_half}"
+    print(f"  [Pass 9/10] Sample-accurate sentence truncation verified (Half: \"{t_half}\")")
+
+    # Test 10: Stall phrase detection vs full query discrimination
+    assert is_stall_phrase("Wait.") is True
+    assert is_stall_phrase("Hold on please.") is True
+    assert is_stall_phrase("Wait wait stop!") is True
+    assert is_stall_phrase("Wait, can we move it to Monday?") is False
+    assert is_stall_phrase("What time is the flight?") is False
+    print("  [Pass 10/10] Stall phrase detection vs substantive query discrimination verified")
+
+    print("\n--- All 10 TextChunker Unit Tests Passed Successfully! ---")
 
 
 def main() -> None:

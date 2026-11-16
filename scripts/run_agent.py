@@ -35,6 +35,7 @@ from detect_speech import (
 )
 from latency_logger import EventName, LatencyLogger
 from streaming_pipeline import StreamingPipeline
+from text_chunker import is_stall_phrase
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
     sanitize_text_for_tts,
@@ -204,6 +205,25 @@ class VoiceAgentCoordinator:
             collector.finish(include_transcripts=False)
             return True
 
+        if is_stall_phrase(transcript):
+            print(f"\n[Coordinator] Short stall/hold phrase detected (\"{transcript}\"). Acknowledging immediately...")
+            ack_text = "I'm listening, go ahead."
+            synthesize_and_play(
+                voice=self.piper_voice,
+                text=ack_text,
+                output_path=Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav"),
+                play_audio=True,
+            )
+            collector.set_transcripts(transcript, ack_text)
+            collector.finish(include_transcripts=False)
+            self.history.extend([
+                {"role": "user", "content": transcript},
+                {"role": "assistant", "content": ack_text},
+            ])
+            self.history = self.history[-(self.max_history_turns * 2):]
+            print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
+            return True
+
         # ----------------------------------------------------
         # STATE 3: GENERATING RESPONSE (Ollama Qwen LLM)
         # ----------------------------------------------------
@@ -264,9 +284,11 @@ class VoiceAgentCoordinator:
                 collector.set_metadata("interrupted", True)
                 collector.set_metadata("interruption_latency_ms", interrupt_lat)
                 collector.set_metadata("interruption_sustained_ms", sustained_ms)
+                spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
                 print(
                     f"\n>>> [BARGE-IN DETECTED] Playback halted by user interruption! "
-                    f"Latency: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms) <<<"
+                    f"Latency: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms) <<<\n"
+                    f"[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\""
                 )
 
             # Calculate pipelined timing
@@ -370,16 +392,22 @@ class VoiceAgentCoordinator:
             print(f"Total Time to Audible Speech:   {total_time_to_first_audio_ms:>8.1f} ms ({total_time_to_first_audio_ms/1000.0:.2f} s)")
             print(f"{'='*59}")
 
+        # Determine actual spoken reply to record in telemetry and dialogue history
+        if self.stream_tts:
+            recorded_reply = stream_metrics.get("spoken_reply") or clean_reply
+        else:
+            recorded_reply = clean_reply
+
         # Finalize and log structured telemetry record
-        collector.set_transcripts(transcript, clean_reply)
+        collector.set_transcripts(transcript, recorded_reply)
         record = collector.finish(include_transcripts=False)
         print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
 
         # Update bounded conversational history
-        if transcript and clean_reply:
+        if transcript and recorded_reply:
             self.history.extend([
                 {"role": "user", "content": transcript},
-                {"role": "assistant", "content": clean_reply},
+                {"role": "assistant", "content": recorded_reply},
             ])
             self.history = self.history[-(self.max_history_turns * 2):]
 
