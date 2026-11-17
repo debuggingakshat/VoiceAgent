@@ -37,6 +37,7 @@ from chat_with_ollama import (
     stream_chat,
 )
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMPLE_RATE, SileroVAD
+from audio_backend import AudioBackend, get_audio_backend
 from text_chunker import TextChunker, truncate_sentence_to_duration
 
 
@@ -67,11 +68,13 @@ class StreamingPipeline:
         # Cancellation control & active hardware stream handle for instant abort
         self.cancel_event = threading.Event()
         self.active_stream: sd.OutputStream | None = None
+        self.audio_backend: AudioBackend | None = None
 
     def reset(self) -> None:
         """Reset internal chunker and clear queues."""
         self.cancel_event.clear()
         self.active_stream = None
+        self.audio_backend = None
         self.chunker.reset()
         # Drain queues if any residual items remain
         while not self.sentence_queue.empty():
@@ -88,8 +91,8 @@ class StreamingPipeline:
     def cancel(self) -> None:
         """Interrupt and cancel any active streaming turn."""
         self.cancel_event.set()
-        # Cooperative cancellation: setting cancel_event stops stream.write() in <= 46.4 ms
-        # without calling active_stream.abort(), preventing CoreAudio AUHAL err=-50 deadlocks.
+        if self.audio_backend is not None:
+            self.audio_backend.clear_playback()
 
         # Atomically purge and drain sentence_queue and audio_queue
         while not self.sentence_queue.empty():
@@ -293,48 +296,39 @@ class StreamingPipeline:
 
         try:
             if self.play_audio:
-                # Open gapless CoreAudio stream
-                with sd.OutputStream(
-                    samplerate=self.sample_rate,
-                    channels=1,
-                    dtype="float32",
-                    blocksize=1024,
-                ) as stream:
-                    self.active_stream = stream
+                backend = get_audio_backend()
+                self.audio_backend = backend
 
+                with backend:
                     if enable_barge_in and vad is not None:
                         required_frames = max(1, int(interruption_watermark_ms / 32.0))
 
                         def monitor_mic() -> None:
                             try:
-                                with sd.InputStream(
-                                    samplerate=VAD_SAMPLE_RATE,
-                                    channels=1,
-                                    dtype="float32",
-                                    blocksize=FRAME_SIZE,
-                                ) as in_stream:
-                                    sustained_frames = 0
-                                    while not self.cancel_event.is_set() and (self.active_stream and self.active_stream.active):
-                                        data, _ = in_stream.read(FRAME_SIZE)
-                                        chunk_flat = data.flatten()
-                                        prob = vad.step(chunk_flat)
+                                vad.reset()
+                                sustained_frames = 0
+                                while not self.cancel_event.is_set() and backend.is_running():
+                                    # Read echo-cancelled mic audio from CoreAudio hardware DSP
+                                    chunk_flat = backend.read_mic(FRAME_SIZE)
+                                    prob = vad.step(chunk_flat)
 
-                                        if prob >= interruption_prob_threshold:
-                                            if sustained_frames == 0:
-                                                interruption_data["t_onset"] = time.perf_counter()
-                                            sustained_frames += 1
-                                            interruption_data["audio_frames"].append(chunk_flat)
+                                    if prob >= interruption_prob_threshold:
+                                        if sustained_frames == 0:
+                                            interruption_data["t_onset"] = time.perf_counter()
+                                        sustained_frames = min(required_frames, sustained_frames + 1)
+                                        interruption_data["audio_frames"].append(chunk_flat)
 
-                                            if sustained_frames >= required_frames:
-                                                interruption_data["detected"] = True
-                                                interruption_data["t_abort"] = time.perf_counter()
-                                                interruption_data["sustained_ms"] = sustained_frames * 32.0
-                                                self.cancel()
-                                                break
-                                        else:
-                                            # Transient acoustic noise filter: reset if not sustained
-                                            sustained_frames = 0
+                                        if sustained_frames >= required_frames:
+                                            interruption_data["detected"] = True
+                                            interruption_data["t_abort"] = time.perf_counter()
+                                            interruption_data["sustained_ms"] = sustained_frames * 32.0
+                                            self.cancel()
+                                            break
+                                    else:
+                                        sustained_frames = max(0, sustained_frames - 1)
+                                        if sustained_frames == 0:
                                             interruption_data["audio_frames"].clear()
+                                            interruption_data["t_onset"] = None
                             except Exception:
                                 pass
 
@@ -360,43 +354,50 @@ class StreamingPipeline:
                         if metrics["t_playback_onset"] is None:
                             metrics["t_playback_onset"] = time.perf_counter()
 
-                        # Write in 1024-sample blocks so abort halts within ~46 ms
-                        samples_written = 0
+                        # Stream in 1024-sample blocks, maintaining a ~250ms hardware cushion.
+                        # This guarantees gapless output, prevents buffer blowout, and enables
+                        # sample-accurate context truncation upon double-talk barge-in.
                         offset = 0
                         chunk_size = 1024
-                        try:
-                            while offset < len(audio_float) and not self.cancel_event.is_set():
-                                blk = audio_float[offset : offset + chunk_size]
-                                if len(blk) < chunk_size:
-                                    blk = np.pad(blk, (0, chunk_size - len(blk)))
-                                stream.write(blk)
-                                offset += chunk_size
+                        while offset < len(audio_float) and not self.cancel_event.is_set():
+                            while backend.playback_queued() > 4096 and not self.cancel_event.is_set():
+                                time.sleep(0.01)
 
-                            samples_written = min(offset, len(audio_float))
-                            if samples_written > 0:
-                                all_played_audio.append(audio_float[:samples_written])
-                            metrics["chunks_played"] += 1
-                            played_chunks.append({
-                                "text": sent,
-                                "total_samples": len(audio_float),
-                                "samples_played": samples_written,
-                                "completed": samples_written >= len(audio_float),
-                            })
-                        except (sd.PortAudioError, Exception):
                             if self.cancel_event.is_set():
-                                samples_written = min(offset, len(audio_float))
-                                if samples_written > 0:
-                                    all_played_audio.append(audio_float[:samples_written])
-                                played_chunks.append({
-                                    "text": sent,
-                                    "total_samples": len(audio_float),
-                                    "samples_played": samples_written,
-                                    "completed": False,
-                                })
                                 break
-                            raise
 
-                self.active_stream = None
+                            blk = audio_float[offset : offset + chunk_size]
+                            backend.write_speaker(blk, source_rate=self.sample_rate)
+                            offset += len(blk)
+
+                        queued = backend.playback_queued()
+                        actual_played = max(0, offset - queued)
+                        is_completed = (offset >= len(audio_float)) and not self.cancel_event.is_set()
+
+                        if actual_played > 0:
+                            all_played_audio.append(audio_float[:actual_played])
+                        metrics["chunks_played"] += 1
+                        played_chunks.append({
+                            "text": sent,
+                            "total_samples": len(audio_float),
+                            "samples_played": actual_played,
+                            "completed": is_completed,
+                        })
+
+                        if self.cancel_event.is_set():
+                            break
+
+                    # Wait for hardware speaker buffer to finish playing remaining samples
+                    while not self.cancel_event.is_set() and backend.playback_queued() > 0:
+                        time.sleep(0.02)
+
+                    # If playback finished normally without interruption, mark all chunks completed
+                    if not self.cancel_event.is_set():
+                        for chunk in played_chunks:
+                            chunk["completed"] = True
+                            chunk["samples_played"] = chunk["total_samples"]
+
+                self.audio_backend = None
                 if barge_in_thread and barge_in_thread.is_alive():
                     barge_in_thread.join(timeout=0.5)
 

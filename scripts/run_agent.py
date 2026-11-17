@@ -194,13 +194,14 @@ class VoiceAgentCoordinator:
             mode_parts.append("Dynamic Turn Prediction (288ms)")
         if self.stream_tts:
             mode_parts.append("Phrase-Pipelined TTS" if self.phrase_tts else "Sentence-Pipelined TTS")
+        mode_parts.append("Hardware AEC (Apple CoreAudio VPIO)")
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
         print(f"\033[1;32mMode:\033[0m {mode_str}")
         print(
             f"\033[2mSettings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, "
             f"History limit={self.max_history_turns} turns, Inactivity timeout={self.listen_timeout_sec:.0f}s.\033[0m"
         )
-        print("\033[36mTip:\033[0m Use headphones for the best experience. Press Ctrl+C at any time to exit.")
+        print("\033[36mTip:\033[0m Headphone-free operation active (built-in speakers & mic supported via CoreAudio hardware AEC). Press Ctrl+C at any time to exit.")
         if not self.verbose:
             print("\033[2m(Run with --verbose to view granular Ollama token metrics & debug frames)\033[0m\n")
         else:
@@ -672,8 +673,8 @@ def main() -> None:
     parser.add_argument(
         "--interruption-watermark-ms",
         type=float,
-        default=160.0,
-        help="minimum contiguous speech duration in milliseconds to qualify an interruption and reject transient clicks (default: 160 ms)",
+        default=96.0,
+        help="minimum contiguous speech duration in milliseconds to qualify an interruption and reject transient clicks (default: 96 ms)",
     )
     parser.add_argument(
         "-v",
