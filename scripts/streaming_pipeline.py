@@ -176,6 +176,7 @@ class StreamingPipeline:
         enable_barge_in: bool = True,
         interruption_watermark_ms: float = 96.0,
         interruption_prob_threshold: float = 0.55,
+        audio_backend: AudioBackend | None = None,
     ) -> dict[str, Any]:
         """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
         self.reset()
@@ -297,7 +298,7 @@ class StreamingPipeline:
 
         try:
             if self.play_audio:
-                backend = get_audio_backend()
+                backend = audio_backend if audio_backend is not None else get_audio_backend()
                 self.audio_backend = backend
 
                 with backend:

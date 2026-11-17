@@ -176,6 +176,7 @@ def listen_and_endpoint(
     turn_predictor: Any | None = None,
     verbose: bool = False,
     initial_speech_frames: list[np.ndarray] | None = None,
+    audio_stream: Any | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
@@ -216,15 +217,20 @@ def listen_and_endpoint(
         else:
             print("\n\033[32m>>> Speech detected! Speak now...\033[0m")
 
-    device_info = sd.query_devices(kind="input")
+    if audio_stream is None:
+        device_info = sd.query_devices(kind="input")
+        device_name = str(device_info.get("name", "Default Microphone"))
+    else:
+        device_name = "SimulatedAudioStream"
+
     if verbose:
-        print(f"\nListening on: {device_info['name']}")
+        print(f"\nListening on: {device_name}")
         print(f"Waiting for you to speak... (timeout: {listen_timeout_sec:g}s)")
         print(f"[Settings: threshold={threshold}, silence_cutoff={silence_threshold_ms:.0f}ms, pre_roll={pre_roll_ms:.0f}ms]")
     else:
-        print(f"\n\033[1;36m🎤 Listening on: {device_info['name']}...\033[0m")
+        print(f"\n\033[1;36m🎤 Listening on: {device_name}...\033[0m")
 
-    stream = sd.InputStream(
+    input_stream = audio_stream if audio_stream is not None else sd.InputStream(
         device=input_device,
         samplerate=SAMPLE_RATE,
         channels=1,
@@ -232,7 +238,7 @@ def listen_and_endpoint(
         blocksize=FRAME_SIZE,
     )
 
-    with stream:
+    with input_stream as stream:
         listen_frame_count = 0
         while True:
             audio_chunk, _ = stream.read(FRAME_SIZE)
