@@ -60,9 +60,9 @@ class StreamingPipeline:
         self.output_path = output_path
         self.play_audio = play_audio
 
-        # Bounded thread-safe queues
-        self.sentence_queue: queue.Queue[str | None] = queue.Queue(maxsize=16)
-        self.audio_queue: queue.Queue[tuple[str, np.ndarray, float, float] | None] = queue.Queue(maxsize=4)
+        # Thread-safe queues with generous capacity to decouple token streaming from playback
+        self.sentence_queue: queue.Queue[str | None] = queue.Queue(maxsize=64)
+        self.audio_queue: queue.Queue[tuple[str, np.ndarray, float, float] | None] = queue.Queue(maxsize=32)
 
         # Cancellation control & active hardware stream handle for instant abort
         self.cancel_event = threading.Event()
@@ -88,13 +88,8 @@ class StreamingPipeline:
     def cancel(self) -> None:
         """Interrupt and cancel any active streaming turn."""
         self.cancel_event.set()
-        # Immediately abort PortAudio hardware output if active
-        if self.active_stream is not None:
-            try:
-                if self.active_stream.active:
-                    self.active_stream.abort()
-            except Exception:
-                pass
+        # Cooperative cancellation: setting cancel_event stops stream.write() in <= 46.4 ms
+        # without calling active_stream.abort(), preventing CoreAudio AUHAL err=-50 deadlocks.
 
         # Atomically purge and drain sentence_queue and audio_queue
         while not self.sentence_queue.empty():
@@ -133,10 +128,13 @@ class StreamingPipeline:
 
             if sentence is None or self.cancel_event.is_set():
                 # End of stream sentinel reached or cancelled
-                try:
-                    self.audio_queue.put_nowait(None)
-                except queue.Full:
-                    pass
+                while True:
+                    try:
+                        self.audio_queue.put(None, timeout=0.1)
+                        break
+                    except queue.Full:
+                        if self.cancel_event.is_set():
+                            break
                 break
 
             t_synth_start = time.perf_counter()
@@ -158,7 +156,12 @@ class StreamingPipeline:
                     metrics["ttfa_ms"] = (t_synth_end - metrics["t_tts_request_start"]) * 1000.0
 
                 if not self.cancel_event.is_set():
-                    self.audio_queue.put((sentence, audio_float, synth_dur_ms, t_synth_end))
+                    while not self.cancel_event.is_set():
+                        try:
+                            self.audio_queue.put((sentence, audio_float, synth_dur_ms, t_synth_end), timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
 
         metrics["t_tts_synth_end"] = time.perf_counter()
 
@@ -216,8 +219,13 @@ class StreamingPipeline:
             for c in new_chunks:
                 if metrics["t_first_sentence_ready"] is None:
                     metrics["t_first_sentence_ready"] = time.perf_counter()
-                self.sentence_queue.put(c)
-                metrics["chunks_synthesized"] += 1
+                while not self.cancel_event.is_set():
+                    try:
+                        self.sentence_queue.put(c, timeout=0.1)
+                        metrics["chunks_synthesized"] += 1
+                        break
+                    except queue.Full:
+                        continue
 
         # Run LLM streaming in a background thread so audio playback can run concurrently
         llm_exception: list[Exception] = []
@@ -244,18 +252,25 @@ class StreamingPipeline:
                     for rem in self.chunker.flush():
                         if metrics["t_first_sentence_ready"] is None:
                             metrics["t_first_sentence_ready"] = time.perf_counter()
-                        self.sentence_queue.put(rem)
-                        metrics["chunks_synthesized"] += 1
+                        while not self.cancel_event.is_set():
+                            try:
+                                self.sentence_queue.put(rem, timeout=0.1)
+                                metrics["chunks_synthesized"] += 1
+                                break
+                            except queue.Full:
+                                continue
 
             except Exception as e:
                 llm_exception.append(e)
                 self.cancel()
             finally:
                 # Notify TTS worker that text generation is complete
-                try:
-                    self.sentence_queue.put_nowait(None)
-                except queue.Full:
-                    pass
+                while not self.cancel_event.is_set():
+                    try:
+                        self.sentence_queue.put(None, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
 
         llm_thread = threading.Thread(
             target=llm_worker,

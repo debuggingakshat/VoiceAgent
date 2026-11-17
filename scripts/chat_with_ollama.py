@@ -139,40 +139,57 @@ def stream_chat(
         print("\033[1;92m🤖 Assistant:\033[0m ", end="", flush=True)
 
     with urlopen(request, timeout=args.timeout) as response:
-        for raw_line in response:
+        # Per-chunk read timeout prevents stream deadlocks if Ollama pauses mid-generation
+        try:
+            if hasattr(response, "fp") and hasattr(response.fp, "raw") and hasattr(response.fp.raw, "_sock"):
+                if response.fp.raw._sock is not None:
+                    response.fp.raw._sock.settimeout(5.0)
+        except Exception:
+            pass
+
+        try:
+            for raw_line in response:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if not raw_line.strip():
+                    continue
+                try:
+                    chunk = json.loads(raw_line)
+                except json.JSONDecodeError as error:
+                    raise RuntimeError("Ollama returned an invalid JSON stream.") from error
+
+                # Ignore dedicated Ollama thinking fields if present
+                content = chunk.get("message", {}).get("content", "")
+
+                # Filter out inline <think> ... </think> reasoning blocks
+                if "<think>" in content:
+                    in_thinking_block = True
+                    content = content.replace("<think>", "")
+                if "</think>" in content:
+                    in_thinking_block = False
+                    content = content.split("</think>", 1)[-1]
+
+                if in_thinking_block:
+                    continue
+
+                if content:
+                    if first_text_seconds is None and content.strip():
+                        first_text_seconds = time.perf_counter() - request_started
+                    text_parts.append(content)
+                    print(content, end="", flush=True)
+                    if on_token is not None:
+                        on_token(content)
+
+                if chunk.get("done") is True:
+                    final_chunk = chunk
+        except Exception as stream_err:
             if cancel_event is not None and cancel_event.is_set():
-                break
-            if not raw_line.strip():
-                continue
-            try:
-                chunk = json.loads(raw_line)
-            except json.JSONDecodeError as error:
-                raise RuntimeError("Ollama returned an invalid JSON stream.") from error
-
-            # Ignore dedicated Ollama thinking fields if present
-            content = chunk.get("message", {}).get("content", "")
-
-            # Filter out inline <think> ... </think> reasoning blocks
-            if "<think>" in content:
-                in_thinking_block = True
-                content = content.replace("<think>", "")
-            if "</think>" in content:
-                in_thinking_block = False
-                content = content.split("</think>", 1)[-1]
-
-            if in_thinking_block:
-                continue
-
-            if content:
-                if first_text_seconds is None and content.strip():
-                    first_text_seconds = time.perf_counter() - request_started
-                text_parts.append(content)
-                print(content, end="", flush=True)
-                if on_token is not None:
-                    on_token(content)
-
-            if chunk.get("done") is True:
-                final_chunk = chunk
+                pass
+            elif not text_parts:
+                raise
+            else:
+                # Gracefully recover if Ollama stream drops mid-sentence
+                pass
 
     total_seconds = time.perf_counter() - request_started
 
