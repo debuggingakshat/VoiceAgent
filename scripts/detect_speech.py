@@ -175,6 +175,7 @@ def listen_and_endpoint(
     streaming_stt: Any | None = None,
     turn_predictor: Any | None = None,
     verbose: bool = False,
+    initial_speech_frames: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
@@ -195,6 +196,25 @@ def listen_and_endpoint(
 
     last_speech_time: float | None = None
     turn_start_time: float | None = None
+
+    # Pre-Roll Carryover (Stage 18.3B): Seed speech from previous turn collision / barge-in
+    if initial_speech_frames:
+        state = "IN_SPEECH"
+        now_init = time.perf_counter()
+        speech_frame_count = len(initial_speech_frames)
+        turn_start_time = now_init - (speech_frame_count * (FRAME_SIZE / SAMPLE_RATE))
+        last_speech_time = now_init
+        speech_frames.extend(initial_speech_frames)
+        if streaming_stt is not None:
+            streaming_stt.reset()
+            for init_frame in initial_speech_frames:
+                streaming_stt.feed_frame(init_frame)
+        if verbose:
+            print(
+                f"\n\033[32m>>> Speech detected (resumed from collision with {speech_frame_count} pre-roll frames)! Speak now...\033[0m"
+            )
+        else:
+            print("\n\033[32m>>> Speech detected! Speak now...\033[0m")
 
     device_info = sd.query_devices(kind="input")
     if verbose:

@@ -150,6 +150,7 @@ class VoiceAgentCoordinator:
         self.logger = LatencyLogger()
         self.streaming_stt = StreamingSTT() if stream_stt else None
         self.turn_predictor = TurnPredictor(base_silence_ms=silence_threshold_ms, fast_silence_ms=288.0) if dynamic_turn_prediction else None
+        self.carryover_audio_frames: list[np.ndarray] = []
 
         # LLM Arguments namespace
         self.llm_args = argparse.Namespace(
@@ -226,6 +227,10 @@ class VoiceAgentCoordinator:
         # ----------------------------------------------------
         if self.verbose:
             print("[State: LISTENING] Speak into your microphone...")
+
+        initial_frames = list(self.carryover_audio_frames) if self.carryover_audio_frames else None
+        self.carryover_audio_frames.clear()
+
         endpoint_result = listen_and_endpoint(
             vad=self.vad,
             output_path=Path(f"recordings/processed/turn_{self.turn_counter}_user.wav"),
@@ -236,6 +241,7 @@ class VoiceAgentCoordinator:
             streaming_stt=self.streaming_stt if self.stream_stt else None,
             turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
             verbose=self.verbose,
+            initial_speech_frames=initial_frames,
         )
 
         if endpoint_result is None:
@@ -406,6 +412,12 @@ class VoiceAgentCoordinator:
                         f"\033[93mLatency: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms)\033[0m\n"
                         f"\033[2m[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\"\033[0m\n"
                     )
+
+                # Pre-Roll Carryover (Stage 18.3B): Preserve collision/barge-in audio frames for next turn
+                if stream_metrics.get("interruption_audio_frames"):
+                    self.carryover_audio_frames = list(stream_metrics["interruption_audio_frames"])
+                    if self.verbose:
+                        print(f"[Collision Carryover] Preserved {len(self.carryover_audio_frames)} audio frames for next turn pre-roll.")
 
             # Calculate pipelined timing
             t_first_audio = stream_metrics.get("t_playback_onset")
