@@ -73,6 +73,8 @@ class WhisperServerManager:
             "--port", str(self.port),
             "-t", "4",
             "-nt",
+            "--suppress-nst",
+            "-nth", "0.60",
         ]
         self.process = subprocess.Popen(
             cmd,
@@ -119,16 +121,71 @@ def get_default_server_manager() -> WhisperServerManager:
     return _DEFAULT_MANAGER
 
 
-def clean_transcript(raw_text: str) -> str:
-    """Strip whitespace and bracketed non-speech annotations."""
-    stripped = raw_text.strip()
-    if NON_SPEECH_PATTERN.match(stripped):
+def is_whisper_hallucination(text: str, no_speech_prob: float = 0.0) -> bool:
+    """Evaluate whether candidate transcript is a Whisper hallucination on noise or silence.
+
+    Defense layers:
+    1. Confidence score: no_speech_prob >= 0.60
+    2. Bracketed / parenthetical descriptors (e.g. [Music], (water splashing), (clicking))
+    3. YouTube & web training artifacts (e.g. 'Thank you for watching', 'Please subscribe')
+    4. Solitary ghost pronouns (e.g. 'you', 'you.')
+    5. Pure punctuation or empty whitespace
+    """
+    if no_speech_prob >= 0.60:
+        return True
+
+    stripped = text.strip()
+    if not stripped:
+        return True
+
+    # Strip bracketed/parenthetical tokens to check if any real speech remains
+    clean = re.sub(r"\[.*?\]|\(.*?\)", "", stripped).strip()
+    if not clean:
+        return True
+
+    # Match common YouTube / Web training artifacts
+    if re.match(
+        r"^(thanks?\s+for\s+watching[\.!]*|thank\s+you[\.!]*|thank\s+you\s+very\s+much[\.!]*|please\s+subscribe[\.!]*|like\s+and\s+subscribe[\.!]*|subtitles\s+by.*)$",
+        clean,
+        re.IGNORECASE,
+    ):
+        return True
+
+    # Match solitary phantom pronoun 'you' (Whisper silence prior)
+    if re.match(r"^you[\.!\?]*$", clean, re.IGNORECASE):
+        return True
+
+    # Match solitary punctuation / non-word symbols
+    if re.match(r"^[\s\.\?!,;:\-_~'\"*]+$", clean):
+        return True
+
+    return False
+
+
+def clean_transcript(raw_text: str, no_speech_prob: float = 0.0) -> str:
+    """Clean raw transcription text, stripping non-speech annotations and dropping hallucinations.
+
+    Returns:
+        Cleaned text string, or empty string '' if identified as a hallucination / non-speech.
+    """
+    if is_whisper_hallucination(raw_text, no_speech_prob=no_speech_prob):
         return ""
-    # Remove any trailing / leading artifacts
-    return stripped
+
+    # Strip embedded bracketed tags (e.g. "[Music] Hello" -> "Hello")
+    cleaned = re.sub(r"\[.*?\]|\(.*?\)", "", raw_text).strip()
+
+    # Re-verify cleaned text after stripping
+    if is_whisper_hallucination(cleaned, no_speech_prob=no_speech_prob):
+        return ""
+
+    return cleaned
 
 
-def build_multipart_body(wav_bytes: bytes, filename: str = "audio.wav") -> tuple[bytes, str]:
+def build_multipart_body(
+    wav_bytes: bytes,
+    filename: str = "audio.wav",
+    response_format: str = "json",
+) -> tuple[bytes, str]:
     """Construct a standard multipart/form-data payload with the audio file."""
     boundary = f"----VoiceAgentBoundary{int(time.time() * 1000)}"
     body = io.BytesIO()
@@ -140,19 +197,29 @@ def build_multipart_body(wav_bytes: bytes, filename: str = "audio.wav") -> tuple
     body.write(wav_bytes)
     body.write(b"\r\n")
 
-    # Form field: response_format = json
+    # Form field: response_format
     body.write(f"--{boundary}\r\n".encode("utf-8"))
     body.write(b'Content-Disposition: form-data; name="response_format"\r\n\r\n')
-    body.write(b"json\r\n")
+    body.write(response_format.encode("utf-8"))
+    body.write(b"\r\n")
 
     body.write(f"--{boundary}--\r\n".encode("utf-8"))
     content_type = f"multipart/form-data; boundary={boundary}"
     return body.getvalue(), content_type
 
 
-def transcribe_via_server(wav_bytes: bytes, server_url: str = DEFAULT_SERVER_URL, timeout: float = 10.0) -> str:
-    """Send WAV bytes to a running whisper-server instance via HTTP POST."""
-    data, content_type = build_multipart_body(wav_bytes)
+def transcribe_via_server(
+    wav_bytes: bytes,
+    server_url: str = DEFAULT_SERVER_URL,
+    timeout: float = 10.0,
+    response_format: str = "json",
+) -> tuple[str, float]:
+    """Send WAV bytes to a running whisper-server instance via HTTP POST.
+
+    Returns:
+        (raw_text, no_speech_prob)
+    """
+    data, content_type = build_multipart_body(wav_bytes, response_format=response_format)
     req = Request(
         server_url,
         data=data,
@@ -161,7 +228,13 @@ def transcribe_via_server(wav_bytes: bytes, server_url: str = DEFAULT_SERVER_URL
     )
     with urlopen(req, timeout=timeout) as response:
         resp_data = json.loads(response.read().decode("utf-8"))
-        return resp_data.get("text", "")
+        raw_text = resp_data.get("text", "")
+        no_speech_prob = 0.0
+        segments = resp_data.get("segments", [])
+        if segments:
+            no_speech_probs = [float(s.get("no_speech_prob", 0.0)) for s in segments]
+            no_speech_prob = float(np.mean(no_speech_probs)) if no_speech_probs else 0.0
+        return raw_text, no_speech_prob
 
 
 def transcribe_via_cli(
@@ -231,13 +304,14 @@ def transcribe(
 
     # Attempt 1: Try persistent whisper-server
     try:
-        raw_text = transcribe_via_server(wav_bytes, server_url=server_url)
+        raw_text, no_speech_prob = transcribe_via_server(wav_bytes, server_url=server_url)
         engine_used = "whisper-server (loopback)"
     except (URLError, TimeoutError, ConnectionRefusedError):
         if not allow_cli_fallback:
             raise
         # Fallback to CLI
         engine_used = "whisper-cli (subprocess fallback)"
+        no_speech_prob = 0.0
         if wav_path is None:
             # Write temporary WAV for CLI
             temp_path = Path("recordings/derived/_temp_turn_audio.wav")
@@ -250,14 +324,65 @@ def transcribe(
             raw_text = transcribe_via_cli(wav_path)
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
-    clean_text = clean_transcript(raw_text)
+    clean_text = clean_transcript(raw_text, no_speech_prob=no_speech_prob)
     return clean_text, latency_ms, engine_used
+
+
+def run_hallucination_self_tests() -> bool:
+    """Automated unit tests for Whisper hallucination filter (Stage 18.2B)."""
+    print("\n--- Running Whisper Hallucination Filter Self-Tests ---")
+
+    test_cases = [
+        # (raw_text, no_speech_prob, expected_is_hallucination)
+        (" you\n", 0.0, True),
+        ("You.", 0.0, True),
+        (" (water splashing)\n", 0.92, True),
+        (" [Music] ", 0.0, True),
+        ("Thank you.", 0.0, True),
+        ("Thanks for watching!", 0.0, True),
+        ("Please subscribe.", 0.0, True),
+        ("...", 0.0, True),
+        ("", 0.0, True),
+        ("Yes", 0.0, False),
+        ("Stop", 0.0, False),
+        ("Tell me two sentences about cars.", 0.0, False),
+        ("[Music] Tell me about cars.", 0.0, False),
+        ("Bye", 0.0, False),
+        ("Exit", 0.0, False),
+        ("Hi", 0.0, False),
+        ("Valid phrase with high no_speech_prob", 0.75, True),
+    ]
+
+    for i, (txt, prob, expected_hal) in enumerate(test_cases, 1):
+        is_hal = is_whisper_hallucination(txt, no_speech_prob=prob)
+        cleaned = clean_transcript(txt, no_speech_prob=prob)
+        assert is_hal == expected_hal, f"Case {i} failed for {repr(txt)}: got {is_hal}, expected {expected_hal}"
+        if expected_hal:
+            assert cleaned == "", f"Expected empty string for hallucination {repr(txt)}, got {repr(cleaned)}"
+        else:
+            assert len(cleaned) > 0, f"Expected non-empty string for valid speech {repr(txt)}"
+        print(f"  [Pass {i:2d}/17] {repr(txt):35} -> is_hal={is_hal!s:5} -> cleaned={repr(cleaned)}")
+
+    print("\n--- All 17 Whisper Hallucination Tests Passed Cleanly! ---")
+    return True
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Transcribe audio using whisper.cpp")
-    parser.add_argument("file", type=Path, help="path to 16 kHz WAV audio file")
+    parser.add_argument("file", nargs="?", type=Path, default=None, help="path to 16 kHz WAV audio file")
+    parser.add_argument(
+        "--test-hallucination",
+        action="store_true",
+        help="run automated unit tests for Whisper hallucination filtering",
+    )
     args = parser.parse_args()
+
+    if args.test_hallucination:
+        run_hallucination_self_tests()
+        return
+
+    if args.file is None:
+        parser.error("file is required unless running with --test-hallucination")
 
     print(f"Transcribing: {args.file}...")
     text, latency_ms, engine = transcribe(args.file)
