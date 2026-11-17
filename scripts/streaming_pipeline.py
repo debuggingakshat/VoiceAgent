@@ -530,6 +530,10 @@ class StreamingPipeline:
         if interruption_data["detected"] and not spoken_reply:
             spoken_reply = "[interrupted before speaking]"
 
+        # Join background threads before finalizing text metrics
+        llm_thread.join(timeout=2.0)
+        tts_thread.join(timeout=2.0)
+
         # Sanitize transcripts if repetition loop was detected
         if metrics.get("loop_detected"):
             metrics["assistant_reply"] = self.repetition_detector.sanitize_transcript(metrics.get("assistant_reply", ""))
@@ -539,10 +543,6 @@ class StreamingPipeline:
         metrics["spoken_reply"] = spoken_reply if spoken_reply else metrics["assistant_reply"]
         metrics["played_chunks"] = played_chunks
         metrics["samples_played_total"] = total_samples_played
-
-        # Join background threads
-        llm_thread.join(timeout=2.0)
-        tts_thread.join(timeout=2.0)
 
         if llm_exception and not metrics.get("stream_stalled", False):
             raise llm_exception[0]
