@@ -38,6 +38,7 @@ from chat_with_ollama import (
 )
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMPLE_RATE, SileroVAD
 from audio_backend import AudioBackend, get_audio_backend
+from repetition_detector import RepetitionDetector
 from text_chunker import TextChunker, truncate_sentence_to_duration
 
 
@@ -54,12 +55,14 @@ class StreamingPipeline:
         output_path: Path | None = None,
         play_audio: bool = True,
         enable_phrase_streaming: bool = True,
+        max_tokens: int = 200,
     ) -> None:
         self.voice = piper_voice
         self.sample_rate = self.voice.config.sample_rate
         self.chunker = chunker or TextChunker(enable_phrase_streaming=enable_phrase_streaming)
         self.output_path = output_path
         self.play_audio = play_audio
+        self.repetition_detector = RepetitionDetector(max_tokens=max_tokens)
 
         # Thread-safe queues with generous capacity to decouple token streaming from playback
         self.sentence_queue: queue.Queue[str | None] = queue.Queue(maxsize=64)
@@ -71,11 +74,12 @@ class StreamingPipeline:
         self.audio_backend: AudioBackend | None = None
 
     def reset(self) -> None:
-        """Reset internal chunker and clear queues."""
+        """Reset internal chunker, repetition detector, and clear queues."""
         self.cancel_event.clear()
         self.active_stream = None
         self.audio_backend = None
         self.chunker.reset()
+        self.repetition_detector.reset()
         # Drain queues if any residual items remain
         while not self.sentence_queue.empty():
             try:
@@ -204,6 +208,9 @@ class StreamingPipeline:
             "interruption_latency_ms": None,
             "interruption_sustained_ms": None,
             "interruption_audio": None,
+            "loop_detected": False,
+            "loop_pattern": None,
+            "loop_type": None,
         }
 
         # Start background TTS synthesis worker
@@ -219,6 +226,20 @@ class StreamingPipeline:
         def on_token(token: str) -> None:
             if self.cancel_event.is_set():
                 return
+
+            # Streaming Repetition & Runaway Loop Watchdog (Stage 18.4A)
+            loop_hit, loop_pat, loop_type = self.repetition_detector.add_token(token)
+            if loop_hit:
+                metrics["loop_detected"] = True
+                metrics["loop_pattern"] = loop_pat
+                metrics["loop_type"] = loop_type
+                print(
+                    f"\n\033[1;93m⚠️ [WATCHDOG] Degenerate LLM {loop_type} detected ('{loop_pat}'). "
+                    f"Halting stream to preserve conversational flow.\033[0m"
+                )
+                self.cancel()
+                return
+
             new_chunks = self.chunker.add_token(token)
             for c in new_chunks:
                 if metrics["t_first_sentence_ready"] is None:
@@ -475,6 +496,12 @@ class StreamingPipeline:
         spoken_reply = " ".join(spoken_parts).strip()
         if interruption_data["detected"] and not spoken_reply:
             spoken_reply = "[interrupted before speaking]"
+
+        # Sanitize transcripts if repetition loop was detected
+        if metrics.get("loop_detected"):
+            metrics["assistant_reply"] = self.repetition_detector.sanitize_transcript(metrics.get("assistant_reply", ""))
+            if spoken_reply and spoken_reply != "[interrupted before speaking]":
+                spoken_reply = self.repetition_detector.sanitize_transcript(spoken_reply)
 
         metrics["spoken_reply"] = spoken_reply if spoken_reply else metrics["assistant_reply"]
         metrics["played_chunks"] = played_chunks

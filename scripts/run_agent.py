@@ -391,6 +391,7 @@ class VoiceAgentCoordinator:
             collector.set_metadata("tts_audio_duration_sec", stream_metrics.get("audio_duration_sec"))
             collector.set_metadata("chunks_synthesized", stream_metrics.get("chunks_synthesized"))
             collector.set_metadata("chunks_played", stream_metrics.get("chunks_played"))
+            spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
             if stream_metrics.get("interrupted"):
                 interrupt_lat = stream_metrics.get("interruption_latency_ms", 0.0)
                 sustained_ms = stream_metrics.get("interruption_sustained_ms", 0.0)
@@ -399,7 +400,6 @@ class VoiceAgentCoordinator:
                 collector.set_metadata("pre_playback_collision", is_pre_playback)
                 collector.set_metadata("interruption_latency_ms", interrupt_lat)
                 collector.set_metadata("interruption_sustained_ms", sustained_ms)
-                spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
                 if is_pre_playback:
                     print(
                         f"\n\033[1;91m⚡ [TURN COLLISION DETECTED] User spoke during generation!\033[0m "
@@ -418,6 +418,14 @@ class VoiceAgentCoordinator:
                     self.carryover_audio_frames = list(stream_metrics["interruption_audio_frames"])
                     if self.verbose:
                         print(f"[Collision Carryover] Preserved {len(self.carryover_audio_frames)} audio frames for next turn pre-roll.")
+
+            if stream_metrics.get("loop_detected"):
+                loop_pat = stream_metrics.get("loop_pattern", "unknown")
+                loop_type = stream_metrics.get("loop_type", "repetition")
+                print(
+                    f"\n\033[1;93m⚠️ [WATCHDOG ACTIVATED] Degenerate LLM {loop_type} caught: '{loop_pat}'.\033[0m\n"
+                    f"\033[2m[Context Preservation] Truncated assistant reply to: \"{spoken_reply}\"\033[0m\n"
+                )
 
             # Calculate pipelined timing
             t_first_audio = stream_metrics.get("t_playback_onset")
