@@ -43,6 +43,7 @@ from text_chunker import TextChunker, truncate_sentence_to_duration
 
 
 DEFAULT_VOICE_MODEL = Path("models/piper/en_US-lessac-medium.onnx")
+DEFAULT_FALLBACK_RECOVERY_PHRASE = "I'm sorry, I had a brief delay processing that. Could you repeat your question?"
 
 
 class StreamingPipeline:
@@ -56,6 +57,7 @@ class StreamingPipeline:
         play_audio: bool = True,
         enable_phrase_streaming: bool = True,
         max_tokens: int = 200,
+        fallback_recovery_phrase: str = DEFAULT_FALLBACK_RECOVERY_PHRASE,
     ) -> None:
         self.voice = piper_voice
         self.sample_rate = self.voice.config.sample_rate
@@ -63,6 +65,7 @@ class StreamingPipeline:
         self.output_path = output_path
         self.play_audio = play_audio
         self.repetition_detector = RepetitionDetector(max_tokens=max_tokens)
+        self.fallback_recovery_phrase = fallback_recovery_phrase
 
         # Thread-safe queues with generous capacity to decouple token streaming from playback
         self.sentence_queue: queue.Queue[str | None] = queue.Queue(maxsize=64)
@@ -211,6 +214,8 @@ class StreamingPipeline:
             "loop_detected": False,
             "loop_pattern": None,
             "loop_type": None,
+            "stream_stalled": False,
+            "stall_error": None,
         }
 
         # Start background TTS synthesis worker
@@ -286,16 +291,44 @@ class StreamingPipeline:
                                 continue
 
             except Exception as e:
-                llm_exception.append(e)
-                self.cancel()
+                # Inter-Token Stall & Connection Drop Recovery (Stage 18.4B)
+                if not self.cancel_event.is_set():
+                    metrics["stream_stalled"] = True
+                    metrics["stall_error"] = str(e)
+                    print(
+                        f"\n\033[1;93m⚠️ [WATCHDOG] Ollama stream dropped or timed out ({type(e).__name__}: {e}). "
+                        f"Engaging conversational recovery fallback.\033[0m"
+                    )
+                    # If nothing was synthesized yet, speak the conversational recovery phrase
+                    if metrics["chunks_synthesized"] == 0:
+                        recovery_text = self.fallback_recovery_phrase
+                        metrics["assistant_reply"] = recovery_text
+                        metrics["t_llm_stream_end"] = time.perf_counter()
+                        try:
+                            self.sentence_queue.put(recovery_text, timeout=0.5)
+                            metrics["chunks_synthesized"] += 1
+                        except queue.Full:
+                            pass
+                    else:
+                        # Partial speech already synthesized; flush residual chunker buffer
+                        for rem in self.chunker.flush():
+                            try:
+                                self.sentence_queue.put(rem, timeout=0.1)
+                                metrics["chunks_synthesized"] += 1
+                                break
+                            except queue.Full:
+                                pass
+                else:
+                    llm_exception.append(e)
             finally:
                 # Notify TTS worker that text generation is complete
-                while not self.cancel_event.is_set():
-                    try:
-                        self.sentence_queue.put(None, timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
+                if not self.cancel_event.is_set():
+                    while not self.cancel_event.is_set():
+                        try:
+                            self.sentence_queue.put(None, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
 
         llm_thread = threading.Thread(
             target=llm_worker,
@@ -511,7 +544,7 @@ class StreamingPipeline:
         llm_thread.join(timeout=2.0)
         tts_thread.join(timeout=2.0)
 
-        if llm_exception:
+        if llm_exception and not metrics.get("stream_stalled", False):
             raise llm_exception[0]
 
         # Calculate final audio statistics

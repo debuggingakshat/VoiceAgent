@@ -143,7 +143,8 @@ def stream_chat(
         try:
             if hasattr(response, "fp") and hasattr(response.fp, "raw") and hasattr(response.fp.raw, "_sock"):
                 if response.fp.raw._sock is not None:
-                    response.fp.raw._sock.settimeout(5.0)
+                    stall_timeout = getattr(args, "stall_timeout", 5.0)
+                    response.fp.raw._sock.settimeout(stall_timeout)
         except Exception:
             pass
 

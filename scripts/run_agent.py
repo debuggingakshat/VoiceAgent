@@ -427,6 +427,13 @@ class VoiceAgentCoordinator:
                     f"\033[2m[Context Preservation] Truncated assistant reply to: \"{spoken_reply}\"\033[0m\n"
                 )
 
+            if stream_metrics.get("stream_stalled"):
+                stall_err = stream_metrics.get("stall_error", "Connection stall")
+                print(
+                    f"\n\033[1;93m⚠️ [WATCHDOG ACTIVATED] Ollama stream stall recovered ({stall_err}).\033[0m\n"
+                    f"\033[2m[Conversational Recovery] Assistant spoke fallback phrase to user without freezing audio loop.\033[0m\n"
+                )
+
             # Calculate pipelined timing
             t_first_audio = stream_metrics.get("t_playback_onset")
             t_last_speech = vad_metrics.get("t_last_speech")
