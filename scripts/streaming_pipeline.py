@@ -288,6 +288,7 @@ class StreamingPipeline:
         barge_in_thread: threading.Thread | None = None
         interruption_data: dict[str, Any] = {
             "detected": False,
+            "pre_playback_collision": False,
             "t_onset": None,
             "t_abort": None,
             "sustained_ms": 0.0,
@@ -305,20 +306,18 @@ class StreamingPipeline:
 
                         def monitor_mic() -> None:
                             try:
-                                # Continuously flush stale mic samples while LLM generates / TTS buffers
-                                while not self.cancel_event.is_set() and backend.is_running():
-                                    if metrics["t_playback_onset"] is None:
-                                        backend.clear_capture()
-                                        time.sleep(0.01)
-                                        continue
-                                    break
-
-                                # Playback has physically started: clear ring buffer and reset VAD state
-                                backend.clear_capture()
-                                vad.reset()
                                 sustained_frames = 0
+                                is_pre_playback = True
 
                                 while not self.cancel_event.is_set() and backend.is_running():
+                                    # If playback physically starts on speakers, transition state
+                                    if metrics["t_playback_onset"] is not None and is_pre_playback:
+                                        # Playback started: clear residual buffer and reset VAD state for AEC
+                                        backend.clear_capture()
+                                        vad.reset()
+                                        sustained_frames = 0
+                                        is_pre_playback = False
+
                                     # Read echo-cancelled mic audio from CoreAudio hardware DSP (blocking for 512 samples)
                                     chunk_flat = backend.read_mic(FRAME_SIZE, blocking=True)
                                     if self.cancel_event.is_set() or not backend.is_running():
@@ -334,6 +333,7 @@ class StreamingPipeline:
 
                                         if sustained_frames >= required_frames:
                                             interruption_data["detected"] = True
+                                            interruption_data["pre_playback_collision"] = is_pre_playback
                                             interruption_data["t_abort"] = time.perf_counter()
                                             interruption_data["sustained_ms"] = sustained_frames * 32.0
                                             self.cancel()
@@ -445,6 +445,7 @@ class StreamingPipeline:
 
         if interruption_data["detected"]:
             metrics["interrupted"] = True
+            metrics["pre_playback_collision"] = interruption_data.get("pre_playback_collision", False)
             metrics["t_interruption_onset"] = interruption_data["t_onset"]
             metrics["t_interruption_abort"] = interruption_data["t_abort"]
             metrics["interruption_sustained_ms"] = interruption_data.get("sustained_ms", 0.0)
@@ -452,6 +453,7 @@ class StreamingPipeline:
                 metrics["interruption_latency_ms"] = (interruption_data["t_abort"] - interruption_data["t_onset"]) * 1000.0
             if interruption_data["audio_frames"]:
                 metrics["interruption_audio"] = np.concatenate(interruption_data["audio_frames"])
+                metrics["interruption_audio_frames"] = list(interruption_data["audio_frames"])
 
         # Construct sample-accurate vocalized text reflecting what the user actually heard
         spoken_parts: list[str] = []

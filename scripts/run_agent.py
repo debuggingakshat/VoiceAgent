@@ -388,15 +388,24 @@ class VoiceAgentCoordinator:
             if stream_metrics.get("interrupted"):
                 interrupt_lat = stream_metrics.get("interruption_latency_ms", 0.0)
                 sustained_ms = stream_metrics.get("interruption_sustained_ms", 0.0)
+                is_pre_playback = stream_metrics.get("pre_playback_collision", False)
                 collector.set_metadata("interrupted", True)
+                collector.set_metadata("pre_playback_collision", is_pre_playback)
                 collector.set_metadata("interruption_latency_ms", interrupt_lat)
                 collector.set_metadata("interruption_sustained_ms", sustained_ms)
                 spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
-                print(
-                    f"\n\033[1;91m🛑 [BARGE-IN DETECTED] Playback halted by user interruption!\033[0m "
-                    f"\033[93mLatency: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms)\033[0m\n"
-                    f"\033[2m[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\"\033[0m\n"
-                )
+                if is_pre_playback:
+                    print(
+                        f"\n\033[1;91m⚡ [TURN COLLISION DETECTED] User spoke during generation!\033[0m "
+                        f"\033[93mGeneration aborted in {interrupt_lat:.1f} ms before speaker onset.\033[0m\n"
+                        f"\033[2m[User Precedence] Assistant yielded to user prompt without playing outdated reply.\033[0m\n"
+                    )
+                else:
+                    print(
+                        f"\n\033[1;91m🛑 [BARGE-IN DETECTED] Playback halted by user interruption!\033[0m "
+                        f"\033[93mLatency: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms)\033[0m\n"
+                        f"\033[2m[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\"\033[0m\n"
+                    )
 
             # Calculate pipelined timing
             t_first_audio = stream_metrics.get("t_playback_onset")
