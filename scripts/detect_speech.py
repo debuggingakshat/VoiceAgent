@@ -158,7 +158,7 @@ def is_impulsive_transient(
     """
     metrics = compute_dsp_metrics(audio, sample_rate=sample_rate)
     # Impulsive transient: both spectral flatness and high-frequency energy ratio exceed thresholds
-    is_transient = bool(metrics["sfm"] >= sfm_threshold and metrics["hfer"] >= hfer_threshold)
+    is_transient = (metrics["sfm"] >= sfm_threshold) and (metrics["hfer"] >= hfer_threshold)
     return is_transient, metrics
 
 
@@ -235,7 +235,7 @@ def listen_and_endpoint(
     with stream:
         listen_frame_count = 0
         while True:
-            audio_chunk, overflowed = stream.read(FRAME_SIZE)
+            audio_chunk, _ = stream.read(FRAME_SIZE)
             chunk_flat = audio_chunk.flatten()
             now = time.perf_counter()
             prob = vad.step(chunk_flat)
@@ -524,7 +524,6 @@ def main() -> None:
         return
 
     # If neither flag passed, default to showing help or running a demo on a recorded file
-    parser = argparse.ArgumentParser()
     print("Provide either --file <path_to_wav> to inspect an audio clip, or --listen to capture live speech.")
     print("Run with --help for all available options.")
 
