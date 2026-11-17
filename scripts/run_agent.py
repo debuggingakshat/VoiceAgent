@@ -128,7 +128,8 @@ class VoiceAgentCoordinator:
         dynamic_turn_prediction: bool = True,
         listen_timeout_sec: float = 20.0,
         enable_barge_in: bool = True,
-        interruption_watermark_ms: float = 160.0,
+        interruption_watermark_ms: float = 96.0,
+        interruption_prob_threshold: float = 0.55,
         verbose: bool = False,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
@@ -142,6 +143,7 @@ class VoiceAgentCoordinator:
         self.listen_timeout_sec = listen_timeout_sec
         self.enable_barge_in = enable_barge_in
         self.interruption_watermark_ms = interruption_watermark_ms
+        self.interruption_prob_threshold = interruption_prob_threshold
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -353,6 +355,7 @@ class VoiceAgentCoordinator:
                     vad=self.vad,
                     enable_barge_in=self.enable_barge_in,
                     interruption_watermark_ms=self.interruption_watermark_ms,
+                    interruption_prob_threshold=self.interruption_prob_threshold,
                 )
             except Exception as error:
                 print(f"[Streaming Error] Failed during turn execution: {error}")
@@ -677,6 +680,12 @@ def main() -> None:
         help="minimum contiguous speech duration in milliseconds to qualify an interruption and reject transient clicks (default: 96 ms)",
     )
     parser.add_argument(
+        "--interruption-threshold",
+        type=float,
+        default=0.55,
+        help="Silero VAD speech probability threshold for barge-in interruption (default: 0.55)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -697,6 +706,7 @@ def main() -> None:
         listen_timeout_sec=args.listen_timeout_sec,
         enable_barge_in=args.barge_in,
         interruption_watermark_ms=args.interruption_watermark_ms,
+        interruption_prob_threshold=args.interruption_threshold,
         verbose=args.verbose,
     )
     agent.loop()

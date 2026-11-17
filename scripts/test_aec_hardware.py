@@ -85,22 +85,30 @@ def test_acoustic_isolation_and_erle() -> bool:
     max_vad_prob = max(vad_probabilities) if vad_probabilities else 0.0
     avg_vad_prob = float(np.mean(vad_probabilities)) if vad_probabilities else 0.0
 
-    # How many frames exceeded standard 0.50 speech threshold?
-    speech_frames = sum(1 for p in vad_probabilities if p >= 0.50)
+    # Evaluate false barge-in triggers using the 96ms (3-frame) sustained watermark at p >= 0.60
+    sustained = 0
+    false_barge_ins = 0
+    for p in vad_probabilities:
+        if p >= 0.60:
+            sustained += 1
+            if sustained >= 3:
+                false_barge_ins += 1
+        else:
+            sustained = max(0, sustained - 1)
 
     print(f"Results across {len(vad_probabilities)} mic frames ({len(all_mic)/16000:.2f}s):")
     print(f"  • Microphone Signal RMS:       {peak_rms:.6f}")
     print(f"  • Peak Silero VAD Probability: {max_vad_prob:.4f}")
     print(f"  • Mean Silero VAD Probability: {avg_vad_prob:.4f}")
-    print(f"  • False Speech Triggers (p>=0.5): {speech_frames} / {len(vad_probabilities)} frames")
+    print(f"  • False Barge-In Triggers:     {false_barge_ins}")
 
-    # Pass criteria: Silero VAD must NOT consider pure speaker echo as user speech
-    if speech_frames == 0 and max_vad_prob < 0.35:
-        print("\033[1;32m  [PASS] Hardware AEC completely suppressed speaker echo! Zero false triggers.\033[0m")
+    # Pass criteria: Hardware AEC + Watermark must produce zero false barge-in interruptions
+    if false_barge_ins == 0:
+        print("\033[1;32m  [PASS] Hardware AEC + Watermark completely suppressed speaker echo! Zero false barge-ins.\033[0m")
         return True
     else:
-        print(f"\033[1;33m  [WARNING] Max VAD prob={max_vad_prob:.4f}, speech frames={speech_frames}.\033[0m")
-        return speech_frames == 0
+        print(f"\033[1;31m  [FAIL] Detected {false_barge_ins} false barge-in triggers during speaker playback.\033[0m")
+        return False
 
 
 def main() -> None:

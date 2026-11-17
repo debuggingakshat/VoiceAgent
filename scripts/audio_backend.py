@@ -36,12 +36,20 @@ class AudioBackend(ABC):
         """Write synthesized float32 audio samples to speakers."""
 
     @abstractmethod
-    def read_mic(self, num_samples: int = 512) -> np.ndarray:
+    def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         """Read captured (and echo-cancelled) float32 microphone samples at 16,000 Hz."""
+
+    @abstractmethod
+    def mic_available(self) -> int:
+        """Return number of captured microphone samples waiting in input buffer."""
 
     @abstractmethod
     def clear_playback(self) -> None:
         """Purge any pending playback audio for instant barge-in."""
+
+    @abstractmethod
+    def clear_capture(self) -> None:
+        """Purge any stale captured microphone samples recorded before playback onset."""
 
     @abstractmethod
     def playback_queued(self) -> int:
@@ -99,11 +107,17 @@ class CoreAudioVPIOBackend(AudioBackend):
 
         return self.vpio.write_speaker(audio)
 
-    def read_mic(self, num_samples: int = 512) -> np.ndarray:
-        return self.vpio.read_mic(num_samples)
+    def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
+        return self.vpio.read_mic(num_samples, blocking=blocking)
+
+    def mic_available(self) -> int:
+        return self.vpio.mic_available()
 
     def clear_playback(self) -> None:
         self.vpio.clear_playback()
+
+    def clear_capture(self) -> None:
+        self.vpio.clear_capture()
 
     def playback_queued(self) -> int:
         return self.vpio.playback_queued()
@@ -149,11 +163,17 @@ class WebRTCAEC3Backend(AudioBackend):
         # In WebRTC AEC3, speaker audio is fed to APM render stream as the reference signal
         return len(audio)
 
-    def read_mic(self, num_samples: int = 512) -> np.ndarray:
+    def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         # Captured mic audio is filtered through APM capture stream
         return np.zeros(num_samples, dtype=np.float32)
 
+    def mic_available(self) -> int:
+        return 0
+
     def clear_playback(self) -> None:
+        pass
+
+    def clear_capture(self) -> None:
         pass
 
     def playback_queued(self) -> int:
@@ -185,10 +205,16 @@ class StandardSoundDeviceBackend(AudioBackend):
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
         return len(audio)
 
-    def read_mic(self, num_samples: int = 512) -> np.ndarray:
+    def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         return np.zeros(num_samples, dtype=np.float32)
 
+    def mic_available(self) -> int:
+        return 0
+
     def clear_playback(self) -> None:
+        pass
+
+    def clear_capture(self) -> None:
         pass
 
     def playback_queued(self) -> int:

@@ -82,6 +82,9 @@ class CoreAudioVPIO:
         self._lib.vpio_clear_playback.argtypes = []
         self._lib.vpio_clear_playback.restype = None
 
+        self._lib.vpio_clear_capture.argtypes = []
+        self._lib.vpio_clear_capture.restype = None
+
         self._lib.vpio_is_running.argtypes = []
         self._lib.vpio_is_running.restype = c_int
 
@@ -126,10 +129,14 @@ class CoreAudioVPIO:
         ptr = audio.ctypes.data_as(POINTER(c_float))
         return self._lib.vpio_write_speaker(ptr, n_samples)
 
-    def read_mic(self, num_samples: int = 512) -> np.ndarray:
+    def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         """Read echo-cancelled microphone samples. Returns float32 numpy array."""
         if not self._is_open or num_samples <= 0:
             return np.zeros(num_samples, dtype=np.float32)
+
+        if blocking:
+            while self._is_open and self.is_running() and self._lib.vpio_get_mic_available() < num_samples:
+                time.sleep(0.005)
 
         out_arr = np.zeros(num_samples, dtype=np.float32)
         ptr = out_arr.ctypes.data_as(POINTER(c_float))
@@ -151,6 +158,11 @@ class CoreAudioVPIO:
         """Immediately purge pending speaker playback audio (for instant barge-in)."""
         if self._is_open:
             self._lib.vpio_clear_playback()
+
+    def clear_capture(self) -> None:
+        """Purge any stale microphone samples recorded before playback onset."""
+        if self._is_open:
+            self._lib.vpio_clear_capture()
 
     def close(self) -> None:
         """Tear down and release CoreAudio resources."""

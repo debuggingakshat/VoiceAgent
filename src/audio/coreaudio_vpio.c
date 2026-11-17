@@ -266,12 +266,12 @@ int vpio_init(int sample_rate) {
         return -9;
     }
 
-    // Ensure Voice Processing (AEC) is NOT bypassed
+    // Ensure Voice Processing (AEC) is active
     UInt32 bypassAEC = 0;
     AudioUnitSetProperty(g_vpio.audio_unit, kAUVoiceIOProperty_BypassVoiceProcessing, kAudioUnitScope_Global, 0, &bypassAEC, sizeof(bypassAEC));
 
-    // Enable Automatic Gain Control (AGC)
-    UInt32 enableAGC = 1;
+    // Disable Automatic Gain Control (AGC) to prevent boosting residual echo into false triggers
+    UInt32 enableAGC = 0;
     AudioUnitSetProperty(g_vpio.audio_unit, kAUVoiceIOProperty_VoiceProcessingEnableAGC, kAudioUnitScope_Global, 0, &enableAGC, sizeof(enableAGC));
 
     status = AudioUnitInitialize(g_vpio.audio_unit);
@@ -351,6 +351,12 @@ int vpio_get_playback_queued(void) {
 void vpio_clear_playback(void) {
     if (g_vpio.is_initialized) {
         ring_buffer_clear(&g_vpio.playback_ring);
+    }
+}
+
+void vpio_clear_capture(void) {
+    if (g_vpio.is_initialized) {
+        ring_buffer_clear(&g_vpio.capture_ring);
     }
 }
 

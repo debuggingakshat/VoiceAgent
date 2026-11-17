@@ -174,8 +174,8 @@ class StreamingPipeline:
         messages: list[dict[str, str]],
         vad: SileroVAD | None = None,
         enable_barge_in: bool = True,
-        interruption_watermark_ms: float = 160.0,
-        interruption_prob_threshold: float = 0.80,
+        interruption_watermark_ms: float = 96.0,
+        interruption_prob_threshold: float = 0.55,
     ) -> dict[str, Any]:
         """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
         self.reset()
@@ -305,11 +305,25 @@ class StreamingPipeline:
 
                         def monitor_mic() -> None:
                             try:
+                                # Continuously flush stale mic samples while LLM generates / TTS buffers
+                                while not self.cancel_event.is_set() and backend.is_running():
+                                    if metrics["t_playback_onset"] is None:
+                                        backend.clear_capture()
+                                        time.sleep(0.01)
+                                        continue
+                                    break
+
+                                # Playback has physically started: clear ring buffer and reset VAD state
+                                backend.clear_capture()
                                 vad.reset()
                                 sustained_frames = 0
+
                                 while not self.cancel_event.is_set() and backend.is_running():
-                                    # Read echo-cancelled mic audio from CoreAudio hardware DSP
-                                    chunk_flat = backend.read_mic(FRAME_SIZE)
+                                    # Read echo-cancelled mic audio from CoreAudio hardware DSP (blocking for 512 samples)
+                                    chunk_flat = backend.read_mic(FRAME_SIZE, blocking=True)
+                                    if self.cancel_event.is_set() or not backend.is_running():
+                                        break
+
                                     prob = vad.step(chunk_flat)
 
                                     if prob >= interruption_prob_threshold:
