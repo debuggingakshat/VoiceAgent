@@ -107,6 +107,61 @@ def analyze_file(file_path: Path, vad: SileroVAD, threshold: float = 0.5) -> Non
     print(f"[{timeline}]")
 
 
+def compute_dsp_metrics(audio: np.ndarray, sample_rate: int = 16000) -> dict[str, float]:
+    """Extract acoustic features (Spectral Flatness, Zero-Crossing Rate, High-Frequency Energy).
+
+    Acoustic features computed:
+    1. Zero-Crossing Rate (ZCR):
+       Fraction of time-domain sign changes. High for broadband friction and impact clicks.
+    2. Spectral Flatness Measure (SFM / Wiener Entropy):
+       Ratio of geometric mean to arithmetic mean of power spectral density.
+       Near 0.0 for harmonic human voiced vowels; near 1.0 for flat broadband noise and clicks.
+    3. High-Frequency Energy Ratio (HFER):
+       Fraction of total power spectrum above 3000 Hz.
+       Human speech has bulk energy below 2500 Hz; plastic mechanical clicks have high HF energy.
+    """
+    if len(audio) < 256:
+        return {"sfm": 0.0, "zcr": 0.0, "hfer": 0.0}
+
+    # Zero Crossing Rate
+    zcr = float(np.mean(np.abs(np.diff(np.signbit(audio)))))
+
+    # Power Spectrum via real FFT
+    fft_vals = np.abs(np.fft.rfft(audio))
+    psd = fft_vals**2 + 1e-12
+
+    # Spectral Flatness Measure (Wiener Entropy)
+    log_psd = np.log(psd)
+    geo_mean = np.exp(np.mean(log_psd))
+    ari_mean = np.mean(psd)
+    sfm = float(geo_mean / ari_mean) if ari_mean > 0 else 0.0
+
+    # High-Frequency Energy Ratio (energy >= 3000 Hz / total energy)
+    freqs = np.fft.rfftfreq(len(audio), 1.0 / sample_rate)
+    high_mask = freqs >= 3000.0
+    total_energy = float(np.sum(psd))
+    hfer = float(np.sum(psd[high_mask]) / total_energy) if total_energy > 0 else 0.0
+
+    return {"sfm": sfm, "zcr": zcr, "hfer": hfer}
+
+
+def is_impulsive_transient(
+    audio: np.ndarray,
+    sample_rate: int = 16000,
+    sfm_threshold: float = 0.40,
+    hfer_threshold: float = 0.40,
+) -> tuple[bool, dict[str, float]]:
+    """Determine whether an audio segment is an impulsive non-speech transient (e.g. keyclick, desk tap).
+
+    Returns:
+        (is_transient, metrics_dict)
+    """
+    metrics = compute_dsp_metrics(audio, sample_rate=sample_rate)
+    # Impulsive transient: both spectral flatness and high-frequency energy ratio exceed thresholds
+    is_transient = bool(metrics["sfm"] >= sfm_threshold and metrics["hfer"] >= hfer_threshold)
+    return is_transient, metrics
+
+
 def listen_and_endpoint(
     vad: SileroVAD,
     output_path: Path | None = None,
@@ -225,9 +280,29 @@ def listen_and_endpoint(
                 if silence_counter >= silence_frames_needed:
                     decision_time = now
                     if speech_frame_count >= min_speech_frames:
+                        captured_audio = np.concatenate(speech_frames)
+
+                        # DSP Transient Discriminator (Stage 18.2A)
+                        is_transient, dsp_metrics = is_impulsive_transient(captured_audio, sample_rate=SAMPLE_RATE)
+                        if is_transient:
+                            print(
+                                f"\033[33m>>> Transient noise filtered "
+                                f"(SFM={dsp_metrics['sfm']:.2f}, HFER={dsp_metrics['hfer']:.2f}); listening resumed...\033[0m"
+                            )
+                            if verbose:
+                                print(f"    [DSP Debug] ZCR={dsp_metrics['zcr']:.3f}, frames={speech_frame_count}")
+                            state = "LISTENING"
+                            speech_frames.clear()
+                            pre_roll_buffer.clear()
+                            speech_frame_count = 0
+                            silence_counter = 0
+                            if streaming_stt is not None:
+                                streaming_stt.reset()
+                            continue
+
                         state = "ENDPOINT"
                         endpoint_delay_ms = (decision_time - (last_speech_time or decision_time)) * 1000.0
-                        total_speech_sec = len(speech_frames) * FRAME_SIZE / SAMPLE_RATE
+                        total_speech_sec = len(captured_audio) / SAMPLE_RATE
 
                         # Finalize streaming STT if active
                         stream_text: str | None = None
@@ -241,8 +316,6 @@ def listen_and_endpoint(
                             print(f"Spoken audio duration: {total_speech_sec:.2f} s ({len(speech_frames)} frames)")
                             print(f"Endpointing decision delay: {endpoint_delay_ms:.2f} ms")
                             print(f"Speech frames detected: {speech_frame_count} ({speech_frame_count * 0.032:.2f} s active speech)")
-
-                        captured_audio = np.concatenate(speech_frames)
 
                         if output_path is not None:
                             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -353,11 +426,65 @@ def parse_args() -> argparse.Namespace:
         default=300.0,
         help="audio pre-roll in milliseconds to retain before speech onset (default: 300 ms)",
     )
+    parser.add_argument(
+        "--test-dsp",
+        action="store_true",
+        help="run automated self-tests for the DSP transient discriminator",
+    )
     return parser.parse_args()
+
+
+def run_dsp_self_tests() -> bool:
+    """Automated verification suite for DSP Transient Discriminator (Stage 18.2A)."""
+    print("\n--- Running DSP Transient Discriminator Self-Tests ---")
+
+    # Test 1: Voiced Harmonic Speech (150 Hz harmonic tone)
+    t = np.linspace(0, 0.5, 8000, endpoint=False)
+    speech = (
+        0.6 * np.sin(2 * np.pi * 150 * t)
+        + 0.3 * np.sin(2 * np.pi * 300 * t)
+        + 0.4 * np.sin(2 * np.pi * 800 * t)
+        + 0.2 * np.sin(2 * np.pi * 1200 * t)
+    ).astype(np.float32)
+    is_tr, m = is_impulsive_transient(speech)
+    assert not is_tr, f"Expected voiced speech NOT to be transient, got {is_tr} with {m}"
+    print(f"  [Pass 1/4] Voiced speech correctly classified as speech (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
+
+    # Test 2: Keystroke Click Impulses
+    clicks = np.zeros(8000, dtype=np.float32)
+    for pos in [1000, 3000, 5000]:
+        clicks[pos : pos + 100] = np.random.randn(100) * np.exp(-np.linspace(0, 5, 100))
+    is_tr, m = is_impulsive_transient(clicks)
+    assert is_tr, f"Expected keystroke clicks to be transient, got {is_tr} with {m}"
+    print(f"  [Pass 2/4] Mechanical keystrokes correctly identified as transient (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
+
+    # Test 3: White Noise / Environmental Hiss
+    noise = (np.random.randn(8000) * 0.05).astype(np.float32)
+    is_tr, m = is_impulsive_transient(noise)
+    assert is_tr, f"Expected white noise to be transient/noise, got {is_tr} with {m}"
+    print(f"  [Pass 3/4] High-frequency white noise correctly identified as non-speech (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
+
+    # Test 4: Real User Spoken Audio File (if present)
+    real_sample = Path("recordings/processed/turn_1_user.wav")
+    if real_sample.exists():
+        samples, sr = load_pcm16_wav(real_sample)
+        is_tr, m = is_impulsive_transient(samples.flatten(), sample_rate=sr)
+        assert not is_tr, f"Expected real user speech NOT to be transient, got {is_tr} with {m}"
+        print(f"  [Pass 4/4] Real user spoken audio correctly classified as speech (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
+    else:
+        print("  [Pass 4/4] Real sample skipped (not present); synthetic checks complete.")
+
+    print("\n--- All DSP Transient Discriminator Self-Tests Passed Cleanly! ---")
+    return True
 
 
 def main() -> None:
     args = parse_args()
+
+    if args.test_dsp:
+        run_dsp_self_tests()
+        return
+
     vad = SileroVAD(DEFAULT_VAD_MODEL)
 
     if args.file is not None:
