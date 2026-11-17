@@ -105,10 +105,18 @@ class CoreAudioVPIOBackend(AudioBackend):
             t_tgt = np.linspace(0.0, 1.0, n_tgt, endpoint=False, dtype=np.float32)
             audio = np.interp(t_tgt, t_src, audio).astype(np.float32)
 
-        return self.vpio.write_speaker(audio)
+        try:
+            return self.vpio.write_speaker(audio)
+        except Exception as err:
+            print(f"\033[1;93m⚠️ [AUDIO DISCONNECT] CoreAudio VPIO write failed ({err}). Handling gracefully.\033[0m")
+            return len(audio)
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
-        return self.vpio.read_mic(num_samples, blocking=blocking)
+        try:
+            return self.vpio.read_mic(num_samples, blocking=blocking)
+        except Exception as err:
+            print(f"\033[1;93m⚠️ [AUDIO DISCONNECT] CoreAudio VPIO read failed ({err}). Handling gracefully.\033[0m")
+            return np.zeros(num_samples, dtype=np.float32)
 
     def mic_available(self) -> int:
         return self.vpio.mic_available()
@@ -192,17 +200,82 @@ class WebRTCAEC3Backend(AudioBackend):
 class StandardSoundDeviceBackend(AudioBackend):
     """Cross-platform fallback driver using PortAudio / sounddevice (for Windows, Linux, or headphones)."""
 
-    def __init__(self, sample_rate: int = 16000) -> None:
+    def __init__(self, sample_rate: int = 16000, device: str | int | None = None) -> None:
         self.sample_rate = sample_rate
+        self.device = device
         self._is_running = False
+        self._stream: Any = None
 
     def start(self) -> None:
         self._is_running = True
+        try:
+            import sounddevice as sd
+            dev_idx, _ = resolve_audio_device(self.device, kind="output")
+            self._stream = sd.OutputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="float32",
+                device=dev_idx,
+            )
+            self._stream.start()
+        except Exception:
+            self._stream = None
 
     def stop(self) -> None:
         self._is_running = False
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
 
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
+        if not self._is_running or len(audio) == 0:
+            return 0
+        if audio.dtype != np.float32:
+            audio = audio.astype(np.float32)
+
+        # Fast real-time resampling if source rate differs
+        if source_rate != self.sample_rate:
+            n_src = len(audio)
+            n_tgt = round(n_src * (self.sample_rate / source_rate))
+            if n_tgt <= 0:
+                return 0
+            t_src = np.linspace(0.0, 1.0, n_src, endpoint=False, dtype=np.float32)
+            t_tgt = np.linspace(0.0, 1.0, n_tgt, endpoint=False, dtype=np.float32)
+            audio = np.interp(t_tgt, t_src, audio).astype(np.float32)
+
+        if self._stream is not None:
+            try:
+                self._stream.write(audio)
+            except Exception as stream_err:
+                print(
+                    f"\n\033[1;93m⚠️ [AUDIO DISCONNECT] Speaker output disconnected mid-turn ({stream_err}). "
+                    f"Re-binding to system default output...\033[0m"
+                )
+                try:
+                    self._stream.stop()
+                    self._stream.close()
+                except Exception:
+                    pass
+                try:
+                    import sounddevice as sd
+                    dev_idx, dev_name = resolve_audio_device(None, kind="output")
+                    print(f"\033[1;92m✓ [AUDIO ROUTING] Output re-bound to: '{dev_name}' (index {dev_idx})\033[0m")
+                    self._stream = sd.OutputStream(
+                        samplerate=self.sample_rate,
+                        channels=1,
+                        dtype="float32",
+                        device=dev_idx,
+                    )
+                    self._stream.start()
+                    self._stream.write(audio)
+                except Exception as retry_err:
+                    print(f"\033[1;91m❌ [AUDIO ROUTING] Failed to write after re-binding: {retry_err}\033[0m")
+                    self._stream = None
+
         return len(audio)
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
@@ -230,7 +303,11 @@ class StandardSoundDeviceBackend(AudioBackend):
         self.stop()
 
 
-def get_audio_backend(force_sounddevice: bool = False, force_webrtc: bool = False) -> AudioBackend:
+def get_audio_backend(
+    device: str | int | None = None,
+    force_sounddevice: bool = False,
+    force_webrtc: bool = False,
+) -> AudioBackend:
     """Factory selecting the optimal hardware audio driver for the platform."""
     if sys.platform == "darwin" and not force_sounddevice and not force_webrtc:
         try:
@@ -246,7 +323,7 @@ def get_audio_backend(force_sounddevice: bool = False, force_webrtc: bool = Fals
         except Exception:
             pass
 
-    return StandardSoundDeviceBackend(sample_rate=16000)
+    return StandardSoundDeviceBackend(sample_rate=16000, device=device)
 
 
 def resolve_audio_device(

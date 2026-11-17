@@ -238,10 +238,55 @@ def listen_and_endpoint(
         blocksize=FRAME_SIZE,
     )
 
-    with input_stream as stream:
+    active_stream = input_stream
+    is_mock_stream = audio_stream is not None
+    if is_mock_stream:
+        active_stream.__enter__()
+    else:
+        active_stream.start()
+
+    max_rebinds = 3
+    rebind_count = 0
+
+    try:
         listen_frame_count = 0
         while True:
-            audio_chunk, _ = stream.read(FRAME_SIZE)
+            try:
+                audio_chunk, _ = active_stream.read(FRAME_SIZE)
+            except (EOFError, StopIteration):
+                break
+            except Exception as stream_err:
+                rebind_count += 1
+                if rebind_count > max_rebinds:
+                    print(f"\n\033[1;91m❌ [AUDIO DISCONNECT] Maximum re-bind attempts exceeded: {stream_err}\033[0m")
+                    if speech_frames:
+                        break
+                    return None
+
+                print(
+                    f"\n\033[1;93m⚠️ [AUDIO DISCONNECT] Microphone disconnected mid-turn ({stream_err}). "
+                    f"Re-binding to system default microphone...\033[0m"
+                )
+                try:
+                    if hasattr(active_stream, "stop"):
+                        active_stream.stop()
+                    if hasattr(active_stream, "close"):
+                        active_stream.close()
+                except Exception:
+                    pass
+
+                dev_idx, dev_name = resolve_audio_device(None, kind="input")
+                print(f"\033[1;92m✓ [AUDIO ROUTING] Re-bound to: '{dev_name}' (index {dev_idx})\033[0m")
+                active_stream = sd.InputStream(
+                    device=dev_idx,
+                    samplerate=SAMPLE_RATE,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=FRAME_SIZE,
+                )
+                active_stream.start()
+                is_mock_stream = False
+                continue
             chunk_flat = audio_chunk.flatten()
             now = time.perf_counter()
             prob = vad.step(chunk_flat)
@@ -411,6 +456,51 @@ def listen_and_endpoint(
                         "stream_text": stream_text,
                         "stream_stt_lat_ms": stream_lat_ms,
                     }
+
+        if speech_frames:
+            decision_time = time.perf_counter()
+            captured_audio = np.concatenate(speech_frames)
+            total_speech_sec = len(captured_audio) / SAMPLE_RATE
+
+            stream_text: str | None = None
+            stream_lat_ms: float = 0.0
+            if streaming_stt is not None:
+                stream_text, stream_lat_ms = streaming_stt.finalize()
+
+            if output_path is not None:
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                pcm16 = (captured_audio * 32767.0).clip(-32768, 32767).astype(np.int16)
+                with wave.open(str(output_path), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(SAMPLE_RATE)
+                    wf.writeframes(pcm16.tobytes())
+
+            return captured_audio, {
+                "audio_duration_sec": total_speech_sec,
+                "endpoint_delay_ms": 0.0,
+                "speech_frames": len(speech_frames),
+                "t_speech_start": turn_start_time,
+                "t_last_speech": last_speech_time or decision_time,
+                "t_decision": decision_time,
+                "stream_text": stream_text,
+                "stream_stt_lat_ms": stream_lat_ms,
+                "turn_predicted_fast": turn_predicted_fast,
+                "turn_prediction_reason": turn_prediction_reason,
+            }
+
+        return None
+    finally:
+        try:
+            if is_mock_stream:
+                active_stream.__exit__(None, None, None)
+            else:
+                if hasattr(active_stream, "stop"):
+                    active_stream.stop()
+                if hasattr(active_stream, "close"):
+                    active_stream.close()
+        except Exception:
+            pass
 
 
 def parse_args() -> argparse.Namespace:
