@@ -19,6 +19,7 @@ import numpy as np
 import onnxruntime as ort
 import sounddevice as sd
 
+from audio_backend import resolve_audio_device
 from play_audio import load_pcm16_wav
 
 
@@ -218,10 +219,9 @@ def listen_and_endpoint(
             print("\n\033[32m>>> Speech detected! Speak now...\033[0m")
 
     if audio_stream is None:
-        device_info = sd.query_devices(kind="input")
-        device_name = str(device_info.get("name", "Default Microphone"))
+        device_idx, device_name = resolve_audio_device(input_device, kind="input")
     else:
-        device_name = "SimulatedAudioStream"
+        device_idx, device_name = None, "SimulatedAudioStream"
 
     if verbose:
         print(f"\nListening on: {device_name}")
@@ -231,7 +231,7 @@ def listen_and_endpoint(
         print(f"\n\033[1;36m🎤 Listening on: {device_name}...\033[0m")
 
     input_stream = audio_stream if audio_stream is not None else sd.InputStream(
-        device=input_device,
+        device=device_idx,
         samplerate=SAMPLE_RATE,
         channels=1,
         dtype="float32",

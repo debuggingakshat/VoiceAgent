@@ -17,7 +17,7 @@ import numpy as np
 try:
     from coreaudio_vpio import CoreAudioVPIO
 except ImportError:
-    from scripts.coreaudio_vpio import CoreAudioVPIO
+    from scripts.coreaudio_vpio import CoreAudioVPIO  # type: ignore
 
 
 class AudioBackend(ABC):
@@ -247,3 +247,64 @@ def get_audio_backend(force_sounddevice: bool = False, force_webrtc: bool = Fals
             pass
 
     return StandardSoundDeviceBackend(sample_rate=16000)
+
+
+def resolve_audio_device(
+    device: str | int | None = None,
+    kind: str = "input",
+) -> tuple[int, str]:
+    """Resolve a valid audio device index and name, safely falling back to system default if disconnected.
+
+    Args:
+        device: Device index (int), device name substring (str), or None for default.
+        kind: 'input' or 'output'.
+
+    Returns:
+        (device_index, device_name)
+    """
+    import sounddevice as sd
+
+    channel_key = "max_input_channels" if kind == "input" else "max_output_channels"
+
+    # 1. Try querying requested device directly
+    if device is not None:
+        try:
+            info = sd.query_devices(device, kind=kind)
+            if isinstance(info, dict) and info.get(channel_key, 0) > 0:
+                dev_idx = info.get("index")
+                if dev_idx is None:
+                    if isinstance(device, int):
+                        dev_idx = device
+                    else:
+                        all_devs = sd.query_devices()
+                        for idx, d in enumerate(all_devs):
+                            if d["name"] == info["name"] and d[channel_key] > 0:
+                                dev_idx = idx
+                                break
+                if dev_idx is not None:
+                    return int(dev_idx), str(info["name"])
+        except (sd.PortAudioError, ValueError, IndexError) as err:
+            print(
+                f"\033[1;93m⚠️ [AUDIO ROUTING] Device {repr(device)} unavailable ({err}). "
+                f"Refreshing hardware device cache and falling back to system default...\033[0m"
+            )
+
+    # 2. Force PortAudio to refresh hardware device tables (re-scans CoreAudio/ALSA)
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
+
+    # 3. Query refreshed system default for requested kind
+    try:
+        default_info = sd.query_devices(kind=kind)
+        default_idx = default_info.get("index")
+        if default_idx is None:
+            default_pair = sd.default.device
+            default_idx = default_pair[0 if kind == "input" else 1]
+        default_name = str(default_info.get("name", "Default Audio Device"))
+        return int(default_idx), default_name
+    except Exception as fallback_err:
+        print(f"\033[1;91m❌ [AUDIO ROUTING] Failed to query default device: {fallback_err}\033[0m")
+        return 0, "System Default"
