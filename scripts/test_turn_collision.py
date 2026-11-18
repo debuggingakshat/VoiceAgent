@@ -99,7 +99,7 @@ class MockCollisionBackend(AudioBackend):
     def mic_available(self) -> int:
         return 512 if self.mic_index < len(self.speech_chunks) else 0
 
-    def clear_playback(self) -> None:
+    def clear_playback(self, fade_ms: float = 12.0) -> None:
         self.played_audio.clear()
 
     def clear_capture(self) -> None:

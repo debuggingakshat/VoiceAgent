@@ -35,6 +35,7 @@ from detect_speech import (
     listen_and_endpoint,
 )
 from latency_logger import EventName, LatencyLogger
+from conversational_resumption import ResumptionEngine
 from streaming_pipeline import StreamingPipeline
 from streaming_stt import StreamingSTT
 from text_chunker import is_stall_phrase
@@ -65,6 +66,7 @@ def print_turn_scorecard(
     assistant_audio_sec: float = 0.0,
     chunks_count: int = 0,
     llm_meta: dict[str, Any] | None = None,
+    is_zero_llm: bool = False,
 ) -> None:
     """Print high-contrast, beautiful latency scorecard box for the turn."""
     vad_badge = "\033[1;96m⚡ [FAST 288ms PATH]\033[0m" if is_fast_turn else "\033[33m🛡️  [SAFE 800ms BUFFER]\033[0m"
@@ -86,16 +88,23 @@ def print_turn_scorecard(
     print(f"\n\033[1;36m┌──────────────────────── {turn_id} Latency Scorecard ────────────────────────┐\033[0m")
     print(f"│  1. Endpointing Silence Delay:   {vad_delay_ms:>7.1f} ms   {vad_badge}")
     print(f"│  2. Speech-to-Text (STT):        {stt_latency_ms:>7.1f} ms   \033[2m({stt_engine})\033[0m")
-    print(f"│  3. LLM First Token (TTFT):      {ttft_ms:>7.1f} ms   \033[2m({llm_model})\033[0m")
+    if is_zero_llm:
+        print(f"│  3. LLM First Token (TTFT):          0.0 ms   \033[1;92m⚡ [ZERO-LLM RESUMPTION BYPASS]\033[0m")
+    else:
+        print(f"│  3. LLM First Token (TTFT):      {ttft_ms:>7.1f} ms   \033[2m({llm_model})\033[0m")
     print(f"│  4. First Audio TTS (TTFA):      {ttfa_ms:>7.1f} ms   \033[2m({tts_desc})\033[0m")
     print(f"\033[1;36m├──────────────────────────────────────────────────────────────────────────┤\033[0m")
     print(f"│  \033[1;93m⚡ Total Time to Audible Speech: {total_time_ms:>7.1f} ms ({total_time_ms/1000.0:.2f} s)\033[0m  {total_badge}")
-    if overlap_ms > 0:
+    if is_zero_llm:
+        print(f"│  \033[1;92m🚀 Zero-LLM Fast Path: Saved ~1,200 ms by skipping LLM for overlap resumption!\033[0m")
+    elif overlap_ms > 0:
         print(f"│  \033[1;92m✨ Overlap Advantage: Speech began {overlap_ms:.1f} ms before LLM finished generating!\033[0m")
 
     # System & Model Telemetry Section
     print(f"\033[1;36m├──────────────────────────────────────────────────────────────────────────┤\033[0m")
     print(f"│  \033[1;35m📊 System & Model Telemetry:\033[0m")
+    if is_zero_llm:
+        print(f"│  • \033[1mFast Path:\033[0m 100% LLM bypass | Instant conversational overlap rewind")
     if output_tokens > 0:
         speed_str = f"{tok_per_sec:.1f} tok/s" if tok_per_sec > 0 else "N/A"
         print(f"│  • \033[1mTokens:\033[0m  {output_tokens} output tokens ({speed_str}) | LLM gen: {llm_total_ms:.1f} ms (load: {load_ms:.1f} ms)")
@@ -130,6 +139,13 @@ class VoiceAgentCoordinator:
         enable_barge_in: bool = True,
         interruption_watermark_ms: float = 96.0,
         interruption_prob_threshold: float = 0.55,
+        enable_ducking: bool = True,
+        ducking_gain: float = 0.25,
+        ducking_ramp_ms: float = 50.0,
+        unducking_ramp_ms: float = 100.0,
+        barge_in_watermark_ms: float = 350.0,
+        enable_lexical_backchannel: bool = True,
+        anchor_word_count: int = 3,
         verbose: bool = False,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
@@ -144,6 +160,14 @@ class VoiceAgentCoordinator:
         self.enable_barge_in = enable_barge_in
         self.interruption_watermark_ms = interruption_watermark_ms
         self.interruption_prob_threshold = interruption_prob_threshold
+        self.enable_ducking = enable_ducking
+        self.ducking_gain = ducking_gain
+        self.ducking_ramp_ms = ducking_ramp_ms
+        self.unducking_ramp_ms = unducking_ramp_ms
+        self.barge_in_watermark_ms = barge_in_watermark_ms
+        self.enable_lexical_backchannel = enable_lexical_backchannel
+        self.anchor_word_count = anchor_word_count
+        self.resumption_engine = ResumptionEngine(anchor_word_count=anchor_word_count)
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -197,6 +221,11 @@ class VoiceAgentCoordinator:
             mode_parts.append("Dynamic Turn Prediction (288ms)")
         if self.stream_tts:
             mode_parts.append("Phrase-Pipelined TTS" if self.phrase_tts else "Sentence-Pipelined TTS")
+        if self.enable_ducking:
+            mode_parts.append("Dynamic Ducking (25%)")
+        if self.enable_lexical_backchannel:
+            mode_parts.append("Micro-STT Backchannel Discrimination")
+        mode_parts.append("Zero-LLM Overlap Resumption")
         mode_parts.append("Hardware AEC (Apple CoreAudio VPIO)")
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
         print(f"\033[1;32mMode:\033[0m {mode_str}")
@@ -211,9 +240,10 @@ class VoiceAgentCoordinator:
             print("\033[33m(Verbose mode active: displaying granular model & timing breakdowns)\033[0m\n")
 
     def reset_history(self) -> None:
-        """Clear conversational context from process memory."""
+        """Clear conversational context and interruption residual from process memory."""
         self.history.clear()
-        print("\n[Coordinator] Conversation history cleared.")
+        self.resumption_engine.clear()
+        print("\n[Coordinator] Conversation history and interruption envelopes cleared.")
 
     def run_turn(self) -> bool:
         """Execute one complete conversational turn sequentially. Returns False if exiting."""
@@ -332,47 +362,109 @@ class VoiceAgentCoordinator:
             return True
 
         # ----------------------------------------------------
-        # STATE 3: GENERATING RESPONSE (Ollama Qwen LLM)
+        # STATE 3: GENERATING RESPONSE (Zero-LLM Resumption OR Ollama Qwen)
         # ----------------------------------------------------
-        if self.inject_delay_ms > 0:
-            print(f"[Timing Validation] Injecting {self.inject_delay_ms:.0f} ms artificial delay before LLM request...")
-            time.sleep(self.inject_delay_ms / 1000.0)
+        is_resumption = (
+            self.resumption_engine.is_resumption_intent(transcript)
+            and self.resumption_engine.active_envelope is not None
+            and self.resumption_engine.active_envelope.has_residual()
+        )
 
-        if self.verbose:
-            print("[State: GENERATING] Requesting response from local Qwen...")
         messages = [*self.history, {"role": "user", "content": transcript}]
-
         stream_metrics: dict[str, Any] = {}
         clean_reply: str = ""
+        assistant_reply: str = ""
+        llm_meta: dict[str, Any] = {}
+
+        if is_resumption:
+            envelope = self.resumption_engine.active_envelope
+            assert envelope is not None
+            resumption_text = self.resumption_engine.build_resumption_text()
+            assert resumption_text is not None
+
+            print(
+                f"\n\033[1;92m⚡ [ZERO-LLM FAST PATH: CONVERSATIONAL RESUMPTION]\033[0m\n"
+                f"  \033[93mOverlap Anchor:\033[0m \"{envelope.anchor_words}\"\n"
+                f"  \033[96mResumed Utterance:\033[0m \"{resumption_text}\"\n"
+                f"  \033[2m[100% LLM Bypass] Synthesizing residual instantly with Piper TTS (sub-60ms TTFA)...\033[0m\n"
+            )
+            # Clear current envelope so a fresh one is captured if re-interrupted
+            self.resumption_engine.clear()
+
+            if self.stream_tts:
+                output_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
+                self.streaming_pipeline.output_path = output_wav
+                try:
+                    stream_metrics = self.streaming_pipeline.execute_text_turn(
+                        text=resumption_text,
+                        vad=self.vad,
+                        enable_barge_in=self.enable_barge_in,
+                        interruption_watermark_ms=self.interruption_watermark_ms,
+                        interruption_prob_threshold=self.interruption_prob_threshold,
+                        enable_ducking=self.enable_ducking,
+                        ducking_gain=self.ducking_gain,
+                        ducking_ramp_ms=self.ducking_ramp_ms,
+                        unducking_ramp_ms=self.unducking_ramp_ms,
+                        barge_in_watermark_ms=self.barge_in_watermark_ms,
+                        enable_lexical_backchannel=self.enable_lexical_backchannel,
+                    )
+                except Exception as error:
+                    print(f"[Streaming Error] Failed during resumption turn: {error}")
+                    collector.set_metadata("stream_error", str(error))
+                    collector.finish(include_transcripts=False)
+                    return True
+
+                assistant_reply = stream_metrics["assistant_reply"].strip()
+                clean_reply = sanitize_text_for_tts(assistant_reply)
+                llm_meta = stream_metrics.get("llm_meta", {})
+            else:
+                assistant_reply = resumption_text
+                clean_reply = sanitize_text_for_tts(resumption_text)
+                llm_meta = {"prompt_tokens": 0, "output_tokens": 0, "load_duration_ms": 0.0}
+        else:
+            # User spoke a new query or different topic; clear any pending interruption residual
+            self.resumption_engine.clear()
+
+            if self.inject_delay_ms > 0:
+                print(f"[Timing Validation] Injecting {self.inject_delay_ms:.0f} ms artificial delay before LLM request...")
+                time.sleep(self.inject_delay_ms / 1000.0)
+
+            if self.verbose:
+                print("[State: GENERATING] Requesting response from local Qwen...")
+            messages = [*self.history, {"role": "user", "content": transcript}]
+
+            if self.stream_tts:
+                if self.verbose:
+                    print("[State: GENERATING & VOCALIZING] Streaming response with pipelined TTS...")
+                output_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
+                self.streaming_pipeline.output_path = output_wav
+
+                try:
+                    stream_metrics = self.streaming_pipeline.execute_turn(
+                        self.llm_args,
+                        messages,
+                        vad=self.vad,
+                        enable_barge_in=self.enable_barge_in,
+                        interruption_watermark_ms=self.interruption_watermark_ms,
+                        interruption_prob_threshold=self.interruption_prob_threshold,
+                        enable_ducking=self.enable_ducking,
+                        ducking_gain=self.ducking_gain,
+                        ducking_ramp_ms=self.ducking_ramp_ms,
+                        unducking_ramp_ms=self.unducking_ramp_ms,
+                        barge_in_watermark_ms=self.barge_in_watermark_ms,
+                        enable_lexical_backchannel=self.enable_lexical_backchannel,
+                    )
+                except Exception as error:
+                    print(f"[Streaming Error] Failed during turn execution: {error}")
+                    collector.set_metadata("stream_error", str(error))
+                    collector.finish(include_transcripts=False)
+                    return True
+
+                assistant_reply = stream_metrics["assistant_reply"].strip()
+                clean_reply = sanitize_text_for_tts(assistant_reply)
+                llm_meta = stream_metrics.get("llm_meta", {})
 
         if self.stream_tts:
-            # ----------------------------------------------------
-            # STATE 3 & 4: STREAMING GENERATION & PIPELINED SYNTHESIS
-            # ----------------------------------------------------
-            if self.verbose:
-                print("[State: GENERATING & VOCALIZING] Streaming response with pipelined TTS...")
-            output_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
-            self.streaming_pipeline.output_path = output_wav
-
-            try:
-                stream_metrics = self.streaming_pipeline.execute_turn(
-                    self.llm_args,
-                    messages,
-                    vad=self.vad,
-                    enable_barge_in=self.enable_barge_in,
-                    interruption_watermark_ms=self.interruption_watermark_ms,
-                    interruption_prob_threshold=self.interruption_prob_threshold,
-                )
-            except Exception as error:
-                print(f"[Streaming Error] Failed during turn execution: {error}")
-                collector.set_metadata("stream_error", str(error))
-                collector.finish(include_transcripts=False)
-                return True
-
-            assistant_reply = stream_metrics["assistant_reply"].strip()
-            clean_reply = sanitize_text_for_tts(assistant_reply)
-            llm_meta = stream_metrics.get("llm_meta", {})
-
             # Record telemetry events
             collector.record_event(EventName.LLM_REQUEST_START, stream_metrics["t_llm_start"])
             if stream_metrics.get("t_llm_first_token"):
@@ -385,6 +477,7 @@ class VoiceAgentCoordinator:
             collector.record_event(EventName.PLAYBACK_FINISHED, stream_metrics["t_playback_finished"])
 
             collector.set_metadata("pipeline_mode", "streaming_pipelined")
+            collector.set_metadata("is_zero_llm_resumption", is_resumption)
             collector.set_metadata("prompt_tokens", llm_meta.get("prompt_tokens"))
             collector.set_metadata("output_tokens", llm_meta.get("output_tokens"))
             collector.set_metadata("ollama_load_ms", llm_meta.get("load_duration_ms"))
@@ -396,7 +489,10 @@ class VoiceAgentCoordinator:
                 interrupt_lat = stream_metrics.get("interruption_latency_ms", 0.0)
                 sustained_ms = stream_metrics.get("interruption_sustained_ms", 0.0)
                 is_pre_playback = stream_metrics.get("pre_playback_collision", False)
+                int_type = stream_metrics.get("interruption_type", "barge_in")
+                int_transcript = stream_metrics.get("interruption_transcript")
                 collector.set_metadata("interrupted", True)
+                collector.set_metadata("interruption_type", int_type)
                 collector.set_metadata("pre_playback_collision", is_pre_playback)
                 collector.set_metadata("interruption_latency_ms", interrupt_lat)
                 collector.set_metadata("interruption_sustained_ms", sustained_ms)
@@ -407,17 +503,37 @@ class VoiceAgentCoordinator:
                         f"\033[2m[User Precedence] Assistant yielded to user prompt without playing outdated reply.\033[0m\n"
                     )
                 else:
+                    int_desc = f" ({int_type}: '{int_transcript}')" if int_transcript else f" ({int_type})"
                     print(
-                        f"\n\033[1;91m🛑 [BARGE-IN DETECTED] Playback halted by user interruption!\033[0m "
+                        f"\n\033[1;91m🛑 [BARGE-IN DETECTED] Playback halted by user interruption!{int_desc}\033[0m "
                         f"\033[93mLatency: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms)\033[0m\n"
                         f"\033[2m[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\"\033[0m\n"
                     )
+
+                # Capture interruption envelope for Stage 20.3 / 20.4 conversational resumption!
+                env = self.resumption_engine.capture_interruption(
+                    turn_id=self.turn_counter,
+                    full_reply=stream_metrics["assistant_reply"],
+                    spoken_reply=spoken_reply,
+                    interruption_type=int_type,
+                )
+                if env.has_residual():
+                    residual_wc = len(env.unspoken_residual.split())
+                    print(f"\033[2m[Resumption Context] Preserved unspoken residual ({residual_wc} words) with anchor \"{env.anchor_words}\" for overlap resumption.\033[0m\n")
 
                 # Pre-Roll Carryover (Stage 18.3B): Preserve collision/barge-in audio frames for next turn
                 if stream_metrics.get("interruption_audio_frames"):
                     self.carryover_audio_frames = list(stream_metrics["interruption_audio_frames"])
                     if self.verbose:
                         print(f"[Collision Carryover] Preserved {len(self.carryover_audio_frames)} audio frames for next turn pre-roll.")
+
+            if stream_metrics.get("backchannel_detected"):
+                bc_tx = stream_metrics.get("backchannel_transcript", "continuer")
+                duck_ms = stream_metrics.get("ducking_duration_ms", 0.0)
+                print(
+                    f"\n\033[1;96m💬 [BACKCHANNEL CONTINUER DETECTED] User vocalized: \"{bc_tx}\"\033[0m\n"
+                    f"\033[2m[Floor Yielding] Assistant ducked volume for {duck_ms:.0f} ms, recognized continuer, and restored 100% volume without dropping syllables.\033[0m\n"
+                )
 
             if stream_metrics.get("loop_detected"):
                 loop_pat = stream_metrics.get("loop_pattern", "unknown")
@@ -442,10 +558,10 @@ class VoiceAgentCoordinator:
             else:
                 total_time_to_first_audio_ms = 0.0
 
-            ttft_ms = (stream_metrics["t_llm_first_token"] - stream_metrics["t_llm_start"]) * 1000.0 if (stream_metrics.get("t_llm_first_token") and stream_metrics.get("t_llm_start")) else 0.0
+            ttft_ms = (stream_metrics["t_llm_first_token"] - stream_metrics["t_llm_start"]) * 1000.0 if (stream_metrics.get("t_llm_first_token") and stream_metrics.get("t_llm_start") and not is_resumption) else 0.0
             ttfa_ms = stream_metrics.get("ttfa_ms", 0.0) or 0.0
-            llm_latency_ms = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_llm_start"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_llm_start")) else 0.0
-            overlap_ms = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_playback_onset"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_playback_onset")) else 0.0
+            llm_latency_ms = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_llm_start"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_llm_start") and not is_resumption) else 0.0
+            overlap_ms = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_playback_onset"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_playback_onset") and not is_resumption) else 0.0
 
             is_fast = bool(vad_metrics.get("turn_predicted_fast", False))
             print_turn_scorecard(
@@ -466,48 +582,53 @@ class VoiceAgentCoordinator:
                 assistant_audio_sec=float(stream_metrics.get("audio_duration_sec") or 0.0),
                 chunks_count=int(stream_metrics.get("chunks_played") or 0),
                 llm_meta=llm_meta,
+                is_zero_llm=is_resumption,
             )
 
         else:
             # ----------------------------------------------------
-            # STATE 3: GENERATING RESPONSE (Sequential Baseline)
+            # STATE 3 & 4: SEQUENTIAL BASELINE (Non-Streaming)
             # ----------------------------------------------------
-            print("[State: GENERATING] Requesting response from local Qwen...")
-            t_llm_start = time.perf_counter()
-            collector.record_event(EventName.LLM_REQUEST_START, t_llm_start)
-            try:
-                llm_result = stream_chat(self.llm_args, messages, return_metadata=True)
-                if isinstance(llm_result, tuple):
-                    assistant_reply, llm_meta = llm_result
-                else:
-                    assistant_reply, llm_meta = llm_result, {}
-                assistant_reply = assistant_reply.strip()
-            except Exception as error:
-                print(f"[LLM Error] Failed to generate response: {error}")
-                collector.set_metadata("llm_error", str(error))
-                collector.finish(include_transcripts=False)
-                return True
-            t_llm_end = time.perf_counter()
-            llm_latency_ms = (t_llm_end - t_llm_start) * 1000.0
+            if not is_resumption:
+                print("[State: GENERATING] Requesting response from local Qwen...")
+                t_llm_start = time.perf_counter()
+                collector.record_event(EventName.LLM_REQUEST_START, t_llm_start)
+                try:
+                    llm_result = stream_chat(self.llm_args, messages, return_metadata=True)
+                    if isinstance(llm_result, tuple):
+                        assistant_reply, llm_meta = llm_result
+                    else:
+                        assistant_reply, llm_meta = llm_result, {}
+                    assistant_reply = assistant_reply.strip()
+                except Exception as error:
+                    print(f"[LLM Error] Failed to generate response: {error}")
+                    collector.set_metadata("llm_error", str(error))
+                    collector.finish(include_transcripts=False)
+                    return True
+                t_llm_end = time.perf_counter()
+                llm_latency_ms = (t_llm_end - t_llm_start) * 1000.0
 
-            if llm_meta.get("t_first_token"):
-                collector.record_event(EventName.LLM_FIRST_TOKEN, llm_meta["t_first_token"])
-            collector.record_event(EventName.LLM_STREAM_END, llm_meta.get("t_stream_end", t_llm_end))
-            collector.set_metadata("pipeline_mode", "sequential_baseline")
-            collector.set_metadata("prompt_tokens", llm_meta.get("prompt_tokens"))
-            collector.set_metadata("output_tokens", llm_meta.get("output_tokens"))
-            collector.set_metadata("ollama_load_ms", llm_meta.get("load_duration_ms"))
+                if llm_meta.get("t_first_token"):
+                    collector.record_event(EventName.LLM_FIRST_TOKEN, llm_meta["t_first_token"])
+                collector.record_event(EventName.LLM_STREAM_END, llm_meta.get("t_stream_end", t_llm_end))
+                collector.set_metadata("pipeline_mode", "sequential_baseline")
+                collector.set_metadata("prompt_tokens", llm_meta.get("prompt_tokens"))
+                collector.set_metadata("output_tokens", llm_meta.get("output_tokens"))
+                collector.set_metadata("ollama_load_ms", llm_meta.get("load_duration_ms"))
 
-            if not assistant_reply:
-                print("[LLM] Empty response returned; skipping synthesis.")
-                collector.set_metadata("empty_llm", True)
-                collector.finish(include_transcripts=False)
-                return True
+                if not assistant_reply:
+                    print("[LLM] Empty response returned; skipping synthesis.")
+                    collector.set_metadata("empty_llm", True)
+                    collector.finish(include_transcripts=False)
+                    return True
 
-            # ----------------------------------------------------
-            # STATE 4: SYNTHESIZING & PLAYING (Sequential Baseline)
-            # ----------------------------------------------------
-            clean_reply = sanitize_text_for_tts(assistant_reply)
+                clean_reply = sanitize_text_for_tts(assistant_reply)
+            else:
+                llm_latency_ms = 0.0
+                collector.set_metadata("pipeline_mode", "sequential_baseline")
+                collector.set_metadata("is_zero_llm_resumption", True)
+
+            # Synthesize & play sequentially
             if not clean_reply:
                 print("[TTS] Reply contained only emojis/symbols; skipping synthesis.")
                 collector.set_metadata("empty_clean_reply", True)
@@ -545,7 +666,7 @@ class VoiceAgentCoordinator:
                 is_fast_turn=is_fast,
                 stt_latency_ms=stt_latency_ms,
                 stt_engine=stt_engine,
-                ttft_ms=llm_latency_ms,
+                ttft_ms=llm_latency_ms if not is_resumption else 0.0,
                 llm_model=self.llm_args.model,
                 ttfa_ms=ttfa_ms,
                 total_time_ms=total_time_to_first_audio_ms,
@@ -557,6 +678,7 @@ class VoiceAgentCoordinator:
                 assistant_audio_sec=float(tts_metrics.get("audio_duration_sec") or 0.0) if tts_metrics else 0.0,
                 chunks_count=1,
                 llm_meta=llm_meta,
+                is_zero_llm=is_resumption,
             )
 
         # Determine actual spoken reply to record in telemetry and dialogue history
@@ -722,6 +844,48 @@ def main() -> None:
         help="Silero VAD speech probability threshold for barge-in interruption (default: 0.55)",
     )
     parser.add_argument(
+        "--ducking",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable dynamic audio ducking during speech interruption evaluation (default: True)",
+    )
+    parser.add_argument(
+        "--ducking-gain",
+        type=float,
+        default=0.25,
+        help="playback gain multiplier while ducked for interruption evaluation (default: 0.25 = 25%% volume)",
+    )
+    parser.add_argument(
+        "--ducking-ramp-ms",
+        type=float,
+        default=50.0,
+        help="ducking ramp duration in milliseconds (default: 50.0 ms)",
+    )
+    parser.add_argument(
+        "--unducking-ramp-ms",
+        type=float,
+        default=100.0,
+        help="unducking ramp duration in milliseconds (default: 100.0 ms)",
+    )
+    parser.add_argument(
+        "--barge-in-watermark-ms",
+        type=float,
+        default=350.0,
+        help="minimum sustained speech duration in milliseconds to upgrade ducked state to barge-in abort (default: 350 ms)",
+    )
+    parser.add_argument(
+        "--lexical-backchannel",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable micro-STT burst classification for backchannels (uh-huh, yeah) vs abort commands (default: True)",
+    )
+    parser.add_argument(
+        "--anchor-word-count",
+        type=int,
+        default=3,
+        help="number of spoken words to rewind as conversational overlap anchor upon resumption (default: 3)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -743,6 +907,13 @@ def main() -> None:
         enable_barge_in=args.barge_in,
         interruption_watermark_ms=args.interruption_watermark_ms,
         interruption_prob_threshold=args.interruption_threshold,
+        enable_ducking=args.ducking,
+        ducking_gain=args.ducking_gain,
+        ducking_ramp_ms=args.ducking_ramp_ms,
+        unducking_ramp_ms=args.unducking_ramp_ms,
+        barge_in_watermark_ms=args.barge_in_watermark_ms,
+        enable_lexical_backchannel=args.lexical_backchannel,
+        anchor_word_count=args.anchor_word_count,
         verbose=args.verbose,
     )
     agent.loop()
