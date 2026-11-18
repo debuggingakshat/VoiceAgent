@@ -212,6 +212,7 @@ def test_2_two_tier_brief_continuer_speech() -> bool:
         vad=vad,
         enable_barge_in=True,
         enable_ducking=True,
+        enable_lexical_backchannel=False,
         ducking_gain=0.25,
         barge_in_watermark_ms=350.0,  # 11 frames
         interruption_prob_threshold=0.50,
@@ -285,6 +286,7 @@ def test_3_two_tier_sustained_barge_in_abort() -> bool:
         vad=vad,
         enable_barge_in=True,
         enable_ducking=True,
+        enable_lexical_backchannel=False,
         ducking_gain=0.25,
         barge_in_watermark_ms=350.0,  # 11 frames = 352ms
         interruption_prob_threshold=0.50,

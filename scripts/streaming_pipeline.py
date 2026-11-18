@@ -221,6 +221,7 @@ class StreamingPipeline:
         unducking_ramp_ms: float = 100.0,
         barge_in_watermark_ms: float = 350.0,
         enable_lexical_backchannel: bool = True,
+        direct_text: str | None = None,
     ) -> dict[str, Any]:
         """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
         self.reset()
@@ -250,6 +251,7 @@ class StreamingPipeline:
             "interruption_audio": None,
             "interruption_type": None,
             "interruption_transcript": None,
+            "is_zero_llm_resumption": False,
             "ducked": False,
             "t_ducked": None,
             "ducking_duration_ms": 0.0,
@@ -310,6 +312,31 @@ class StreamingPipeline:
         def llm_worker() -> None:
             try:
                 metrics["t_llm_start"] = time.perf_counter()
+
+                if direct_text is not None:
+                    # Zero-LLM Fast Path (Instant Conversational Resumption)
+                    metrics["t_llm_first_token"] = metrics["t_llm_start"]
+                    metrics["t_llm_stream_end"] = metrics["t_llm_start"]
+                    metrics["assistant_reply"] = direct_text
+                    metrics["is_zero_llm_resumption"] = True
+                    metrics["llm_meta"] = {
+                        "eval_count": 0,
+                        "prompt_eval_count": 0,
+                        "total_duration": 0,
+                    }
+                    # Feed pre-formulated text directly into sentence chunker and synthesize
+                    for c in self.chunker.add_token(direct_text) + self.chunker.flush():
+                        if metrics["t_first_sentence_ready"] is None:
+                            metrics["t_first_sentence_ready"] = time.perf_counter()
+                        while not self.cancel_event.is_set():
+                            try:
+                                self.sentence_queue.put(c, timeout=0.1)
+                                metrics["chunks_synthesized"] += 1
+                                break
+                            except queue.Full:
+                                continue
+                    return
+
                 is_verbose = getattr(llm_args, "verbose", True)
                 reply, meta = stream_chat(
                     llm_args,
@@ -737,6 +764,39 @@ class StreamingPipeline:
                     wf.writeframes(combined_int16.tobytes())
 
         return metrics
+
+    def execute_text_turn(
+        self,
+        text: str,
+        vad: SileroVAD | None = None,
+        enable_barge_in: bool = True,
+        interruption_watermark_ms: float = 96.0,
+        interruption_prob_threshold: float = 0.55,
+        audio_backend: AudioBackend | None = None,
+        enable_ducking: bool = True,
+        ducking_gain: float = 0.25,
+        ducking_ramp_ms: float = 50.0,
+        unducking_ramp_ms: float = 100.0,
+        barge_in_watermark_ms: float = 350.0,
+        enable_lexical_backchannel: bool = True,
+    ) -> dict[str, Any]:
+        """Execute a Zero-LLM direct text playback turn (for instant conversational resumption)."""
+        return self.execute_turn(
+            llm_args=argparse.Namespace(verbose=False),
+            messages=[],
+            vad=vad,
+            enable_barge_in=enable_barge_in,
+            interruption_watermark_ms=interruption_watermark_ms,
+            interruption_prob_threshold=interruption_prob_threshold,
+            audio_backend=audio_backend,
+            enable_ducking=enable_ducking,
+            ducking_gain=ducking_gain,
+            ducking_ramp_ms=ducking_ramp_ms,
+            unducking_ramp_ms=unducking_ramp_ms,
+            barge_in_watermark_ms=barge_in_watermark_ms,
+            enable_lexical_backchannel=enable_lexical_backchannel,
+            direct_text=text,
+        )
 
 
 def run_self_tests() -> None:
