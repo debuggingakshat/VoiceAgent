@@ -339,13 +339,16 @@ int vpio_start(void) {
 
 int vpio_stop(void) {
     pthread_mutex_lock(&g_vpio.state_lock);
-    if (!g_vpio.is_initialized || !g_vpio.is_running) {
+    if (!g_vpio.is_initialized) {
         pthread_mutex_unlock(&g_vpio.state_lock);
         return 0;
     }
 
-    OSStatus status = AudioOutputUnitStop(g_vpio.audio_unit);
-    g_vpio.is_running = 0;
+    OSStatus status = noErr;
+    if (g_vpio.is_running) {
+        status = AudioOutputUnitStop(g_vpio.audio_unit);
+        g_vpio.is_running = 0;
+    }
     ring_buffer_clear(&g_vpio.playback_ring);
     pthread_mutex_unlock(&g_vpio.state_lock);
     return (status == noErr) ? 0 : (int)status;
