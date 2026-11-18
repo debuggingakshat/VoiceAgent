@@ -38,6 +38,7 @@ from chat_with_ollama import (
 )
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMPLE_RATE, SileroVAD
 from audio_backend import AudioBackend, get_audio_backend
+from audio_dsp import apply_gain_ramp
 from repetition_detector import RepetitionDetector
 from text_chunker import TextChunker, truncate_sentence_to_duration
 
@@ -76,11 +77,21 @@ class StreamingPipeline:
         self.active_stream: sd.OutputStream | None = None
         self.audio_backend: AudioBackend | None = None
 
+        # Playback volume gain control & conversational floor state machine
+        self.current_playback_gain: float = 1.0
+        self.target_playback_gain: float = 1.0
+        self.ducking_active: bool = False
+        self.playback_state: str = "IDLE"
+
     def reset(self) -> None:
         """Reset internal chunker, repetition detector, and clear queues."""
         self.cancel_event.clear()
         self.active_stream = None
         self.audio_backend = None
+        self.current_playback_gain = 1.0
+        self.target_playback_gain = 1.0
+        self.ducking_active = False
+        self.playback_state = "IDLE"
         self.chunker.reset()
         self.repetition_detector.reset()
         # Drain queues if any residual items remain
@@ -98,6 +109,7 @@ class StreamingPipeline:
     def cancel(self, fade_ms: float = 12.0) -> None:
         """Interrupt and cancel any active streaming turn with smooth click-free fade-out."""
         self.cancel_event.set()
+        self.playback_state = "ABORTED"
         if self.audio_backend is not None:
             self.audio_backend.clear_playback(fade_ms=fade_ms)
 
@@ -122,6 +134,20 @@ class StreamingPipeline:
             self.audio_queue.put_nowait(None)
         except queue.Full:
             pass
+
+    def duck_playback(self, target_gain: float = 0.25) -> None:
+        """Smoothly attenuate active playback volume (audio ducking) to target gain."""
+        self.target_playback_gain = float(target_gain)
+        self.ducking_active = True
+        if self.playback_state == "PLAYING":
+            self.playback_state = "EVALUATING_INTERRUPTION"
+
+    def unduck_playback(self) -> None:
+        """Smoothly restore active playback volume to 100% (0 dB)."""
+        self.target_playback_gain = 1.0
+        self.ducking_active = False
+        if self.playback_state == "EVALUATING_INTERRUPTION":
+            self.playback_state = "PLAYING"
 
     def _tts_worker(
         self,
@@ -184,6 +210,11 @@ class StreamingPipeline:
         interruption_watermark_ms: float = 96.0,
         interruption_prob_threshold: float = 0.55,
         audio_backend: AudioBackend | None = None,
+        enable_ducking: bool = True,
+        ducking_gain: float = 0.25,
+        ducking_ramp_ms: float = 50.0,
+        unducking_ramp_ms: float = 100.0,
+        barge_in_watermark_ms: float = 350.0,
     ) -> dict[str, Any]:
         """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
         self.reset()
@@ -211,6 +242,11 @@ class StreamingPipeline:
             "interruption_latency_ms": None,
             "interruption_sustained_ms": None,
             "interruption_audio": None,
+            "ducked": False,
+            "t_ducked": None,
+            "ducking_duration_ms": 0.0,
+            "backchannel_candidate": False,
+            "playback_state": "IDLE",
             "loop_detected": False,
             "loop_pattern": None,
             "loop_type": None,
@@ -348,6 +384,10 @@ class StreamingPipeline:
             "t_abort": None,
             "sustained_ms": 0.0,
             "audio_frames": [],
+            "ducked": False,
+            "t_ducked": None,
+            "evaluation_duration_ms": 0.0,
+            "backchannel_candidate": False,
         }
 
         try:
@@ -357,7 +397,10 @@ class StreamingPipeline:
 
                 with backend:
                     if enable_barge_in and vad is not None:
-                        required_frames = max(1, int(interruption_watermark_ms / 32.0))
+                        pre_playback_frames = max(1, int(interruption_watermark_ms / 32.0))
+                        barge_in_ms = barge_in_watermark_ms if interruption_watermark_ms == 96.0 else interruption_watermark_ms
+                        barge_in_frames = max(2, round(barge_in_ms / 32.0))
+                        eval_onset_frames = 1
 
                         def monitor_mic() -> None:
                             try:
@@ -372,6 +415,7 @@ class StreamingPipeline:
                                         vad.reset()
                                         sustained_frames = 0
                                         is_pre_playback = False
+                                        self.playback_state = "PLAYING"
 
                                     # Read echo-cancelled mic audio from CoreAudio hardware DSP (blocking for 512 samples)
                                     chunk_flat = backend.read_mic(FRAME_SIZE, blocking=True)
@@ -383,21 +427,51 @@ class StreamingPipeline:
                                     if prob >= interruption_prob_threshold:
                                         if sustained_frames == 0:
                                             interruption_data["t_onset"] = time.perf_counter()
-                                        sustained_frames = min(required_frames, sustained_frames + 1)
+                                        sustained_frames += 1
                                         interruption_data["audio_frames"].append(chunk_flat)
 
-                                        if sustained_frames >= required_frames:
-                                            interruption_data["detected"] = True
-                                            interruption_data["pre_playback_collision"] = is_pre_playback
-                                            interruption_data["t_abort"] = time.perf_counter()
-                                            interruption_data["sustained_ms"] = sustained_frames * 32.0
-                                            self.cancel()
-                                            break
+                                        if is_pre_playback:
+                                            # Case A: Turn collision before audio began playing on speakers
+                                            if sustained_frames >= pre_playback_frames:
+                                                interruption_data["detected"] = True
+                                                interruption_data["pre_playback_collision"] = True
+                                                interruption_data["t_abort"] = time.perf_counter()
+                                                interruption_data["sustained_ms"] = sustained_frames * 32.0
+                                                self.cancel()
+                                                break
+                                        else:
+                                            # Case B: Active speaker playback - Two-Tier Interruption State Machine
+                                            # Tier 1: Immediate Sidechain Audio Ducking & Floor Evaluation
+                                            if enable_ducking and sustained_frames >= eval_onset_frames and not self.ducking_active:
+                                                self.duck_playback(target_gain=ducking_gain)
+                                                interruption_data["ducked"] = True
+                                                interruption_data["t_ducked"] = time.perf_counter()
+
+                                            # Tier 2: Sustained Speech beyond Watermark -> Full Barge-In Abort
+                                            target_watermark_frames = barge_in_frames if enable_ducking else pre_playback_frames
+                                            if sustained_frames >= target_watermark_frames:
+                                                interruption_data["detected"] = True
+                                                interruption_data["pre_playback_collision"] = False
+                                                interruption_data["t_abort"] = time.perf_counter()
+                                                interruption_data["sustained_ms"] = sustained_frames * 32.0
+                                                self.playback_state = "ABORTED"
+                                                self.cancel(fade_ms=12.0)
+                                                break
                                     else:
-                                        sustained_frames = max(0, sustained_frames - 1)
-                                        if sustained_frames == 0:
-                                            interruption_data["audio_frames"].clear()
-                                            interruption_data["t_onset"] = None
+                                        # Speech ceased (prob < interruption_prob_threshold)
+                                        if sustained_frames > 0:
+                                            if self.ducking_active and not is_pre_playback:
+                                                # User vocalized briefly (<= 300ms) without sustaining barge-in:
+                                                # Mark backchannel candidate and restore playback volume smoothly!
+                                                t_eval_start = interruption_data.get("t_ducked") or time.perf_counter()
+                                                interruption_data["evaluation_duration_ms"] = (time.perf_counter() - t_eval_start) * 1000.0
+                                                interruption_data["backchannel_candidate"] = True
+                                                interruption_data["backchannel_audio_frames"] = list(interruption_data["audio_frames"])
+                                                self.unduck_playback()
+                                            sustained_frames = max(0, sustained_frames - 2)
+                                            if sustained_frames == 0 and not self.ducking_active:
+                                                interruption_data["audio_frames"].clear()
+                                                interruption_data["t_onset"] = None
                             except Exception:
                                 pass
 
@@ -436,6 +510,20 @@ class StreamingPipeline:
                                 break
 
                             blk = audio_float[offset : offset + chunk_size]
+
+                            # Dynamic audio ducking / smooth gain ramping (Stage 20.1)
+                            if abs(self.current_playback_gain - self.target_playback_gain) > 1e-4:
+                                ramp_dur = ducking_ramp_ms if self.target_playback_gain < self.current_playback_gain else unducking_ramp_ms
+                                blk, self.current_playback_gain = apply_gain_ramp(
+                                    blk,
+                                    start_gain=self.current_playback_gain,
+                                    end_gain=self.target_playback_gain,
+                                    sample_rate=self.sample_rate,
+                                    ramp_ms=ramp_dur,
+                                )
+                            elif abs(self.current_playback_gain - 1.0) > 1e-4:
+                                blk = blk * self.current_playback_gain
+
                             backend.write_speaker(blk, source_rate=self.sample_rate)
                             offset += len(blk)
 
@@ -465,6 +553,7 @@ class StreamingPipeline:
                         for chunk in played_chunks:
                             chunk["completed"] = True
                             chunk["samples_played"] = chunk["total_samples"]
+                        self.playback_state = "COMPLETED"
 
                 self.audio_backend = None
                 if barge_in_thread and barge_in_thread.is_alive():
@@ -509,6 +598,14 @@ class StreamingPipeline:
             if interruption_data["audio_frames"]:
                 metrics["interruption_audio"] = np.concatenate(interruption_data["audio_frames"])
                 metrics["interruption_audio_frames"] = list(interruption_data["audio_frames"])
+
+        metrics["ducked"] = interruption_data.get("ducked", False)
+        metrics["t_ducked"] = interruption_data.get("t_ducked")
+        metrics["ducking_duration_ms"] = interruption_data.get("evaluation_duration_ms", 0.0)
+        metrics["backchannel_candidate"] = interruption_data.get("backchannel_candidate", False)
+        if interruption_data.get("backchannel_audio_frames"):
+            metrics["backchannel_audio_frames"] = interruption_data["backchannel_audio_frames"]
+        metrics["playback_state"] = self.playback_state
 
         # Construct sample-accurate vocalized text reflecting what the user actually heard
         spoken_parts: list[str] = []

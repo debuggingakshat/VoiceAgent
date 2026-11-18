@@ -115,6 +115,96 @@ def apply_raised_cosine_fade_in(
     return out
 
 
+def apply_gain_ramp(
+    audio: np.ndarray,
+    start_gain: float,
+    end_gain: float,
+    sample_rate: int = 16000,
+    ramp_ms: float = 50.0,
+    in_place: bool = False,
+) -> tuple[np.ndarray, float]:
+    """Smoothly transition gain from start_gain to end_gain across an audio buffer.
+
+    Uses a raised-cosine (half-Hanning) S-curve to ensure C^1 continuous derivatives
+    without audio clicks, thumps, or step discontinuities. Handles bidirectional transitions:
+    - Ducking: 1.0 -> 0.25 (-12 dB)
+    - Unducking: 0.25 -> 1.0 (0 dB)
+
+    Args:
+        audio: Input audio array (float32, 1D or 2D).
+        start_gain: Initial gain at sample 0 (e.g. 1.0 or 0.25).
+        end_gain: Desired target gain at end of ramp (e.g. 0.25 or 1.0).
+        sample_rate: Audio sampling frequency in Hz.
+        ramp_ms: Duration of full ramp transition in milliseconds (e.g. 50ms).
+        in_place: If True, mutates audio array directly.
+
+    Returns:
+        tuple of (ramped_audio, final_gain_at_end_of_buffer).
+    """
+    if len(audio) == 0:
+        return audio, start_gain
+
+    out = audio if in_place else audio.copy()
+    if out.dtype != np.float32:
+        out = out.astype(np.float32)
+
+    if abs(start_gain - end_gain) < 1e-4:
+        if abs(start_gain - 1.0) > 1e-4:
+            out *= start_gain
+        return out, end_gain
+
+    ramp_samples = max(4, round(sample_rate * (ramp_ms / 1000.0)))
+
+    if len(out) >= ramp_samples and (abs(start_gain - 1.0) < 1e-4 or abs(start_gain - 0.25) < 1e-4):
+        # Full transition occurs in single buffer: use Raised-Cosine S-Curve (C^1 continuous)
+        phase = np.linspace(0.0, np.pi, ramp_samples, dtype=np.float32)
+        w = 0.5 * (1.0 + np.cos(phase))
+        curve = end_gain + (start_gain - end_gain) * w
+
+        if out.ndim == 1:
+            out[:ramp_samples] *= curve
+            if len(out) > ramp_samples:
+                out[ramp_samples:] *= end_gain
+        elif out.ndim == 2:
+            out[:ramp_samples] *= curve[:, None]
+            if len(out) > ramp_samples:
+                out[ramp_samples:] *= end_gain
+        return out, float(end_gain)
+    else:
+        # Streaming chunk: use linear gain glide to maintain continuous boundary across chunks
+        step_rate = 1.0 / ramp_samples
+        sign = 1.0 if end_gain > start_gain else -1.0
+        step = sign * step_rate
+
+        needed_samples = int(np.ceil(abs(end_gain - start_gain) / step_rate))
+        k = min(len(out), needed_samples)
+
+        g = start_gain + step * np.arange(k, dtype=np.float32)
+        if sign > 0:
+            g = np.minimum(g, end_gain)
+        else:
+            g = np.maximum(g, end_gain)
+
+        if out.ndim == 1:
+            out[:k] *= g
+            if k < len(out):
+                out[k:] *= end_gain
+        elif out.ndim == 2:
+            out[:k] *= g[:, None]
+            if k < len(out):
+                out[k:] *= end_gain
+
+        if k < len(out):
+            final_g = float(end_gain)
+        else:
+            final_g = float(g[-1] + step)
+            if sign > 0:
+                final_g = min(final_g, end_gain)
+            else:
+                final_g = max(final_g, end_gain)
+        return out, final_g
+
+
 def apply_audio_ducking(
     audio: np.ndarray,
     target_gain: float = 0.25,
@@ -127,33 +217,15 @@ def apply_audio_ducking(
     Used during conversational floor-evaluation to keep assistant speech audible
     in the background while giving acoustic priority to user speech.
     """
-    if len(audio) == 0:
-        return audio
-
-    out = audio if in_place else audio.copy()
-    if out.dtype != np.float32:
-        out = out.astype(np.float32)
-
-    ramp_samples = max(4, round(sample_rate * (ramp_ms / 1000.0)))
-    actual_ramp = min(len(out), ramp_samples)
-
-    # Half-cosine transition from 1.0 to target_gain
-    phase = np.linspace(0.0, np.pi, actual_ramp, dtype=np.float32)
-    # w ranges from 1.0 down to 0.0
-    w = 0.5 * (1.0 + np.cos(phase))
-    # gain curve smoothly glides from 1.0 down to target_gain
-    ramp_curve = target_gain + (1.0 - target_gain) * w
-
-    if out.ndim == 1:
-        out[:actual_ramp] *= ramp_curve
-        if len(out) > actual_ramp:
-            out[actual_ramp:] *= target_gain
-    elif out.ndim == 2:
-        out[:actual_ramp] *= ramp_curve[:, None]
-        if len(out) > actual_ramp:
-            out[actual_ramp:] *= target_gain
-
-    return out
+    ramped, _ = apply_gain_ramp(
+        audio=audio,
+        start_gain=1.0,
+        end_gain=target_gain,
+        sample_rate=sample_rate,
+        ramp_ms=ramp_ms,
+        in_place=in_place,
+    )
+    return ramped
 
 
 def measure_step_discontinuity(signal: np.ndarray) -> dict[str, float]:
