@@ -521,6 +521,8 @@ class StreamingPipeline:
                                                 ):
                                                     burst_audio = np.concatenate(interruption_data["audio_frames"])
                                                     n_frames = sustained_frames
+                                                    interruption_data["audio_frames"].clear()
+                                                    sustained_frames = 0
 
                                                     def classify_burst(audio_data: np.ndarray, frame_count: int) -> None:
                                                         try:
