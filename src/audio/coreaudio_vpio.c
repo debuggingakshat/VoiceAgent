@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <pthread.h>
 #include <AudioToolbox/AudioToolbox.h>
 
@@ -39,6 +40,35 @@ static void ring_buffer_clear(RingBuffer *rb) {
     rb->head = 0;
     rb->tail = 0;
     rb->count = 0;
+    pthread_mutex_unlock(&rb->lock);
+}
+
+static void ring_buffer_fade_and_clear(RingBuffer *rb, int fade_samples) {
+    pthread_mutex_lock(&rb->lock);
+    int available = rb->count;
+    if (available <= 0 || fade_samples <= 0) {
+        rb->head = 0;
+        rb->tail = 0;
+        rb->count = 0;
+        pthread_mutex_unlock(&rb->lock);
+        return;
+    }
+
+    int N = available < fade_samples ? available : fade_samples;
+    if (N > 1) {
+        const float pi_val = 3.14159265358979323846f;
+        for (int i = 0; i < N; i++) {
+            float phase = (pi_val * (float)i) / (float)(N - 1);
+            float w = 0.5f * (1.0f + cosf(phase));
+            int idx = (rb->tail + i) % RING_BUFFER_CAPACITY;
+            rb->data[idx] *= w;
+        }
+    } else {
+        rb->data[rb->tail] = 0.0f;
+    }
+
+    rb->count = N;
+    rb->head = (rb->tail + N) % RING_BUFFER_CAPACITY;
     pthread_mutex_unlock(&rb->lock);
 }
 
@@ -316,6 +346,7 @@ int vpio_stop(void) {
 
     OSStatus status = AudioOutputUnitStop(g_vpio.audio_unit);
     g_vpio.is_running = 0;
+    ring_buffer_clear(&g_vpio.playback_ring);
     pthread_mutex_unlock(&g_vpio.state_lock);
     return (status == noErr) ? 0 : (int)status;
 }
@@ -348,10 +379,14 @@ int vpio_get_playback_queued(void) {
     return ring_buffer_available(&g_vpio.playback_ring);
 }
 
-void vpio_clear_playback(void) {
+void vpio_fade_and_clear_playback(int fade_samples) {
     if (g_vpio.is_initialized) {
-        ring_buffer_clear(&g_vpio.playback_ring);
+        ring_buffer_fade_and_clear(&g_vpio.playback_ring, fade_samples);
     }
+}
+
+void vpio_clear_playback(void) {
+    vpio_fade_and_clear_playback(192); // Default ~12ms at 16kHz
 }
 
 void vpio_clear_capture(void) {

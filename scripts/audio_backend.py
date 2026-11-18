@@ -44,8 +44,8 @@ class AudioBackend(ABC):
         """Return number of captured microphone samples waiting in input buffer."""
 
     @abstractmethod
-    def clear_playback(self) -> None:
-        """Purge any pending playback audio for instant barge-in."""
+    def clear_playback(self, fade_ms: float = 12.0) -> None:
+        """Purge any pending playback audio with smooth click-free fade-out for instant barge-in."""
 
     @abstractmethod
     def clear_capture(self) -> None:
@@ -121,8 +121,8 @@ class CoreAudioVPIOBackend(AudioBackend):
     def mic_available(self) -> int:
         return self.vpio.mic_available()
 
-    def clear_playback(self) -> None:
-        self.vpio.clear_playback()
+    def clear_playback(self, fade_ms: float = 12.0) -> None:
+        self.vpio.clear_playback(fade_ms=fade_ms)
 
     def clear_capture(self) -> None:
         self.vpio.clear_capture()
@@ -178,7 +178,7 @@ class WebRTCAEC3Backend(AudioBackend):
     def mic_available(self) -> int:
         return 0
 
-    def clear_playback(self) -> None:
+    def clear_playback(self, fade_ms: float = 12.0) -> None:
         pass
 
     def clear_capture(self) -> None:
@@ -284,8 +284,14 @@ class StandardSoundDeviceBackend(AudioBackend):
     def mic_available(self) -> int:
         return 0
 
-    def clear_playback(self) -> None:
-        pass
+    def clear_playback(self, fade_ms: float = 12.0) -> None:
+        if self._stream is not None and self._is_running:
+            fade_samples = max(4, round(self.sample_rate * (fade_ms / 1000.0)))
+            fade_buf = np.zeros(fade_samples, dtype=np.float32)
+            try:
+                self._stream.write(fade_buf)
+            except Exception:
+                pass
 
     def clear_capture(self) -> None:
         pass

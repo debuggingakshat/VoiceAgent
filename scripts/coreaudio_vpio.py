@@ -24,7 +24,12 @@ C_SOURCE_PATH = Path(__file__).resolve().parent.parent / "src" / "audio" / "core
 
 def ensure_dylib_built() -> Path:
     """Ensure the native dylib is built from C source using Apple clang."""
-    if not DYLIB_PATH.exists():
+    needs_rebuild = not DYLIB_PATH.exists()
+    if not needs_rebuild and C_SOURCE_PATH.exists() and DYLIB_PATH.exists():
+        if C_SOURCE_PATH.stat().st_mtime > DYLIB_PATH.stat().st_mtime:
+            needs_rebuild = True
+
+    if needs_rebuild:
         if not C_SOURCE_PATH.exists():
             raise FileNotFoundError(f"Native VPIO C source not found: {C_SOURCE_PATH}")
         DYLIB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -81,6 +86,9 @@ class CoreAudioVPIO:
 
         self._lib.vpio_clear_playback.argtypes = []
         self._lib.vpio_clear_playback.restype = None
+
+        self._lib.vpio_fade_and_clear_playback.argtypes = [c_int]
+        self._lib.vpio_fade_and_clear_playback.restype = None
 
         self._lib.vpio_clear_capture.argtypes = []
         self._lib.vpio_clear_capture.restype = None
@@ -154,10 +162,11 @@ class CoreAudioVPIO:
         """Get number of playback samples currently queued for speakers."""
         return self._lib.vpio_get_playback_queued() if self._is_open else 0
 
-    def clear_playback(self) -> None:
-        """Immediately purge pending speaker playback audio (for instant barge-in)."""
+    def clear_playback(self, fade_ms: float = 12.0) -> None:
+        """Immediately purge pending speaker playback audio with smooth raised-cosine fade-out."""
         if self._is_open:
-            self._lib.vpio_clear_playback()
+            fade_samples = max(4, round(self.sample_rate * (fade_ms / 1000.0)))
+            self._lib.vpio_fade_and_clear_playback(fade_samples)
 
     def clear_capture(self) -> None:
         """Purge any stale microphone samples recorded before playback onset."""

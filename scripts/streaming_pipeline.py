@@ -95,11 +95,11 @@ class StreamingPipeline:
             except queue.Empty:
                 break
 
-    def cancel(self) -> None:
-        """Interrupt and cancel any active streaming turn."""
+    def cancel(self, fade_ms: float = 12.0) -> None:
+        """Interrupt and cancel any active streaming turn with smooth click-free fade-out."""
         self.cancel_event.set()
         if self.audio_backend is not None:
-            self.audio_backend.clear_playback()
+            self.audio_backend.clear_playback(fade_ms=fade_ms)
 
         # Atomically purge and drain sentence_queue and audio_queue
         while not self.sentence_queue.empty():
