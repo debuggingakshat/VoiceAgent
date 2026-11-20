@@ -77,6 +77,12 @@ RE_FALSE_START_PIVOT = re.compile(
 )
 
 
+# Repair resolution modes
+MODE_NORMALIZE = "normalize"  # Mode A: Strict normalization (prunes retracted clause/entity)
+MODE_STEERING = "steering"    # Mode B: Structural prompt steering (injects attention guidance tag)
+MODE_HYBRID = "hybrid"        # Hybrid: Mode A for unambiguous replacements, Mode B for complex clauses
+
+
 @dataclass(frozen=True)
 class DisfluencyResult:
     """Structured breakdown of a conversational disfluency parse."""
@@ -96,16 +102,19 @@ class DisfluencyResult:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
-    def to_steering_prompt(self) -> str:
+    def to_steering_prompt(self, include_original: bool = False) -> str:
         """Mode B: Injects a structural attention tag guiding the LLM."""
         if not self.is_disfluent:
             return self.original_text
-        return (
-            f"[Conversational Self-Correction: The user amended their query mid-utterance. "
-            f"Retracted entity/clause: '{self.reparandum}'. "
-            f"Intended amendment: '{self.repair}'. "
-            f"Fulfill only the amended request: '{self.normalized_text}']"
+        tag = (
+            f"[Self-Correction: User amended query mid-utterance. "
+            f"Retracted: '{self.reparandum}'. "
+            f"Amendment: '{self.repair}'. "
+            f"Fulfill ONLY this amended request: '{self.normalized_text}']"
         )
+        if include_original:
+            return f"{tag}\n{self.original_text}"
+        return f"{tag} {self.normalized_text}"
 
 
 class DisfluencyParser:
@@ -237,9 +246,45 @@ class DisfluencyParser:
         """Mode A: Strict normalization returning clean query with disfluency pruned."""
         return self.parse(text).normalized_text
 
-    def format_steering_prompt(self, text: str) -> str:
+    def format_steering_prompt(self, text: str, include_original: bool = False) -> str:
         """Mode B: Injects structural prompt steering tag if disfluent, or returns original text."""
-        return self.parse(text).to_steering_prompt()
+        return self.parse(text).to_steering_prompt(include_original=include_original)
+
+    def resolve_turn(
+        self,
+        text: str,
+        mode: str = MODE_NORMALIZE,
+    ) -> tuple[str, DisfluencyResult]:
+        """Resolve a conversational turn under Mode A (normalization), Mode B (steering), or Hybrid.
+
+        Args:
+            text: Raw speech-to-text transcript.
+            mode: Resolution mode ('normalize', 'steering', or 'hybrid').
+
+        Returns:
+            Tuple of (prepared_prompt_text, DisfluencyResult).
+        """
+        result = self.parse(text)
+        if not result.is_disfluent:
+            return result.original_text, result
+
+        if mode == MODE_NORMALIZE:
+            return result.normalized_text, result
+        elif mode == MODE_STEERING:
+            return result.to_steering_prompt(), result
+        elif mode == MODE_HYBRID:
+            # High-confidence simple entity replacements and intent pivots use strict normalization (Mode A)
+            # Complex clause revisions receive structural steering tags (Mode B)
+            if (
+                result.pivot_category in ("entity_correction", "intent_pivot")
+                and result.confidence >= 0.95
+            ):
+                return result.normalized_text, result
+            return result.to_steering_prompt(), result
+        else:
+            raise ValueError(
+                f"Unknown resolution mode: {mode!r}. Expected 'normalize', 'steering', or 'hybrid'."
+            )
 
     def _resolve_entity_or_clause_repair(
         self,
@@ -443,6 +488,20 @@ if __name__ == "__main__":
             print(f"       Structure:  reparandum='{res.reparandum}' | interregnum='{res.interregnum}' | repair='{res.repair}'")
             print(f"       Steering:   {res.to_steering_prompt()}")
         print("-" * 70)
+
+    # Validate Mode A, Mode B, and Hybrid via resolve_turn
+    print("\n--- Verifying Dual-Mode Resolution (Stage 22.2) ---")
+    sample_text = "What's the weather in Paris... wait no, Tokyo?"
+    mode_a_text, _ = parser.resolve_turn(sample_text, mode=MODE_NORMALIZE)
+    mode_b_text, _ = parser.resolve_turn(sample_text, mode=MODE_STEERING)
+    mode_h_text, _ = parser.resolve_turn(sample_text, mode=MODE_HYBRID)
+
+    assert mode_a_text == "What's the weather in Tokyo?", f"Mode A failed: {mode_a_text}"
+    assert "[Self-Correction:" in mode_b_text and "Tokyo" in mode_b_text, f"Mode B failed: {mode_b_text}"
+    assert mode_h_text == "What's the weather in Tokyo?", f"Hybrid failed: {mode_h_text}"
+    print("[PASS] Mode A (Strict Normalization):    ", mode_a_text)
+    print("[PASS] Mode B (Prompt Steering):         ", mode_b_text)
+    print("[PASS] Mode Hybrid (Auto-Disambiguation):", mode_h_text)
 
     median_lat = sorted(latencies)[len(latencies) // 2]
     print(f"\nAll tests passed: {all_passed}")

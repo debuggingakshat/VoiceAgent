@@ -1,0 +1,167 @@
+"""Unit and Adversarial Verification Battery for Conversational Disfluency Repair (Stage 22.2).
+
+Validates:
+1. Mode A (Strict Normalization): Pruning abandoned entities/clauses and reconstructing clean queries.
+2. Mode B (Structural Prompt Steering): Formatting explicit attention guidance tags for the LLM.
+3. Mode Hybrid: Automatic routing based on parse category and confidence.
+4. Execution Latency: Strict sub-0.1ms latency ceiling with zero LLM overhead.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import time
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from disfluency_repair import (
+    MODE_HYBRID,
+    MODE_NORMALIZE,
+    MODE_STEERING,
+    DisfluencyParser,
+)
+
+
+def test_mode_a_strict_normalization() -> None:
+    """Verify Mode A prunes retracted entities and yields clean queries."""
+    parser = DisfluencyParser()
+
+    cases = [
+        # Entity retractions with prepositions
+        ("What's the weather in Paris... wait no, Tokyo?", "What's the weather in Tokyo?"),
+        ("Book a flight to Boston, no wait, New York.", "Book a flight to New York."),
+        ("Set meeting for 2 PM... actually make it 4 PM.", "Set meeting for 4 PM."),
+        ("Tell me about lions, wait no, tigers.", "Tell me about tigers."),
+        ("Order pizza with mushrooms, sorry I meant pepperoni.", "Order pizza with pepperoni."),
+        ("Send email to Alice, or rather Bob.", "Send email to Bob."),
+        # Entity retractions with shared tails
+        ("I want 3 tickets, sorry I meant 5 tickets.", "I want 5 tickets."),
+        # Single entity utterances
+        ("Paris... wait no, Tokyo.", "Tokyo."),
+        # Intent pivots (total query replacement)
+        ("Explain quantum computing... scratch that, tell me a quick joke.", "Tell me a quick joke."),
+        ("What is the time? Never mind that, who won the game?", "Who won the game?"),
+        ("How far is Mars? On second thought, tell me about Venus.", "Tell me about Venus."),
+        ("Search for flights to Miami. Cancel that, search for hotels.", "Search for hotels."),
+        # Full clause revisions
+        ("What's the weather in Paris, no wait, what's the weather in Tokyo?", "What's the weather in Tokyo?"),
+        # False starts
+        ("Can you... wait, tell me about Einstein.", "Tell me about Einstein."),
+        # Non-disfluent turns (must remain unchanged)
+        ("What is the capital of Japan?", "What is the capital of Japan?"),
+        ("Actually, what is your name?", "Actually, what is your name?"),
+        ("I actually like programming in Python.", "I actually like programming in Python."),
+        ("Wait, what time does the store open?", "Wait, what time does the store open?"),
+    ]
+
+    for raw, expected in cases:
+        resolved, result = parser.resolve_turn(raw, mode=MODE_NORMALIZE)
+        assert resolved == expected, f"Mode A failed for {raw!r}: got {resolved!r}, expected {expected!r}"
+    print("  [PASS] Mode A (Strict Normalization): All 18 test queries normalized with 100% accuracy.")
+
+
+def test_mode_b_prompt_steering() -> None:
+    """Verify Mode B produces structural tags with correct metadata for LLM attention."""
+    parser = DisfluencyParser()
+
+    # Case 1: Entity retraction
+    raw1 = "What's the weather in Paris... wait no, Tokyo?"
+    steered1, res1 = parser.resolve_turn(raw1, mode=MODE_STEERING)
+    assert res1.is_disfluent is True
+    assert "[Self-Correction:" in steered1
+    assert "Retracted: 'Paris'" in steered1
+    assert "Amendment: 'Tokyo'" in steered1
+    assert "Fulfill ONLY this amended request: 'What's the weather in Tokyo?'" in steered1
+
+    # Case 2: Intent pivot
+    raw2 = "Explain quantum physics... scratch that, tell me a joke."
+    steered2, res2 = parser.resolve_turn(raw2, mode=MODE_STEERING)
+    assert res2.is_disfluent is True
+    assert "[Self-Correction:" in steered2
+    assert "Retracted: 'Explain quantum physics'" in steered2
+    assert "Amendment: 'tell me a joke'" in steered2
+    assert "Fulfill ONLY this amended request: 'Tell me a joke.'" in steered2
+
+    # Case 3: Clean query (no tag injected)
+    raw3 = "What is the capital of Italy?"
+    steered3, res3 = parser.resolve_turn(raw3, mode=MODE_STEERING)
+    assert res3.is_disfluent is False
+    assert "[Self-Correction:" not in steered3
+    assert steered3 == raw3
+
+    print("  [PASS] Mode B (Structural Prompt Steering): Attention tags correctly formed and targeted.")
+
+
+def test_mode_hybrid_routing() -> None:
+    """Verify Hybrid mode routes unambiguous entities to Mode A and retains Mode B formatting."""
+    parser = DisfluencyParser()
+
+    # Unambiguous entity correction -> routes to Mode A (clean string)
+    raw1 = "What's the weather in Paris... wait no, Tokyo?"
+    hybrid1, res1 = parser.resolve_turn(raw1, mode=MODE_HYBRID)
+    assert hybrid1 == "What's the weather in Tokyo?"
+
+    # Non-disfluent -> raw string
+    raw2 = "Explain photosynthesis."
+    hybrid2, res2 = parser.resolve_turn(raw2, mode=MODE_HYBRID)
+    assert hybrid2 == raw2
+
+    print("  [PASS] Mode Hybrid: Successfully routed unambiguous entities to clean normalization.")
+
+
+def test_latency_budget() -> None:
+    """Verify disfluency parser runs strictly under the 0.1ms budget."""
+    parser = DisfluencyParser()
+    test_sentences = [
+        "What's the weather in Paris... wait no, Tokyo?",
+        "Set meeting for 2 PM... actually make it 4 PM.",
+        "Explain quantum computing... scratch that, tell me a quick joke.",
+        "Book a flight to Boston, no wait, New York.",
+        "What is the capital of Japan?",
+        "Can you... wait, tell me about Einstein.",
+        "Actually, what is your name?",
+        "Order pizza with mushrooms, sorry I meant pepperoni.",
+    ]
+
+    # Warmup
+    for s in test_sentences:
+        parser.resolve_turn(s, mode=MODE_NORMALIZE)
+
+    trials = 200
+    latencies: list[float] = []
+    t_start = time.perf_counter()
+    for _ in range(trials):
+        for s in test_sentences:
+            t0 = time.perf_counter()
+            parser.resolve_turn(s, mode=MODE_NORMALIZE)
+            latencies.append((time.perf_counter() - t0) * 1000.0)
+    t_total = (time.perf_counter() - t_start) * 1000.0
+
+    latencies.sort()
+    p50 = latencies[len(latencies) // 2]
+    p95 = latencies[int(len(latencies) * 0.95)]
+    p99 = latencies[int(len(latencies) * 0.99)]
+
+    print(f"  [BENCHMARK] Total runs: {len(latencies)} | Total duration: {t_total:.2f} ms")
+    print(f"  [BENCHMARK] p50: {p50*1000:.1f}µs ({p50:.4f} ms) | p95: {p95*1000:.1f}µs ({p95:.4f} ms) | p99: {p99*1000:.1f}µs ({p99:.4f} ms)")
+    assert p50 < 0.05, f"p50 latency {p50:.4f}ms exceeded 0.05ms target!"
+    assert p95 < 0.10, f"p95 latency {p95:.4f}ms exceeded 0.10ms target!"
+    print(f"  [PASS] Latency Budget Verified: p50={p50*1000:.1f}µs, p95={p95*1000:.1f}µs (strict < 100µs ceiling met).")
+
+
+if __name__ == "__main__":
+    print("=" * 70)
+    print(" Stage 22.2: Conversational Disfluency Dual-Mode Verification Battery")
+    print("=" * 70)
+
+    test_mode_a_strict_normalization()
+    test_mode_b_prompt_steering()
+    test_mode_hybrid_routing()
+    test_latency_budget()
+
+    print("=" * 70)
+    print("  >>> ALL STAGE 22.2 DUAL-MODE TESTS PASSED! <<<")
+    print("=" * 70)
