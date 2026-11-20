@@ -182,17 +182,83 @@ def test_coordinator_disfluency_integration() -> None:
     print("  [PASS] Coordinator Integration: Initialization, normalizations, and mode toggles verified.")
 
 
+def test_adversarial_dialogue_battery() -> None:
+    """Adversarial stress-testing of entity retractions, numeric updates, and query pivots (Stage 22.4)."""
+    parser = DisfluencyParser()
+
+    adversarial_cases = [
+        # 1. Entity retractions
+        {
+            "raw": "What's the weather in Paris... wait no, Tokyo?",
+            "forbidden": ["Paris"],
+            "required": ["Tokyo"],
+            "expected": "What's the weather in Tokyo?",
+            "category": "entity_correction",
+        },
+        # 2. Numeric / Time corrections
+        {
+            "raw": "Set meeting for 2 PM... actually make it 4 PM.",
+            "forbidden": ["2 PM"],
+            "required": ["4 PM"],
+            "expected": "Set meeting for 4 PM.",
+            "category": "entity_correction",
+        },
+        # 3. Full query pivot (total intent replacement)
+        {
+            "raw": "Explain gravity... scratch that, tell me a quick joke.",
+            "forbidden": ["gravity", "explain"],
+            "required": ["joke"],
+            "expected": "Tell me a quick joke.",
+            "category": "intent_pivot",
+        },
+        # 4. Multi-word entity retractions
+        {
+            "raw": "Book a flight to San Francisco, no wait, New York City.",
+            "forbidden": ["San Francisco"],
+            "required": ["New York City"],
+            "expected": "Book a flight to New York City.",
+            "category": "entity_correction",
+        },
+        # 5. Numeric count revision
+        {
+            "raw": "Send 10 emails, sorry I meant 20 emails.",
+            "forbidden": ["10 emails"],
+            "required": ["20 emails"],
+            "expected": "Send 20 emails.",
+            "category": "entity_correction",
+        },
+    ]
+
+    for case in adversarial_cases:
+        raw = str(case["raw"])
+        res = parser.parse(raw)
+        assert res.is_disfluent is True, f"Failed to detect disfluency in {raw!r}"
+        assert res.pivot_category == case["category"], f"Category mismatch for {raw!r}: got {res.pivot_category}, expected {case['category']}"
+        assert res.normalized_text == case["expected"], f"Normalized mismatch for {raw!r}: got {res.normalized_text!r}, expected {case['expected']!r}"
+
+        # Guarantee forbidden abandoned tokens are 100% purged from normalized output
+        for f in case["forbidden"]: # type: ignore
+            assert f.lower() not in res.normalized_text.lower(), f"Forbidden token {f!r} leaked into normalized query: {res.normalized_text!r}"
+
+        # Guarantee intended target tokens are present
+        for r in case["required"]: # type: ignore
+            assert r.lower() in res.normalized_text.lower(), f"Required target token {r!r} missing from normalized query: {res.normalized_text!r}"
+
+    print("  [PASS] Adversarial Battery: All 5 adversarial scenarios passed with 0 token leakage!")
+
+
 if __name__ == "__main__":
     print("=" * 70)
-    print(" Stage 22.3: Conversational Disfluency & Coordinator Verification Battery")
+    print(" Stage 22.4: Adversarial Dialogue Disfluency Verification Battery")
     print("=" * 70)
 
     test_mode_a_strict_normalization()
     test_mode_b_prompt_steering()
     test_mode_hybrid_routing()
     test_coordinator_disfluency_integration()
+    test_adversarial_dialogue_battery()
     test_latency_budget()
 
     print("=" * 70)
-    print("  >>> ALL STAGE 22 TESTS PASSED CLEANLY! <<<")
+    print("  >>> ALL STAGE 22 ADVERSARIAL DISFLUENCY TESTS PASSED! <<<")
     print("=" * 70)
