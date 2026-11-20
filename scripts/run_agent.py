@@ -36,6 +36,12 @@ from detect_speech import (
 )
 from latency_logger import EventName, LatencyLogger
 from conversational_resumption import ResumptionEngine
+from disfluency_repair import (
+    MODE_HYBRID,
+    MODE_NORMALIZE,
+    MODE_STEERING,
+    DisfluencyParser,
+)
 from streaming_pipeline import StreamingPipeline
 from streaming_stt import StreamingSTT
 from text_chunker import is_stall_phrase
@@ -67,6 +73,7 @@ def print_turn_scorecard(
     chunks_count: int = 0,
     llm_meta: dict[str, Any] | None = None,
     is_zero_llm: bool = False,
+    disfluency_meta: dict[str, Any] | None = None,
 ) -> None:
     """Print high-contrast, beautiful latency scorecard box for the turn."""
     vad_badge = "\033[1;96m⚡ [FAST 288ms PATH]\033[0m" if is_fast_turn else "\033[33m🛡️  [SAFE 800ms BUFFER]\033[0m"
@@ -105,6 +112,12 @@ def print_turn_scorecard(
     print(f"│  \033[1;35m📊 System & Model Telemetry:\033[0m")
     if is_zero_llm:
         print(f"│  • \033[1mFast Path:\033[0m 100% LLM bypass | Instant conversational overlap rewind")
+    if disfluency_meta and disfluency_meta.get("is_disfluent"):
+        rep = disfluency_meta.get("reparandum", "")
+        rpr = disfluency_meta.get("repair", "")
+        cat = disfluency_meta.get("pivot_category", "")
+        lat_us = float(disfluency_meta.get("latency_ms", 0.0)) * 1000.0
+        print(f"│  • \033[1;95mCognitive NLP:\033[0m Disfluency Repaired ({cat}) | Pruned '{rep}' -> '{rpr}' ({lat_us:.1f}µs)")
     if output_tokens > 0:
         speed_str = f"{tok_per_sec:.1f} tok/s" if tok_per_sec > 0 else "N/A"
         print(f"│  • \033[1mTokens:\033[0m  {output_tokens} output tokens ({speed_str}) | LLM gen: {llm_total_ms:.1f} ms (load: {load_ms:.1f} ms)")
@@ -146,6 +159,7 @@ class VoiceAgentCoordinator:
         barge_in_watermark_ms: float = 350.0,
         enable_lexical_backchannel: bool = True,
         anchor_word_count: int = 3,
+        disfluency_mode: str = "normalize",
         verbose: bool = False,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
@@ -168,6 +182,8 @@ class VoiceAgentCoordinator:
         self.enable_lexical_backchannel = enable_lexical_backchannel
         self.anchor_word_count = anchor_word_count
         self.resumption_engine = ResumptionEngine(anchor_word_count=anchor_word_count)
+        self.disfluency_mode = disfluency_mode
+        self.disfluency_parser = DisfluencyParser() if disfluency_mode != "off" else None
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -316,8 +332,31 @@ class VoiceAgentCoordinator:
 
         print(f"\n\033[1;96m👤 User Said:\033[0m \"\033[1m{transcript}\033[0m\" \033[2m({stt_latency_ms:.1f} ms via {stt_engine})\033[0m")
 
+        # Check and resolve conversational disfluencies / mid-utterance self-corrections (Stage 22)
+        disfluency_meta: dict[str, Any] | None = None
+        effective_transcript = transcript
+        if self.disfluency_parser is not None:
+            disfluency_res = self.disfluency_parser.parse(transcript)
+            if disfluency_res.is_disfluent:
+                disfluency_meta = disfluency_res.to_dict()
+                collector.set_metadata("disfluency", disfluency_meta)
+                print(
+                    f"\n\033[1;95m✨ [DISFLUENCY REPAIRED] ({disfluency_res.pivot_category})\033[0m\n"
+                    f"  \033[91mRetracted:\033[0m   \"{disfluency_res.reparandum}\" \033[2m(abandoned via '{disfluency_res.interregnum}')\033[0m\n"
+                    f"  \033[92mIntended:\033[0m    \"{disfluency_res.repair}\"\n"
+                    f"  \033[96mClean Query:\033[0m \"{disfluency_res.normalized_text}\" \033[2m({disfluency_res.latency_ms*1000:.1f}µs parse latency)\033[0m\n"
+                )
+                if self.disfluency_mode == "normalize":
+                    effective_transcript = disfluency_res.normalized_text
+                elif self.disfluency_mode == "steering":
+                    effective_transcript = disfluency_res.to_steering_prompt()
+                elif self.disfluency_mode == "hybrid":
+                    effective_transcript, _ = self.disfluency_parser.resolve_turn(
+                        transcript, mode=MODE_HYBRID
+                    )
+
         # Check for user voice commands (strip punctuation and normalize)
-        norm_transcript = re.sub(r"[^\w\s]", "", transcript.lower()).strip()
+        norm_transcript = re.sub(r"[^\w\s]", "", effective_transcript.lower()).strip()
         words = norm_transcript.split()
 
         is_exit = (
@@ -342,8 +381,8 @@ class VoiceAgentCoordinator:
             collector.finish(include_transcripts=False)
             return True
 
-        if is_stall_phrase(transcript):
-            print(f"\n[Coordinator] Short stall/hold phrase detected (\"{transcript}\"). Acknowledging immediately...")
+        if is_stall_phrase(effective_transcript):
+            print(f"\n[Coordinator] Short stall/hold phrase detected (\"{effective_transcript}\"). Acknowledging immediately...")
             ack_text = "I'm listening, go ahead."
             synthesize_and_play(
                 voice=self.piper_voice,
@@ -354,7 +393,7 @@ class VoiceAgentCoordinator:
             collector.set_transcripts(transcript, ack_text)
             collector.finish(include_transcripts=False)
             self.history.extend([
-                {"role": "user", "content": transcript},
+                {"role": "user", "content": effective_transcript},
                 {"role": "assistant", "content": ack_text},
             ])
             self.history = self.history[-(self.max_history_turns * 2):]
@@ -365,12 +404,12 @@ class VoiceAgentCoordinator:
         # STATE 3: GENERATING RESPONSE (Zero-LLM Resumption OR Ollama Qwen)
         # ----------------------------------------------------
         is_resumption = (
-            self.resumption_engine.is_resumption_intent(transcript)
+            self.resumption_engine.is_resumption_intent(effective_transcript)
             and self.resumption_engine.active_envelope is not None
             and self.resumption_engine.active_envelope.has_residual()
         )
 
-        messages = [*self.history, {"role": "user", "content": transcript}]
+        messages = [*self.history, {"role": "user", "content": effective_transcript}]
         stream_metrics: dict[str, Any] = {}
         clean_reply: str = ""
         assistant_reply: str = ""
@@ -431,7 +470,7 @@ class VoiceAgentCoordinator:
 
             if self.verbose:
                 print("[State: GENERATING] Requesting response from local Qwen...")
-            messages = [*self.history, {"role": "user", "content": transcript}]
+            messages = [*self.history, {"role": "user", "content": effective_transcript}]
 
             if self.stream_tts:
                 if self.verbose:
@@ -583,6 +622,7 @@ class VoiceAgentCoordinator:
                 chunks_count=int(stream_metrics.get("chunks_played") or 0),
                 llm_meta=llm_meta,
                 is_zero_llm=is_resumption,
+                disfluency_meta=disfluency_meta,
             )
 
         else:
@@ -679,6 +719,7 @@ class VoiceAgentCoordinator:
                 chunks_count=1,
                 llm_meta=llm_meta,
                 is_zero_llm=is_resumption,
+                disfluency_meta=disfluency_meta,
             )
 
         # Determine actual spoken reply to record in telemetry and dialogue history
@@ -693,10 +734,15 @@ class VoiceAgentCoordinator:
         if self.verbose:
             print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
 
-        # Update bounded conversational history
+        # Update bounded conversational history (store clean normalized query to prevent context poisoning)
         if transcript and recorded_reply:
+            history_user_text = (
+                str(disfluency_meta.get("normalized_text", transcript))
+                if (disfluency_meta and disfluency_meta.get("is_disfluent"))
+                else transcript
+            )
             self.history.extend([
-                {"role": "user", "content": transcript},
+                {"role": "user", "content": history_user_text},
                 {"role": "assistant", "content": recorded_reply},
             ])
             self.history = self.history[-(self.max_history_turns * 2):]
@@ -886,6 +932,13 @@ def main() -> None:
         help="number of spoken words to rewind as conversational overlap anchor upon resumption (default: 3)",
     )
     parser.add_argument(
+        "--disfluency-mode",
+        type=str,
+        choices=["normalize", "steering", "hybrid", "off"],
+        default="normalize",
+        help="conversational self-correction & disfluency resolution mode (default: normalize)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -914,6 +967,7 @@ def main() -> None:
         barge_in_watermark_ms=args.barge_in_watermark_ms,
         enable_lexical_backchannel=args.lexical_backchannel,
         anchor_word_count=args.anchor_word_count,
+        disfluency_mode=args.disfluency_mode,
         verbose=args.verbose,
     )
     agent.loop()

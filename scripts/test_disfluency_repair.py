@@ -152,16 +152,47 @@ def test_latency_budget() -> None:
     print(f"  [PASS] Latency Budget Verified: p50={p50*1000:.1f}µs, p95={p95*1000:.1f}µs (strict < 100µs ceiling met).")
 
 
+def test_coordinator_disfluency_integration() -> None:
+    """Verify VoiceAgentCoordinator disfluency parser initialization and turn resolution."""
+    from run_agent import VoiceAgentCoordinator
+
+    agent = VoiceAgentCoordinator(disfluency_mode="normalize")
+    assert agent.disfluency_parser is not None
+    assert agent.disfluency_mode == "normalize"
+
+    # Test 1: Entity self-correction
+    raw_query = "What's the weather in Paris... wait no, Tokyo?"
+    disfluency_res = agent.disfluency_parser.parse(raw_query)
+    assert disfluency_res.is_disfluent is True
+    assert disfluency_res.reparandum == "Paris"
+    assert disfluency_res.repair == "Tokyo"
+    assert disfluency_res.normalized_text == "What's the weather in Tokyo?"
+
+    # Test 2: Intent pivot with voice command
+    raw_command = "Tell me about quantum computing... scratch that, exit"
+    res_command = agent.disfluency_parser.parse(raw_command)
+    assert res_command.is_disfluent is True
+    assert res_command.normalized_text == "Exit"
+
+    # Test 3: Off mode
+    agent_off = VoiceAgentCoordinator(disfluency_mode="off")
+    assert agent_off.disfluency_parser is None
+    assert agent_off.disfluency_mode == "off"
+
+    print("  [PASS] Coordinator Integration: Initialization, normalizations, and mode toggles verified.")
+
+
 if __name__ == "__main__":
     print("=" * 70)
-    print(" Stage 22.2: Conversational Disfluency Dual-Mode Verification Battery")
+    print(" Stage 22.3: Conversational Disfluency & Coordinator Verification Battery")
     print("=" * 70)
 
     test_mode_a_strict_normalization()
     test_mode_b_prompt_steering()
     test_mode_hybrid_routing()
+    test_coordinator_disfluency_integration()
     test_latency_budget()
 
     print("=" * 70)
-    print("  >>> ALL STAGE 22.2 DUAL-MODE TESTS PASSED! <<<")
+    print("  >>> ALL STAGE 22 TESTS PASSED CLEANLY! <<<")
     print("=" * 70)
