@@ -36,6 +36,7 @@ dist/
 # IDE and editor settings
 .vscode/
 .idea/
+.cache/
 
 # Compiled binaries and native libraries
 *.dylib
