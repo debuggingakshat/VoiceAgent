@@ -110,9 +110,9 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 
 | Component | Technology | Role / Latency |
 |---|---|---|
-| **Platform** | macOS on Apple Silicon (M1/M2/M3/M4) | Universal ARM64 hardware acceleration |
+| **Platform** | macOS on Apple Silicon (primary verified target); Linux/Windows HAL bridge ready (pending physical hardware test) | Cross-platform HAL (`AudioBackend`) |
 | **Language & Tooling** | Python 3.13.1 + [`uv`](https://docs.astral.sh/uv/) | Fast package resolution and execution |
-| **Echo Cancellation (AEC)** | Apple CoreAudio VoiceProcessingIO | Zero-overhead native DSP hardware filter |
+| **Echo Cancellation (AEC)** | Apple CoreAudio VPIO (macOS) / WebRTC AEC3 + miniaudio (Linux/Windows/`--force-webrtc`) | Hardware VPIO or native C++ software AEC3 |
 | **Speech Detection (VAD)** | [Silero VAD v5](https://github.com/snakers4/silero-vad) ONNX | 0.068 ms frame inference (< 0.25% CPU) |
 | **Speech-to-Text (STT)** | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `base.en` | In-process persistent loopback server (~150 ms) |
 | **Language Model (LLM)** | [Ollama](https://ollama.ai) (`qwen3:4b-instruct`) | Streaming token generator (~45 tok/sec) |
@@ -146,6 +146,25 @@ cmake -B build
 cmake --build build -j --config Release
 sh ./models/download-ggml-model.sh base.en
 cd ../..
+```
+
+### Step 2b (Optional on macOS; Required for `--force-webrtc` / Linux / Windows): WebRTC AEC3 Software Bridge
+On Apple Silicon macOS, `VoiceAgent` uses built-in Apple CoreAudio VPIO hardware AEC by default (`src/audio/coreaudio_vpio.c`). For Linux/Windows systems or to test WebRTC AEC3 on macOS via `--force-webrtc`, stage the standalone WebRTC AEC3 and `miniaudio` C/C++ sources under `external/` (`scripts/webrtc_aec3.py` compiles `src/audio/CMakeLists.txt` automatically on first use):
+
+```bash
+mkdir -p external/miniaudio
+curl -sSLf -o external/miniaudio/miniaudio.h \
+  https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h
+curl -sSLf -o external/miniaudio/LICENSE \
+  https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/LICENSE
+
+git clone https://github.com/Enaium/webrtc-aec3.git external/webrtc-aec3
+git -C external/webrtc-aec3 switch --detach 4252234fc2101396d30820ada8c9fc28050cc697
+
+# Build and run non-hardware verification checks
+cmake -S src/audio -B src/audio/build -DCMAKE_BUILD_TYPE=Release
+cmake --build src/audio/build -j
+uv run python scripts/test_webrtc_aec3.py
 ```
 
 ### Step 3: Download Neural TTS & VAD Models
@@ -232,6 +251,7 @@ uv run python scripts/run_agent.py [OPTIONS]
 | `--lexical-backchannel` | `True` | Micro-STT burst classification for continuers vs aborts. |
 | `--anchor-word-count` | `3` | Words to rewind during conversational overlap resumption. |
 | `--disfluency-mode` | `normalize` | Resolution mode: `normalize` (Mode A), `steering` (Mode B), `hybrid`, or `off`. |
+| `--force-webrtc` | `False` | Force cross-platform WebRTC AEC3 + `miniaudio` backend instead of macOS CoreAudio VPIO. |
 | `--verbose`, `-v` | `False` | Display raw token metrics, chunk logs, and debug frames. |
 
 ---
@@ -256,6 +276,9 @@ uv run python scripts/test_disfluency_repair.py
 # Apple CoreAudio VPIO hardware echo cancellation
 uv run python scripts/test_aec_hardware.py
 
+# Cross-platform WebRTC AEC3 room simulation & HAL verification
+uv run python scripts/test_webrtc_aec3.py
+
 # Raised-cosine click-free audio fade-out & pop elimination
 uv run python scripts/test_click_free_fade.py
 
@@ -275,7 +298,9 @@ VoiceAgent/
 ├── scripts/
 │   ├── run_agent.py                      # Main full-duplex conversational coordinator
 │   ├── streaming_pipeline.py             # Pipelined STT/LLM/TTS worker engine
+│   ├── audio_backend.py                  # Cross-platform HAL (CoreAudio VPIO / WebRTC AEC3)
 │   ├── coreaudio_vpio.py                 # Apple CoreAudio VPIO hardware AEC bindings
+│   ├── webrtc_aec3.py                    # Cross-platform WebRTC AEC3 + miniaudio bindings
 │   ├── audio_dsp.py                      # Raised-cosine click-free fade & ducking DSP
 │   ├── backchannel_detector.py           # Micro-STT burst continuer classifier
 │   ├── conversational_resumption.py      # 3-word overlap rewind engine
@@ -287,7 +312,10 @@ VoiceAgent/
 │   └── test_*.py                         # Comprehensive verification battery suites
 ├── src/
 │   └── audio/
-│       └── coreaudio_vpio.c              # Native C AudioUnit VoiceProcessingIO implementation
+│       ├── CMakeLists.txt                # Cross-platform CMake build for WebRTC AEC3 bridge
+│       ├── coreaudio_vpio.c              # Native C AudioUnit VoiceProcessingIO implementation
+│       ├── miniaudio_impl.c              # Isolated C11 miniaudio translation unit
+│       └── webrtc_aec3.cpp               # Native C++ WebRTC AEC3 + miniaudio duplex bridge
 ├── models/                               # Local model weights (Git-ignored)
 │   ├── piper/                            # Piper ONNX voices
 │   └── vad/                              # Silero VAD ONNX model
@@ -307,3 +335,5 @@ This project is released under the **MIT License**.
 - **[Piper TTS](https://github.com/rhasspy/piper)** by Michael Hansen (MIT License).
 - **[Qwen 2.5 / Qwen 3](https://github.com/QwenLM/Qwen)** by Alibaba Cloud (Apache 2.0 License).
 - **[Ollama](https://github.com/ollama/ollama)** by Ollama, Inc. (MIT License).
+- **[WebRTC AEC3](https://github.com/Enaium/webrtc-aec3)** extracted from WebRTC (BSD-3-Clause License).
+- **[miniaudio](https://github.com/mackron/miniaudio)** by David Reid (Public Domain / MIT-0 License).
