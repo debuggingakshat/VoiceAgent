@@ -222,6 +222,7 @@ class StreamingPipeline:
         barge_in_watermark_ms: float = 350.0,
         enable_lexical_backchannel: bool = True,
         direct_text: str | None = None,
+        force_webrtc: bool = False,
     ) -> dict[str, Any]:
         """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
         self.reset()
@@ -436,7 +437,7 @@ class StreamingPipeline:
 
         try:
             if self.play_audio:
-                backend = audio_backend if audio_backend is not None else get_audio_backend()
+                backend = audio_backend if audio_backend is not None else get_audio_backend(force_webrtc=force_webrtc)
                 self.audio_backend = backend
 
                 with backend:
@@ -781,6 +782,7 @@ class StreamingPipeline:
         unducking_ramp_ms: float = 100.0,
         barge_in_watermark_ms: float = 350.0,
         enable_lexical_backchannel: bool = True,
+        force_webrtc: bool = False,
     ) -> dict[str, Any]:
         """Execute a Zero-LLM direct text playback turn (for instant conversational resumption)."""
         return self.execute_turn(
@@ -798,6 +800,7 @@ class StreamingPipeline:
             barge_in_watermark_ms=barge_in_watermark_ms,
             enable_lexical_backchannel=enable_lexical_backchannel,
             direct_text=text,
+            force_webrtc=force_webrtc,
         )
 
 

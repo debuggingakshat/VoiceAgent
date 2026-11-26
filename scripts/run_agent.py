@@ -160,6 +160,7 @@ class VoiceAgentCoordinator:
         enable_lexical_backchannel: bool = True,
         anchor_word_count: int = 3,
         disfluency_mode: str = "normalize",
+        force_webrtc: bool = False,
         verbose: bool = False,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
@@ -184,6 +185,7 @@ class VoiceAgentCoordinator:
         self.resumption_engine = ResumptionEngine(anchor_word_count=anchor_word_count)
         self.disfluency_mode = disfluency_mode
         self.disfluency_parser = DisfluencyParser() if disfluency_mode != "off" else None
+        self.force_webrtc = force_webrtc
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -242,14 +244,18 @@ class VoiceAgentCoordinator:
         if self.enable_lexical_backchannel:
             mode_parts.append("Micro-STT Backchannel Discrimination")
         mode_parts.append("Zero-LLM Overlap Resumption")
-        mode_parts.append("Hardware AEC (Apple CoreAudio VPIO)")
+        using_webrtc = self.force_webrtc or sys.platform != "darwin"
+        mode_parts.append(
+            "Software AEC (WebRTC AEC3 + miniaudio)" if using_webrtc else "Hardware AEC (Apple CoreAudio VPIO)"
+        )
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
         print(f"\033[1;32mMode:\033[0m {mode_str}")
         print(
             f"\033[2mSettings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, "
             f"History limit={self.max_history_turns} turns, Inactivity timeout={self.listen_timeout_sec:.0f}s.\033[0m"
         )
-        print("\033[36mTip:\033[0m Headphone-free operation active (built-in speakers & mic supported via CoreAudio hardware AEC). Press Ctrl+C at any time to exit.")
+        aec_desc = "WebRTC AEC3 software AEC" if using_webrtc else "CoreAudio hardware AEC"
+        print(f"\033[36mTip:\033[0m Headphone-free operation active (built-in speakers & mic supported via {aec_desc}). Press Ctrl+C at any time to exit.")
         if not self.verbose:
             print("\033[2m(Run with --verbose to view granular Ollama token metrics & debug frames)\033[0m\n")
         else:
@@ -446,6 +452,7 @@ class VoiceAgentCoordinator:
                         unducking_ramp_ms=self.unducking_ramp_ms,
                         barge_in_watermark_ms=self.barge_in_watermark_ms,
                         enable_lexical_backchannel=self.enable_lexical_backchannel,
+                        force_webrtc=self.force_webrtc,
                     )
                 except Exception as error:
                     print(f"[Streaming Error] Failed during resumption turn: {error}")
@@ -492,6 +499,7 @@ class VoiceAgentCoordinator:
                         unducking_ramp_ms=self.unducking_ramp_ms,
                         barge_in_watermark_ms=self.barge_in_watermark_ms,
                         enable_lexical_backchannel=self.enable_lexical_backchannel,
+                        force_webrtc=self.force_webrtc,
                     )
                 except Exception as error:
                     print(f"[Streaming Error] Failed during turn execution: {error}")
@@ -939,6 +947,12 @@ def main() -> None:
         help="conversational self-correction & disfluency resolution mode (default: normalize)",
     )
     parser.add_argument(
+        "--force-webrtc",
+        action="store_true",
+        default=False,
+        help="force cross-platform WebRTC AEC3 software echo cancellation backend instead of macOS CoreAudio VPIO",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -968,6 +982,7 @@ def main() -> None:
         enable_lexical_backchannel=args.lexical_backchannel,
         anchor_word_count=args.anchor_word_count,
         disfluency_mode=args.disfluency_mode,
+        force_webrtc=args.force_webrtc,
         verbose=args.verbose,
     )
     agent.loop()

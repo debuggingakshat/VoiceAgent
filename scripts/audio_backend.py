@@ -2,22 +2,41 @@
 
 Decouples high-level conversational orchestration from OS-specific audio drivers:
 - macOS (Apple Silicon): Hardware-accelerated Apple CoreAudio AUVoiceProcessing (VPIO).
-- Linux / Windows / Fallback: Standard full-duplex sounddevice stream.
+- Linux / Windows / --force-webrtc: Cross-platform native WebRTC AEC3 + miniaudio bridge.
+- Fallback: Standard full-duplex sounddevice stream.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import sys
-import time
 from typing import Any
 
 import numpy as np
 
 try:
     from coreaudio_vpio import CoreAudioVPIO
+    from webrtc_aec3 import WebRTCAEC3
 except ImportError:
     from scripts.coreaudio_vpio import CoreAudioVPIO  # type: ignore
+    from scripts.webrtc_aec3 import WebRTCAEC3  # type: ignore
+
+
+def _resample_float32_linear(audio: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
+    """Fast linear resampler (~0.04 ms for 1024 samples) ensuring float32 contiguous output."""
+    if audio.dtype != np.float32:
+        audio = audio.astype(np.float32)
+    if source_rate == target_rate or len(audio) == 0:
+        return audio
+
+    n_src = len(audio)
+    n_tgt = round(n_src * (target_rate / source_rate))
+    if n_tgt <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    t_src = np.linspace(0.0, 1.0, n_src, endpoint=False, dtype=np.float32)
+    t_tgt = np.linspace(0.0, 1.0, n_tgt, endpoint=False, dtype=np.float32)
+    return np.interp(t_tgt, t_src, audio).astype(np.float32)
 
 
 class AudioBackend(ABC):
@@ -92,18 +111,9 @@ class CoreAudioVPIOBackend(AudioBackend):
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
         if len(audio) == 0:
             return 0
-        if audio.dtype != np.float32:
-            audio = audio.astype(np.float32)
-
-        # Fast real-time resampling (takes ~0.04 ms for 1024 samples)
-        if source_rate != self.sample_rate:
-            n_src = len(audio)
-            n_tgt = round(n_src * (self.sample_rate / source_rate))
-            if n_tgt <= 0:
-                return 0
-            t_src = np.linspace(0.0, 1.0, n_src, endpoint=False, dtype=np.float32)
-            t_tgt = np.linspace(0.0, 1.0, n_tgt, endpoint=False, dtype=np.float32)
-            audio = np.interp(t_tgt, t_src, audio).astype(np.float32)
+        audio = _resample_float32_linear(audio, source_rate=source_rate, target_rate=self.sample_rate)
+        if len(audio) == 0:
+            return 0
 
         try:
             return self.vpio.write_speaker(audio)
@@ -141,60 +151,79 @@ class CoreAudioVPIOBackend(AudioBackend):
 
 
 class WebRTCAEC3Backend(AudioBackend):
-    """Cross-platform software AEC using Google WebRTC AudioProcessingModule (AEC3).
+    """Cross-platform software AEC using native WebRTC AEC3 + miniaudio duplex bridge.
 
-    Used on Linux and Windows platforms where Apple CoreAudio VPIO is unavailable.
-    Requires `webrtc-audio-processing` package.
+    Used on Linux, Windows, and macOS (--force-webrtc) where Apple CoreAudio VPIO is bypassed.
     """
 
-    def __init__(self, sample_rate: int = 16000) -> None:
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        enable_hpf: bool = True,
+        initial_delay_ms: int = 0,
+        offline: bool = False,
+    ) -> None:
         self.sample_rate = sample_rate
-        self._is_running = False
-        try:
-            import webrtc_audio_processing as webrtc_apm  # type: ignore
-            self.apm = webrtc_apm.AudioProcessingModule(
-                enable_high_pass_filter=True,
-                enable_echo_cancellation=True,
-                enable_noise_suppression=True,
-            )
-            self._has_apm = True
-        except ImportError:
-            self._has_apm = False
+        self.aec3 = WebRTCAEC3(
+            sample_rate=sample_rate,
+            enable_hpf=enable_hpf,
+            initial_delay_ms=initial_delay_ms,
+            offline=offline,
+        )
+        self._has_apm = True
 
     def start(self) -> None:
-        self._is_running = True
+        self.aec3.start()
 
     def stop(self) -> None:
-        self._is_running = False
+        self.aec3.stop()
 
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
-        # In WebRTC AEC3, speaker audio is fed to APM render stream as the reference signal
-        return len(audio)
+        if len(audio) == 0:
+            return 0
+        audio = _resample_float32_linear(audio, source_rate=source_rate, target_rate=self.sample_rate)
+        if len(audio) == 0:
+            return 0
+
+        try:
+            return self.aec3.write_speaker(audio)
+        except Exception as err:
+            print(f"\033[1;93m⚠️ [AUDIO DISCONNECT] WebRTC AEC3 write failed ({err}). Handling gracefully.\033[0m")
+            return len(audio)
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
-        # Captured mic audio is filtered through APM capture stream
-        return np.zeros(num_samples, dtype=np.float32)
+        try:
+            return self.aec3.read_mic(num_samples, blocking=blocking)
+        except Exception as err:
+            print(f"\033[1;93m⚠️ [AUDIO DISCONNECT] WebRTC AEC3 read failed ({err}). Handling gracefully.\033[0m")
+            return np.zeros(num_samples, dtype=np.float32)
 
     def mic_available(self) -> int:
-        return 0
+        return self.aec3.mic_available()
 
     def clear_playback(self, fade_ms: float = 12.0) -> None:
-        pass
+        self.aec3.clear_playback(fade_ms=fade_ms)
 
     def clear_capture(self) -> None:
-        pass
+        self.aec3.clear_capture()
 
     def playback_queued(self) -> int:
-        return 0
+        return self.aec3.playback_queued()
 
     def is_running(self) -> bool:
-        return self._is_running
+        return self.aec3.is_running()
+
+    def set_stream_delay_ms(self, delay_ms: int) -> None:
+        self.aec3.set_stream_delay_ms(delay_ms)
+
+    def get_metrics(self) -> tuple[float, float, int]:
+        return self.aec3.get_metrics()
 
     def get_name(self) -> str:
-        return "WebRTC APM (AEC3 Software Echo Cancellation)"
+        return "WebRTC APM (AEC3 + miniaudio Echo Cancellation)"
 
     def close(self) -> None:
-        self.stop()
+        self.aec3.close()
 
 
 class StandardSoundDeviceBackend(AudioBackend):
@@ -234,18 +263,9 @@ class StandardSoundDeviceBackend(AudioBackend):
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
         if not self._is_running or len(audio) == 0:
             return 0
-        if audio.dtype != np.float32:
-            audio = audio.astype(np.float32)
-
-        # Fast real-time resampling if source rate differs
-        if source_rate != self.sample_rate:
-            n_src = len(audio)
-            n_tgt = round(n_src * (self.sample_rate / source_rate))
-            if n_tgt <= 0:
-                return 0
-            t_src = np.linspace(0.0, 1.0, n_src, endpoint=False, dtype=np.float32)
-            t_tgt = np.linspace(0.0, 1.0, n_tgt, endpoint=False, dtype=np.float32)
-            audio = np.interp(t_tgt, t_src, audio).astype(np.float32)
+        audio = _resample_float32_linear(audio, source_rate=source_rate, target_rate=self.sample_rate)
+        if len(audio) == 0:
+            return 0
 
         if self._stream is not None:
             try:
@@ -326,8 +346,8 @@ def get_audio_backend(
             backend = WebRTCAEC3Backend(sample_rate=16000)
             if getattr(backend, "_has_apm", False):
                 return backend
-        except Exception:
-            pass
+        except Exception as err:
+            print(f"[HAL Warning] Failed to initialize WebRTC AEC3: {err}. Falling back to standard backend.")
 
     return StandardSoundDeviceBackend(sample_rate=16000, device=device)
 
