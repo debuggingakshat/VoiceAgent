@@ -47,6 +47,8 @@ from transcribe_audio import (
 
 DEFAULT_CHUNK_TIMEOUT_SEC = 30.0
 DEFAULT_LONG_NO_SPEECH_THRESHOLD = 0.70
+DEFAULT_PARAGRAPH_PAUSE_SEC = 2.5
+DEFAULT_TRANSCRIPTS_DIR = Path("transcripts")
 
 _KNOWN_UNCERTAIN_LOOP_PHRASES = frozenset(
     {
@@ -86,6 +88,60 @@ class TranscribedChunk:
     was_filtered: bool = False
 
 
+def _clean_chunk_spacing(text: str) -> str:
+    """Normalize internal whitespace and orphan spaces before punctuation."""
+    normalized = re.sub(r"\s+", " ", text).strip()
+    if not normalized:
+        return ""
+    return re.sub(r"\s+([,;!?]|\.(?!\.))", r"\1", normalized)
+
+
+def _capitalize_paragraph_start(paragraph: str) -> str:
+    """Capitalize sentence-initial lowercase word unless camelCase/brand (e.g., iOS, macOS)."""
+    if paragraph and paragraph[0].islower() and (len(paragraph) == 1 or not paragraph[1].isupper()):
+        return paragraph[0].upper() + paragraph[1:]
+    return paragraph
+
+
+def assemble_paragraphs(
+    chunks: list[TranscribedChunk],
+    paragraph_pause_sec: float = DEFAULT_PARAGRAPH_PAUSE_SEC,
+) -> list[str]:
+    """Group non-empty chunks into paragraphs, inserting breaks after > paragraph_pause_sec pauses."""
+    grouped: list[list[str]] = []
+    last_kept_end_sec: float | None = None
+
+    for chunk in chunks:
+        cleaned = _clean_chunk_spacing(chunk.text)
+        if not cleaned:
+            continue
+
+        if last_kept_end_sec is None:
+            grouped.append([cleaned])
+        else:
+            effective_pause = max(chunk.preceding_silence_sec, chunk.start_sec - last_kept_end_sec)
+            if effective_pause > paragraph_pause_sec:
+                grouped.append([cleaned])
+            else:
+                grouped[-1].append(cleaned)
+        last_kept_end_sec = chunk.end_sec
+
+    paragraphs: list[str] = []
+    for parts in grouped:
+        joined = _clean_chunk_spacing(" ".join(parts))
+        if joined:
+            paragraphs.append(_capitalize_paragraph_start(joined))
+    return paragraphs
+
+
+def assemble_plain_text(
+    chunks: list[TranscribedChunk],
+    paragraph_pause_sec: float = DEFAULT_PARAGRAPH_PAUSE_SEC,
+) -> str:
+    """Reassemble clean plain text with automatic double-newline paragraph breaks."""
+    return "\n\n".join(assemble_paragraphs(chunks, paragraph_pause_sec=paragraph_pause_sec))
+
+
 @dataclass(frozen=True)
 class FileTranscriptionResult:
     """Complete or partial transcription run result across a long audio file."""
@@ -104,9 +160,27 @@ class FileTranscriptionResult:
 
     @property
     def plain_text(self) -> str:
-        """Assemble non-empty transcribed chunk text into a single space-normalized string."""
-        parts = [c.text.strip() for c in self.chunks if c.text.strip()]
-        return re.sub(r"\s+", " ", " ".join(parts)).strip()
+        """Assemble non-empty transcribed chunk text into clean paragraph-formatted plain text."""
+        return assemble_plain_text(self.chunks)
+
+    @property
+    def word_count(self) -> int:
+        """Count whitespace-delimited words in the assembled transcript."""
+        text = self.plain_text
+        return len(text.split()) if text else 0
+
+    @property
+    def elapsed_sec(self) -> float:
+        """Total end-to-end processing time (Silero VAD scan + Whisper inference) in seconds."""
+        return max(0.0, (self.scan_latency_ms + self.transcribe_latency_ms) / 1000.0)
+
+    @property
+    def realtime_multiplier(self) -> float:
+        """Real-time processing speedup (audio_duration / wall_clock_elapsed)."""
+        elapsed = self.elapsed_sec
+        if elapsed <= 0.0 or self.total_duration_sec <= 0.0:
+            return 0.0
+        return self.total_duration_sec / elapsed
 
 
 def format_timestamp_mm_ss(seconds: float) -> str:
@@ -468,6 +542,99 @@ def transcribe_audio_file(
         )
 
 
+def format_telemetry_summary(result: FileTranscriptionResult) -> str:
+    """Format Stage 23.4 runtime telemetry lines for terminal display."""
+    total_dur = max(0.0, result.total_duration_sec)
+    speech_pct = (result.speech_duration_sec / total_dur * 100.0) if total_dur > 0.0 else 0.0
+    skip_pct = (result.skipped_silence_sec / total_dur * 100.0) if total_dur > 0.0 else 0.0
+    scan_s = result.scan_latency_ms / 1000.0
+    stt_s = result.transcribe_latency_ms / 1000.0
+    status = (
+        f"PARTIAL (Ctrl+C: {result.completed_chunks}/{result.total_chunks} chunks)"
+        if result.interrupted
+        else f"COMPLETE ({result.completed_chunks}/{result.total_chunks} chunks)"
+    )
+    engines = ", ".join(result.engines_used) if result.engines_used else "none"
+    lines = [
+        f"Status:      {status}",
+        f"Audio len:   {format_timestamp_mm_ss(total_dur)} ({total_dur:.2f} s)",
+        (
+            f"Speech/Skip: {result.speech_duration_sec:.2f} s ({speech_pct:.1f}% speech) | "
+            f"{result.skipped_silence_sec:.2f} s ({skip_pct:.1f}% silence skipped)"
+        ),
+        f"Elapsed:     {result.elapsed_sec:.2f} s (VAD scan: {scan_s:.2f} s | Whisper: {stt_s:.2f} s)",
+        f"Speed:       {result.realtime_multiplier:.2f}x real-time",
+        f"Word count:  {result.word_count:,} words",
+        f"Engine(s):   {engines}",
+    ]
+    return "\n".join(lines)
+
+
+def present_transcription_result(
+    result: FileTranscriptionResult,
+    output_fn: Callable[[str], None] = print,
+) -> str:
+    """Print assembled plain-text paragraphs and runtime telemetry without writing to disk."""
+    assembled = result.plain_text
+    output_fn("\n" + "=" * 72)
+    output_fn(f" Transcript: {result.source_path.name}")
+    output_fn("=" * 72)
+    output_fn(assembled if assembled else "(no spoken speech detected)")
+    output_fn("-" * 72)
+    output_fn(format_telemetry_summary(result))
+    output_fn("=" * 72)
+    return assembled
+
+
+def build_default_transcript_path(
+    source_path: Path,
+    transcripts_dir: Path = DEFAULT_TRANSCRIPTS_DIR,
+) -> Path:
+    """Build default Git-ignored output path `transcripts/<name>_transcript.txt`."""
+    raw_stem = source_path.stem or "audio"
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("_") or "audio"
+    return transcripts_dir / f"{safe_stem}_transcript.txt"
+
+
+def save_transcript_txt(text: str, destination: Path) -> Path:
+    """Write assembled plain-text transcript as UTF-8 `.txt` to `destination`."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = text.rstrip() + "\n" if text.strip() else ""
+    destination.write_text(payload, encoding="utf-8")
+    return destination
+
+
+def prompt_and_save_transcript(
+    result: FileTranscriptionResult,
+    transcripts_dir: Path = DEFAULT_TRANSCRIPTS_DIR,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> Path | None:
+    """Never auto-save; prompt explicitly `[y/N]` and save only when user opts in."""
+    assembled = result.plain_text
+    if not assembled:
+        output_fn("No spoken text to save.")
+        return None
+
+    default_path = build_default_transcript_path(result.source_path, transcripts_dir=transcripts_dir)
+    output_fn(f"Destination if saved: {default_path}")
+    try:
+        raw_reply = input_fn("Save transcript to .txt file? [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        output_fn("")
+        output_fn("Save cancelled; transcript kept in terminal only.")
+        return None
+
+    reply = raw_reply.strip().lower()
+    if reply in {"y", "yes"}:
+        saved = save_transcript_txt(assembled, default_path)
+        output_fn(f"Saved transcript to: {saved}")
+        return saved
+
+    output_fn("Not saved to disk (terminal view only).")
+    return None
+
+
 def _synth_piper_wav(wav_path: Path, sentences_with_gaps: list[tuple[str, float]]) -> None:
     """Create a 16 kHz mono PCM16 WAV from Piper sentences separated by silence gaps."""
     from piper.voice import PiperVoice
@@ -486,9 +653,9 @@ def _synth_piper_wav(wav_path: Path, sentences_with_gaps: list[tuple[str, float]
 
 
 def run_self_tests() -> bool:
-    """Verify Stage 23.3 chunked Whisper runner, calibrated guards, CLI fallback, and Ctrl+C handling."""
+    """Verify Stage 23.3 + 23.4 chunked Whisper runner, paragraph assembler, and opt-in save UX."""
     print("=" * 72)
-    print(" Stage 23.3: Long-Audio Chunked Whisper Runner Verification")
+    print(" Stage 23.3 + 23.4: Whisper Runner, Paragraph Assembler & Save UX")
     print("=" * 72)
 
     # Test 1: Calibrated room/lecture no_speech_threshold=0.70 + loop guards
@@ -514,7 +681,7 @@ def run_self_tests() -> bool:
     t_b3, f_b3 = guard.apply("Algorithms determine asymptotic runtime complexity carefully.", 0.12)
     assert not f_b1 and not f_b2
     assert f_b3 and t_b3 == "", "Expected 3rd consecutive identical chunk filtered by loop guard"
-    print("  [Pass 1/5] Calibrated no_speech >= 0.70 & cross/intra-chunk loop guards verified.")
+    print("  [Pass 1/7] Calibrated no_speech >= 0.70 & cross/intra-chunk loop guards verified.")
 
     # Test 2: _clean_server_segments drops noisy segments while keeping adjacent speech segments
     cleaned_seg, eff_p = _clean_server_segments(
@@ -528,7 +695,7 @@ def run_self_tests() -> bool:
     )
     assert cleaned_seg == "Lecture starts now.", f"Expected only clean segment kept, got {repr(cleaned_seg)}"
     assert eff_p < 0.30
-    print("  [Pass 2/5] verbose_json segment-level no_speech filtering verified.")
+    print("  [Pass 2/7] verbose_json segment-level no_speech filtering verified.")
 
     with tempfile.TemporaryDirectory(prefix="stage23_3_test_") as td:
         wav_p = Path(td) / "multi_chunk_piper.wav"
@@ -561,7 +728,7 @@ def run_self_tests() -> bool:
         assert "welcome" in lowered and "overview" in lowered and "fault tolerance" in lowered, (
             f"Unexpected transcript: {repr(res.plain_text)}"
         )
-        print(f"  [Pass 3/5] Multi-chunk resident whisper-server run verified ({res.completed_chunks}/2 chunks):")
+        print(f"  [Pass 3/7] Multi-chunk resident whisper-server run verified ({res.completed_chunks}/2 chunks):")
         for line in progress_lines:
             print(f"      {line}")
 
@@ -594,7 +761,7 @@ def run_self_tests() -> bool:
         assert cli_res.completed_chunks == 2
         assert "whisper-cli (subprocess fallback)" in cli_res.engines_used
         assert "welcome" in cli_res.plain_text.lower()
-        print("  [Pass 4/5] Unreachable HTTP port -> whisper-cli fallback verified.")
+        print("  [Pass 4/7] Unreachable HTTP port -> whisper-cli fallback verified.")
 
         # Test 5: Ctrl+C (KeyboardInterrupt) partial chunk preservation
         def _interrupt_after_first(tc: TranscribedChunk, _total_s: float) -> None:
@@ -613,12 +780,119 @@ def run_self_tests() -> bool:
             f"Partial text lost: {repr(partial_res.plain_text)}"
         )
         print(
-            f"  [Pass 5/5] Ctrl+C partial preservation verified "
+            f"  [Pass 5/7] Ctrl+C partial preservation verified "
             f"({partial_res.completed_chunks}/{partial_res.total_chunks} chunks saved cleanly)."
         )
 
+    # Test 6: Stage 23.4 Paragraph assembler (> 2.5s pause breaks, filtered gap preservation, spacing)
+    synthetic_chunks = [
+        TranscribedChunk(
+            chunk_index=1,
+            start_sec=0.0,
+            end_sec=4.0,
+            duration_sec=4.0,
+            preceding_silence_sec=0.0,
+            text="First   sentence ,  with   odd spacing . ",
+            no_speech_prob=0.10,
+            latency_ms=100.0,
+            engine_used="test",
+        ),
+        TranscribedChunk(
+            chunk_index=2,
+            start_sec=5.2,
+            end_sec=8.5,
+            duration_sec=3.3,
+            preceding_silence_sec=1.2,
+            text="Continues same paragraph cleanly.",
+            no_speech_prob=0.12,
+            latency_ms=90.0,
+            engine_used="test",
+        ),
+        # Filtered noise chunk in between; true speech gap from chunk 2 (8.5s) to chunk 4 (12.0s) is 3.5s (>2.5s)
+        TranscribedChunk(
+            chunk_index=3,
+            start_sec=9.2,
+            end_sec=10.5,
+            duration_sec=1.3,
+            preceding_silence_sec=0.7,
+            text="",
+            no_speech_prob=0.88,
+            latency_ms=50.0,
+            engine_used="test",
+            was_filtered=True,
+        ),
+        TranscribedChunk(
+            chunk_index=4,
+            start_sec=12.0,
+            end_sec=16.5,
+            duration_sec=4.5,
+            preceding_silence_sec=1.5,
+            text="second paragraph starts after filtered noise gap.",
+            no_speech_prob=0.14,
+            latency_ms=110.0,
+            engine_used="test",
+        ),
+    ]
+    assembled = assemble_plain_text(synthetic_chunks)
+    expected_assembled = (
+        "First sentence, with odd spacing. Continues same paragraph cleanly.\n\n"
+        "Second paragraph starts after filtered noise gap."
+    )
+    assert assembled == expected_assembled, f"Paragraph assembly mismatch:\nGOT:\n{assembled!r}\nEXP:\n{expected_assembled!r}"
+    # Verify real Piper 2-chunk result from Test 3 also has 2 paragraphs across 3.5s silence
+    assert "\n\n" in res.plain_text, f"Expected paragraph break across 3.5s Piper pause, got {res.plain_text!r}"
+    assert res.word_count >= 12
+    assert res.realtime_multiplier > 1.0
+    captured_lines: list[str] = []
+    present_transcription_result(res, output_fn=captured_lines.append)
+    report_blob = "\n".join(captured_lines)
+    for required_label in ("Audio len:", "Speech/Skip:", "Elapsed:", "Speed:", "Word count:"):
+        assert required_label in report_blob, f"Missing telemetry field {required_label!r} in report"
+    print(f"  [Pass 6/7] Paragraph break (>2.5s), spacing & telemetry verified ({res.word_count} words, {res.realtime_multiplier:.1f}x RT).")
+
+    # Test 7: Opt-in .txt save policy (never auto-save; n/Enter/Ctrl+C write nothing; y writes under transcripts dir)
+    with tempfile.TemporaryDirectory(prefix="stage23_4_save_") as save_td:
+        tx_dir = Path(save_td) / "transcripts"
+        expected_out = build_default_transcript_path(res.source_path, transcripts_dir=tx_dir)
+
+        # Ensure present_transcription_result alone never writes anything
+        assert not tx_dir.exists(), "Transcripts dir must NOT be created automatically before opt-in save!"
+
+        for no_reply in ("", "n", "NO"):
+            ans_out = prompt_and_save_transcript(
+                res,
+                transcripts_dir=tx_dir,
+                input_fn=lambda _p, r=no_reply: r,
+                output_fn=lambda _s: None,
+            )
+            assert ans_out is None, f"Expected None on reply {no_reply!r}"
+            assert not expected_out.exists(), f"File must NOT be written for {no_reply!r}"
+
+        def _raise_eof(_p: str) -> str:
+            raise EOFError
+
+        eof_out = prompt_and_save_transcript(
+            res,
+            transcripts_dir=tx_dir,
+            input_fn=_raise_eof,
+            output_fn=lambda _s: None,
+        )
+        assert eof_out is None and not expected_out.exists()
+
+        saved_path = prompt_and_save_transcript(
+            res,
+            transcripts_dir=tx_dir,
+            input_fn=lambda _p: "y",
+            output_fn=lambda _s: None,
+        )
+        assert saved_path == expected_out and saved_path.is_file()
+        disk_text = saved_path.read_text(encoding="utf-8")
+        assert disk_text.strip() == res.plain_text.strip()
+        assert saved_path.name == f"{res.source_path.stem}_transcript.txt"
+        print(f"  [Pass 7/7] Opt-in [y/N] save verified (0 files on n/Enter/EOF; saved {saved_path.name} on 'y').")
+
     print("=" * 72)
-    print("  >>> ALL 5 STAGE 23.3 CHUNKED WHISPER RUNNER TESTS PASSED! <<<")
+    print("  >>> ALL 7 STAGE 23.3 + 23.4 TRANSCRIPTION & SAVE TESTS PASSED! <<<")
     print("=" * 72)
     return True
 
@@ -628,7 +902,8 @@ def main() -> None:
     parser.add_argument("file", nargs="?", type=Path, default=None, help="path to audio file")
     parser.add_argument("--timeout", type=float, default=DEFAULT_CHUNK_TIMEOUT_SEC, help="per-chunk HTTP timeout (sec)")
     parser.add_argument("--no-speech-threshold", type=float, default=DEFAULT_LONG_NO_SPEECH_THRESHOLD, help="calibrated no_speech_prob cutoff")
-    parser.add_argument("--test", action="store_true", help="run Stage 23.3 self-tests")
+    parser.add_argument("--no-save-prompt", action="store_true", help="skip interactive [y/N] file save prompt after printing")
+    parser.add_argument("--test", action="store_true", help="run Stage 23.3 + 23.4 self-tests")
     args = parser.parse_args()
 
     if args.test:
@@ -641,8 +916,9 @@ def main() -> None:
         chunk_timeout_sec=args.timeout,
         no_speech_threshold=args.no_speech_threshold,
     )
-    print("\n--- Transcript ---")
-    print(result.plain_text or "(no speech transcribed)")
+    present_transcription_result(result)
+    if not args.no_save_prompt:
+        prompt_and_save_transcript(result)
 
 
 if __name__ == "__main__":
