@@ -303,6 +303,63 @@ def test_3_conversational_resumption_benchmark(envelope: InterruptionEnvelope) -
     return True
 
 
+def test_4_silence_artifact_does_not_abort() -> bool:
+    """Scenario 4: Empty Whisper micro-STT (`silence_artifact`) must unduck cleanly, never abort."""
+    from backchannel_detector import ClassificationResult
+
+    print("\n--- Test 4: Silence / AEC Residual False-Trigger Guard Verification ---")
+    vad = SileroVAD(DEFAULT_VAD_MODEL)
+    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+
+    class _SilenceArtifactDetector(BackchannelDetector):
+        def classify_audio(self, audio: np.ndarray, sample_rate: int = 16000) -> ClassificationResult:
+            return ClassificationResult(
+                is_backchannel=False,
+                intent="silence_artifact",
+                transcript="",
+                confidence=0.5,
+                latency_ms=12.0,
+                word_count=0,
+            )
+
+    # Inject 4 VAD-triggering frames (128 ms, simulating brief VPIO echo residual) during playback
+    residual_frames = synthesize_speech_frames(voice, "hello", vad=vad)[:4]
+    assert len(residual_frames) == 4
+    mock_backend = MockFloorAudioBackend(speech_frames=residual_frames, speech_delay_sec=0.15)
+    pipeline = StreamingPipeline(
+        piper_voice=voice,
+        play_audio=True,
+        enable_phrase_streaming=True,
+        backchannel_detector=_SilenceArtifactDetector(),
+    )
+
+    llm_args = argparse.Namespace(
+        model=DEFAULT_MODEL,
+        system="You are a helpful assistant.",
+        keep_alive="10m",
+        endpoint=DEFAULT_ENDPOINT,
+        timeout=10.0,
+        verbose=False,
+    )
+    metrics = pipeline.execute_turn(
+        llm_args=llm_args,
+        messages=[{"role": "user", "content": "Say hello to me in 10 words."}],
+        vad=vad,
+        enable_barge_in=True,
+        enable_ducking=True,
+        enable_lexical_backchannel=True,
+        barge_in_watermark_ms=350.0,
+        audio_backend=mock_backend,
+    )
+
+    assert metrics.get("interrupted") is False, f"silence_artifact caused false abort: {metrics}"
+    assert metrics.get("playback_state") == "COMPLETED", f"Expected COMPLETED, got {metrics.get('playback_state')}"
+    assert mock_backend.cleared_fade_ms is None, "Must NOT clear/abort speaker playback on silence_artifact!"
+    assert int(metrics.get("chunks_played") or 0) > 0
+    print("  [PASS] `silence_artifact` false-trigger unducked smoothly with 0 dropped speech!")
+    return True
+
+
 def main() -> None:
     print("=" * 70)
     print(" Stage 20.5: Adversarial Floor-Management & Resumption Battery")
@@ -320,9 +377,12 @@ def main() -> None:
     # Scenario 3: Resumption Flow (3-Word Overlap Rewind & Zero-LLM Fast Path)
     assert test_3_conversational_resumption_benchmark(envelope)
 
+    # Scenario 4: Silence/AEC-Residual Artifact Guard (Must NEVER false-abort)
+    assert test_4_silence_artifact_does_not_abort()
+
     total_sec = time.perf_counter() - t_start
     print("\n" + "=" * 70)
-    print(f"  >>> ALL 3 ADVERSARIAL FLOOR-MANAGEMENT TESTS PASSED in {total_sec:.2f}s! <<<")
+    print(f"  >>> ALL 4 ADVERSARIAL FLOOR-MANAGEMENT TESTS PASSED in {total_sec:.2f}s! <<<")
     print("=" * 70)
 
 

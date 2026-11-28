@@ -36,7 +36,13 @@ from chat_with_ollama import (
     DEFAULT_TIMEOUT_SECONDS,
     stream_chat,
 )
-from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMPLE_RATE, SileroVAD
+from detect_speech import (
+    DEFAULT_VAD_MODEL,
+    FRAME_SIZE,
+    SAMPLE_RATE as VAD_SAMPLE_RATE,
+    SileroVAD,
+    is_impulsive_transient,
+)
 from audio_backend import AudioBackend, get_audio_backend
 from audio_dsp import apply_gain_ramp
 from backchannel_detector import BackchannelDetector, get_default_backchannel_detector
@@ -469,6 +475,12 @@ class StreamingPipeline:
 
                                     prob = vad.step(chunk_flat)
 
+                                    # Reject crisp broadband mechanical clicks/pops before engaging ducking/barge-in
+                                    if not is_pre_playback and prob >= interruption_prob_threshold:
+                                        is_transient, _ = is_impulsive_transient(chunk_flat, sample_rate=VAD_SAMPLE_RATE)
+                                        if is_transient:
+                                            prob = 0.0
+
                                     if prob >= interruption_prob_threshold:
                                         if sustained_frames == 0:
                                             interruption_data["t_onset"] = time.perf_counter()
@@ -515,10 +527,11 @@ class StreamingPipeline:
                                                 interruption_data["backchannel_audio_frames"] = list(interruption_data["audio_frames"])
 
                                                 # Substage 20.2: Micro-STT Burst Capture & Lexical Continuer Classification
+                                                min_classify_frames = max(3, int(interruption_watermark_ms / 32.0))
                                                 if (
                                                     enable_lexical_backchannel
                                                     and self.backchannel_detector is not None
-                                                    and len(interruption_data["audio_frames"]) >= 2
+                                                    and len(interruption_data["audio_frames"]) >= min_classify_frames
                                                 ):
                                                     burst_audio = np.concatenate(interruption_data["audio_frames"])
                                                     n_frames = sustained_frames
@@ -527,6 +540,10 @@ class StreamingPipeline:
 
                                                     def classify_burst(audio_data: np.ndarray, frame_count: int) -> None:
                                                         try:
+                                                            if is_impulsive_transient(audio_data, sample_rate=VAD_SAMPLE_RATE)[0]:
+                                                                self.unduck_playback()
+                                                                return
+
                                                             res = self.backchannel_detector.classify_audio(audio_data, sample_rate=16000)
                                                             if self.cancel_event.is_set():
                                                                 return
@@ -536,6 +553,11 @@ class StreamingPipeline:
                                                                 interruption_data["backchannel_detected"] = True
                                                                 interruption_data["backchannel_transcript"] = res.transcript
                                                                 interruption_data["backchannel_intent"] = res.intent
+                                                                self.unduck_playback()
+                                                            elif res.intent == "silence_artifact" or res.word_count == 0:
+                                                                # No spoken words detected (silence / AEC residual / false VAD blip):
+                                                                # Recover playback smoothly instead of cancelling!
+                                                                interruption_data["false_trigger_suppressed"] = True
                                                                 self.unduck_playback()
                                                             else:
                                                                 # Brief turn-seizing speech / abort command ("wait", "stop", "no"):
@@ -560,6 +582,9 @@ class StreamingPipeline:
                                                     classification_threads.append(classification_thread)
                                                     classification_thread.start()
                                                 else:
+                                                    interruption_data["audio_frames"].clear()
+                                                    interruption_data["t_onset"] = None
+                                                    sustained_frames = 0
                                                     self.unduck_playback()
 
                                             sustained_frames = max(0, sustained_frames - 2)
