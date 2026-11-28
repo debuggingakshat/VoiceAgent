@@ -32,38 +32,53 @@ CONTEXT_SIZE = 64  # Silero VAD v5 context prepending
 class SileroVAD:
     """Lightweight wrapper for Silero VAD v5 ONNX model using NumPy and onnxruntime."""
 
-    def __init__(self, model_path: Path = DEFAULT_VAD_MODEL) -> None:
+    def __init__(
+        self,
+        model_path: Path = DEFAULT_VAD_MODEL,
+        intra_op_num_threads: int = 1,
+    ) -> None:
         if not model_path.is_file():
             raise FileNotFoundError(f"Silero VAD model not found at: {model_path}")
         opts = ort.SessionOptions()
         opts.inter_op_num_threads = 1
-        opts.intra_op_num_threads = 1
+        opts.intra_op_num_threads = max(1, intra_op_num_threads)
         self.session = ort.InferenceSession(str(model_path), sess_options=opts)
         self.sr_tensor = np.array(SAMPLE_RATE, dtype=np.int64)
         self.state: np.ndarray = np.zeros((2, 1, 128), dtype=np.float32)
-        self.context: np.ndarray = np.zeros((1, CONTEXT_SIZE), dtype=np.float32)
+        self._x_buf: np.ndarray = np.zeros((1, CONTEXT_SIZE + FRAME_SIZE), dtype=np.float32)
+        self.context: np.ndarray = self._x_buf[:, -CONTEXT_SIZE:]
+        self._feed: dict[str, Any] = {
+            "input": self._x_buf,
+            "state": self.state,
+            "sr": self.sr_tensor,
+        }
 
     def reset(self) -> None:
         """Reset internal recurrent states and context."""
         self.state = np.zeros((2, 1, 128), dtype=np.float32)
-        self.context = np.zeros((1, CONTEXT_SIZE), dtype=np.float32)
+        self._x_buf.fill(0.0)
+        self.context = self._x_buf[:, -CONTEXT_SIZE:]
+        self._feed["state"] = self.state
 
     def step(self, chunk: np.ndarray) -> float:
         """Process one 512-sample (32 ms) mono float32 frame and return speech probability."""
         if chunk.ndim == 1:
-            chunk = chunk.reshape(1, -1)
-        if chunk.shape[1] != FRAME_SIZE:
-            raise ValueError(f"Expected frame of {FRAME_SIZE} samples, received {chunk.shape[1]}")
+            flat = chunk
+        elif chunk.ndim == 2 and chunk.shape[0] == 1:
+            flat = chunk[0]
+        else:
+            raise ValueError(f"Expected frame of {FRAME_SIZE} samples, received shape {chunk.shape}")
 
-        # Prepend previous 64-sample context as expected by Silero v5
-        x = np.concatenate([self.context, chunk.astype(np.float32)], axis=1)
-        outputs = self.session.run(
-            None,
-            {"input": x, "state": self.state, "sr": self.sr_tensor},
-        )
+        if len(flat) != FRAME_SIZE:
+            raise ValueError(f"Expected frame of {FRAME_SIZE} samples, received {len(flat)}")
+
+        # Shift previous 64-sample context in place to avoid per-frame allocations
+        self._x_buf[0, :CONTEXT_SIZE] = self._x_buf[0, -CONTEXT_SIZE:]
+        self._x_buf[0, CONTEXT_SIZE:] = flat
+        self._feed["state"] = self.state
+        outputs = self.session.run(None, self._feed)
         out_array = np.asarray(outputs[0], dtype=np.float32)
         self.state = np.asarray(outputs[1], dtype=np.float32)
-        self.context = x[:, -CONTEXT_SIZE:]
         return float(out_array[0, 0])
 
 
