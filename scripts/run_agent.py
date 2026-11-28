@@ -6,11 +6,14 @@ Connects: Microphone -> Silero VAD -> Whisper STT -> Ollama Qwen -> Piper TTS ->
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+import os
 from pathlib import Path
 import re
+import select
 import sys
 import time
-from typing import Any
+from typing import Any, TextIO
 
 # Ensure scripts directory is in sys.path so sibling imports resolve cleanly
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -52,6 +55,12 @@ from synthesize_speech import (
     synthesize_and_play,
 )
 from transcribe_audio import transcribe
+from transcribe_file import (
+    DEFAULT_CHUNK_TIMEOUT_SEC,
+    DEFAULT_LONG_NO_SPEECH_THRESHOLD,
+    run_file_transcription_session,
+)
+from audio_ingest import AudioIngestionError
 
 
 def print_turn_scorecard(
@@ -823,6 +832,472 @@ class VoiceAgentCoordinator:
             print("Voice Agent session ended cleanly. Goodbye!")
 
 
+LAUNCHER_ACTION_LIVE = "live"
+LAUNCHER_ACTION_TRANSCRIBE = "transcribe"
+LAUNCHER_ACTION_QUIT = "quit"
+
+
+def get_launcher_items(has_transcribed: bool = False) -> list[tuple[str, str]]:
+    """Return ordered (label, action) choices for the VoiceAgent launcher menu."""
+    transcribe_label = (
+        "Transcribe Another Audio File" if has_transcribed else "Audio File Transcription"
+    )
+    return [
+        ("Live Voice Agent", LAUNCHER_ACTION_LIVE),
+        (transcribe_label, LAUNCHER_ACTION_TRANSCRIBE),
+        ("Quit", LAUNCHER_ACTION_QUIT),
+    ]
+
+
+def render_menu_lines(
+    items: list[tuple[str, str]],
+    active_index: int,
+    title: str = "VoiceAgent Launcher",
+    ansi_highlight: bool = True,
+) -> list[str]:
+    """Render visual menu lines with the active row highlighted."""
+    lines = [
+        "=" * 72,
+        f" {title}",
+        "=" * 72,
+    ]
+    for idx, (label, _action) in enumerate(items, start=1):
+        is_active = (idx - 1) == active_index
+        if is_active:
+            if ansi_highlight:
+                lines.append(f"  \033[1;7;96m ❯ {idx}. {label:<34} \033[0m")
+            else:
+                lines.append(f"  ❯ {idx}. {label}")
+        else:
+            lines.append(f"    {idx}. {label}")
+    lines.append("-" * 72)
+    if ansi_highlight:
+        lines.append("  ↑/↓ move  |  Enter confirm  |  Ctrl+C quit")
+    else:
+        lines.append("  Enter option number (no default) and press Enter, or 'q' to quit")
+    return lines
+
+
+def read_posix_menu_key(
+    read_byte: Callable[[], bytes],
+    has_pending: Callable[[float], bool],
+) -> str:
+    """Decode single keypress or ANSI escape arrow sequence from a raw file descriptor."""
+    ch = read_byte()
+    if not ch or ch == b"\x04":
+        return "EOF"
+    if ch == b"\x03":
+        return "CTRL_C"
+    if ch in (b"\r", b"\n"):
+        return "ENTER"
+    if ch in (b"k", b"K", b"w", b"W"):
+        return "UP"
+    if ch in (b"j", b"J", b"s", b"S", b"\t"):
+        return "DOWN"
+    if ch in (b"q", b"Q"):
+        return "QUIT"
+    if b"1" <= ch <= b"9":
+        return f"DIGIT:{int(ch.decode('ascii')) - 1}"
+    if ch == b"\x1b":
+        if not has_pending(0.05):
+            return "ESC"
+        nxt = read_byte()
+        if nxt in (b"[", b"O"):
+            seq_end = b""
+            for _ in range(8):
+                if not has_pending(0.05):
+                    break
+                part = read_byte()
+                if not part:
+                    break
+                seq_end = part
+                if part.isalpha() or part == b"~":
+                    break
+            if seq_end in (b"A", b"Z"):
+                return "UP"
+            if seq_end == b"B":
+                return "DOWN"
+        return "OTHER"
+    return "OTHER"
+
+
+def _can_use_posix_raw_menu(input_stream: TextIO, output_stream: TextIO) -> bool:
+    """Check whether both I/O streams back an interactive POSIX TTY with termios."""
+    if sys.platform == "win32":
+        return False
+    try:
+        if not (input_stream.isatty() and output_stream.isatty()):
+            return False
+        input_stream.fileno()
+        import termios  # noqa: F401
+        import tty  # noqa: F401
+        return True
+    except (OSError, ValueError, ImportError, AttributeError):
+        return False
+
+
+def _interactive_arrow_select_posix(
+    items: list[tuple[str, str]],
+    title: str,
+    input_stream: TextIO,
+    output_stream: TextIO,
+) -> str:
+    """Run raw cbreak arrow-key selector, always restoring termios state & cursor in finally."""
+    import termios
+    import tty
+
+    fd = input_stream.fileno()
+    old_attrs = termios.tcgetattr(fd)
+    active_idx = 0
+    lines = render_menu_lines(items, active_idx, title=title, ansi_highlight=True)
+
+    output_stream.write("\033[?25l" + "\n".join(lines) + "\n")
+    output_stream.flush()
+
+    def _read_byte() -> bytes:
+        return os.read(fd, 1)
+
+    def _has_pending(timeout_sec: float) -> bool:
+        ready, _, _ = select.select([fd], [], [], timeout_sec)
+        return bool(ready)
+
+    def _redraw() -> None:
+        nonlocal lines
+        lines = render_menu_lines(items, active_idx, title=title, ansi_highlight=True)
+        buf = [f"\033[{len(lines)}A"]
+        for line in lines:
+            buf.append(f"\r\033[2K{line}\n")
+        output_stream.write("".join(buf))
+        output_stream.flush()
+
+    try:
+        tty.setcbreak(fd, termios.TCSADRAIN)
+        # Disable ISIG/IEXTEN locally so Ctrl+C arrives deterministically as 0x03 on all PTYs
+        cbreak_attrs = termios.tcgetattr(fd)
+        cbreak_attrs[3] = int(cbreak_attrs[3]) & ~(termios.ISIG | termios.IEXTEN)
+        termios.tcsetattr(fd, termios.TCSADRAIN, cbreak_attrs)
+        while True:
+            key = read_posix_menu_key(_read_byte, _has_pending)
+            if key == "UP":
+                active_idx = (active_idx - 1) % len(items)
+                _redraw()
+            elif key == "DOWN":
+                active_idx = (active_idx + 1) % len(items)
+                _redraw()
+            elif key.startswith("DIGIT:"):
+                digit_idx = int(key.split(":", 1)[1])
+                if 0 <= digit_idx < len(items):
+                    active_idx = digit_idx
+                    _redraw()
+            elif key == "ENTER":
+                return items[active_idx][1]
+            elif key in ("CTRL_C", "EOF", "QUIT", "ESC"):
+                return LAUNCHER_ACTION_QUIT
+    except KeyboardInterrupt:
+        return LAUNCHER_ACTION_QUIT
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        output_stream.write("\033[?25h\n")
+        output_stream.flush()
+
+
+def _fallback_numeric_menu(
+    items: list[tuple[str, str]],
+    title: str,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> str:
+    """Non-TTY numeric selector with explicit choice validation (no blind default Enter)."""
+    for line in render_menu_lines(items, active_index=-1, title=title, ansi_highlight=False):
+        output_fn(line)
+
+    n = len(items)
+    while True:
+        try:
+            raw = input_fn(f"Select option [1-{n}] ('q' to quit): ")
+        except (EOFError, KeyboardInterrupt):
+            output_fn("")
+            return LAUNCHER_ACTION_QUIT
+
+        choice = raw.strip().lower()
+        if not choice:
+            output_fn(f"Please enter a number between 1 and {n} (or 'q' to quit).")
+            continue
+        if choice in ("q", "quit", "exit"):
+            return LAUNCHER_ACTION_QUIT
+        if choice.isdigit():
+            idx = int(choice) - 1
+            if 0 <= idx < n:
+                return items[idx][1]
+        output_fn(f"Invalid selection {raw!r}. Enter 1-{n} or 'q'.")
+
+
+def interactive_menu_select(
+    items: list[tuple[str, str]],
+    title: str = "VoiceAgent Launcher",
+    *,
+    input_stream: TextIO | None = None,
+    output_stream: TextIO | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] | None = None,
+) -> str:
+    """Select an option via raw arrow keys on POSIX TTYs, or validated numeric input otherwise."""
+    in_s = input_stream if input_stream is not None else sys.stdin
+    out_s = output_stream if output_stream is not None else sys.stdout
+
+    if input_fn is None and output_fn is None and _can_use_posix_raw_menu(in_s, out_s):
+        return _interactive_arrow_select_posix(items, title, in_s, out_s)
+
+    return _fallback_numeric_menu(
+        items,
+        title,
+        input_fn=input_fn if input_fn is not None else input,
+        output_fn=output_fn if output_fn is not None else print,
+    )
+
+
+def _create_coordinator_from_args(args: argparse.Namespace) -> VoiceAgentCoordinator:
+    """Instantiate Live VoiceAgentCoordinator from parsed CLI arguments."""
+    return VoiceAgentCoordinator(
+        silence_threshold_ms=args.silence_ms,
+        pre_roll_ms=args.pre_roll_ms,
+        max_history_turns=args.max_history_turns,
+        inject_delay_ms=args.inject_delay_ms,
+        stream_tts=args.stream_tts,
+        stream_stt=args.stream_stt,
+        phrase_tts=args.phrase_tts,
+        dynamic_turn_prediction=args.dynamic_endpointing,
+        listen_timeout_sec=args.listen_timeout_sec,
+        enable_barge_in=args.barge_in,
+        interruption_watermark_ms=args.interruption_watermark_ms,
+        interruption_prob_threshold=args.interruption_threshold,
+        enable_ducking=args.ducking,
+        ducking_gain=args.ducking_gain,
+        ducking_ramp_ms=args.ducking_ramp_ms,
+        unducking_ramp_ms=args.unducking_ramp_ms,
+        barge_in_watermark_ms=args.barge_in_watermark_ms,
+        enable_lexical_backchannel=args.lexical_backchannel,
+        anchor_word_count=args.anchor_word_count,
+        disfluency_mode=args.disfluency_mode,
+        force_webrtc=args.force_webrtc,
+        verbose=args.verbose,
+    )
+
+
+def run_launcher_loop(
+    live_runner: Callable[[], None],
+    transcribe_runner: Callable[[], bool],
+    menu_selector: Callable[[list[tuple[str, str]]], str] | None = None,
+    output_fn: Callable[[str], None] = print,
+) -> int:
+    """Interactive mode launcher loop returning to menu after file transcription until Quit/Ctrl+C."""
+    selector = (
+        menu_selector
+        if menu_selector is not None
+        else (lambda items: interactive_menu_select(items, title="VoiceAgent Launcher"))
+    )
+    has_transcribed = False
+    try:
+        while True:
+            items = get_launcher_items(has_transcribed=has_transcribed)
+            action = selector(items)
+            if action == LAUNCHER_ACTION_LIVE:
+                live_runner()
+                return 0
+            if action == LAUNCHER_ACTION_TRANSCRIBE:
+                try:
+                    did_transcribe = transcribe_runner()
+                except AudioIngestionError as err:
+                    output_fn(f"Error: {err}")
+                    did_transcribe = False
+                if did_transcribe:
+                    has_transcribed = True
+                continue
+            output_fn("VoiceAgent Launcher exited cleanly.")
+            return 0
+    except KeyboardInterrupt:
+        output_fn("\nVoiceAgent Launcher exited cleanly.")
+        return 0
+
+
+def run_menu_self_tests() -> bool:
+    """Automated Stage 23.6 verification: PTY arrow-key termios, non-TTY validation, loop & CLI flags."""
+    import pty
+    import subprocess
+    import tempfile
+    import termios
+    import threading
+    from transcribe_file import _synth_piper_wav
+
+    print("=" * 72)
+    print(" Stage 23.6: Arrow-Key Launcher Menu & Loop-Back Verification")
+    print("=" * 72)
+
+    # Test 1: Highlight order & arrow-key state transitions
+    init_items = get_launcher_items(has_transcribed=False)
+    assert [x[0] for x in init_items] == [
+        "Live Voice Agent",
+        "Audio File Transcription",
+        "Quit",
+    ]
+    init_render = render_menu_lines(init_items, active_index=0, ansi_highlight=True)
+    assert "Live Voice Agent" in init_render[3] and "❯ 1." in init_render[3]
+    print("  [Pass 1/6] Startup menu highlights Live Voice Agent first.")
+
+    # Test 2: Non-TTY fallback rejects blind empty Enter and honors explicit choices
+    fallback_inputs = iter(["", "9", "abc", "2"])
+    chosen_fb = interactive_menu_select(
+        init_items,
+        input_fn=lambda _p: next(fallback_inputs),
+        output_fn=lambda _s: None,
+    )
+    assert chosen_fb == LAUNCHER_ACTION_TRANSCRIBE
+    assert interactive_menu_select(
+        init_items,
+        input_fn=lambda _p: "q",
+        output_fn=lambda _s: None,
+    ) == LAUNCHER_ACTION_QUIT
+    print("  [Pass 2/6] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
+
+    # Test 3: Real POSIX PTY termios arrow-key escape sequences & state restoration
+    def _run_pty_sequence(seq: bytes) -> tuple[str, str, Any, Any]:
+        master_fd, slave_fd = pty.openpty()
+        orig_attrs = termios.tcgetattr(slave_fd)
+        captured_out: list[bytes] = []
+
+        def _reader() -> None:
+            while True:
+                try:
+                    data = os.read(master_fd, 4096)
+                    if not data:
+                        break
+                    captured_out.append(data)
+                except OSError:
+                    break
+
+        t_read = threading.Thread(target=_reader, daemon=True)
+        t_read.start()
+
+        def _writer() -> None:
+            try:
+                os.write(master_fd, seq)
+            except OSError:
+                pass
+
+        t_write = threading.Timer(0.03, _writer)
+        t_write.daemon = True
+        t_write.start()
+        try:
+            with os.fdopen(slave_fd, "r", encoding="utf-8", closefd=False) as slave_in:
+                with os.fdopen(slave_fd, "w", encoding="utf-8", closefd=False) as slave_out:
+                    selected = interactive_menu_select(
+                        init_items,
+                        input_stream=slave_in,
+                        output_stream=slave_out,
+                    )
+            restored_attrs = termios.tcgetattr(slave_fd)
+        finally:
+            t_write.cancel()
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            t_read.join(timeout=0.5)
+        return selected, b"".join(captured_out).decode("utf-8", errors="replace"), orig_attrs, restored_attrs
+
+    # Check POSIX flags we toggled cleanly (ignoring macOS kernel internal high bits such as PENDIN)
+    lflag_mask = termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN
+
+    # 1 Down + Enter -> Audio File Transcription
+    sel_down1, out_down1, a_before, a_after = _run_pty_sequence(b"\x1b[B\r")
+    assert sel_down1 == LAUNCHER_ACTION_TRANSCRIBE, f"Expected transcribe after 1 Down, got {sel_down1}"
+    assert (a_before[3] & lflag_mask) == (a_after[3] & lflag_mask), (
+        f"termios c_lflag was not restored cleanly: {a_before[3]:#x} vs {a_after[3]:#x}"
+    )
+    assert "\033[?25l" in out_down1 and "\033[?25h" in out_down1, "Missing cursor hide/restore sequences"
+
+    # 2 Down + Enter -> Quit; also Ctrl+C -> Quit with termios restored
+    sel_down2, _out2, _b2, _a2 = _run_pty_sequence(b"\x1b[B\x1b[B\r")
+    assert sel_down2 == LAUNCHER_ACTION_QUIT, f"Expected quit after 2 Down, got {sel_down2}"
+
+    sel_upwrap, _out3, _b3, _a3 = _run_pty_sequence(b"\x1b[B\x1b[A\r")
+    assert sel_upwrap == LAUNCHER_ACTION_LIVE, f"Expected live after Down+Up, got {sel_upwrap}"
+
+    sel_ctrlc, _out4, b_ctrlc, a_ctrlc = _run_pty_sequence(b"\x03")
+    assert sel_ctrlc == LAUNCHER_ACTION_QUIT and (b_ctrlc[3] & lflag_mask) == (a_ctrlc[3] & lflag_mask)
+    print("  [Pass 3/6] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
+
+    # Test 4: Launcher loop transitions (Transcription -> 'Transcribe Another Audio File' -> Quit)
+    seen_labels: list[list[str]] = []
+    menu_script = iter([LAUNCHER_ACTION_TRANSCRIBE, LAUNCHER_ACTION_TRANSCRIBE, LAUNCHER_ACTION_QUIT])
+    runs = {"transcribe": 0, "live": 0}
+
+    def _fake_selector(items: list[tuple[str, str]]) -> str:
+        seen_labels.append([lbl for lbl, _act in items])
+        return next(menu_script)
+
+    def _fake_transcribe() -> bool:
+        runs["transcribe"] += 1
+        return True
+
+    def _fake_live() -> None:
+        runs["live"] += 1
+
+    rc = run_launcher_loop(
+        live_runner=_fake_live,
+        transcribe_runner=_fake_transcribe,
+        menu_selector=_fake_selector,
+        output_fn=lambda _s: None,
+    )
+    assert rc == 0 and runs["transcribe"] == 2 and runs["live"] == 0
+    assert seen_labels[0][1] == "Audio File Transcription"
+    assert seen_labels[1][1] == "Transcribe Another Audio File"
+    assert seen_labels[2][1] == "Transcribe Another Audio File"
+    print("  [Pass 4/6] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
+
+    # Test 5: Direct `run_agent.py --transcribe PATH` bypass CLI verification
+    with tempfile.TemporaryDirectory(prefix="stage23_6_cli_") as td:
+        wav_p = Path(td) / "agent_cli_bypass.wav"
+        _synth_piper_wav(wav_p, [("Bypassing launcher menu straight into file transcription.", 0.3)])
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--transcribe",
+                str(wav_p),
+                "--no-save-prompt",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"run_agent.py --transcribe failed:\n{proc.stderr}\n{proc.stdout}"
+        assert "file transcription" in proc.stdout.lower(), f"Missing transcript:\n{proc.stdout}"
+        assert "VoiceAgent Launcher" not in proc.stdout
+    print("  [Pass 5/6] `run_agent.py --transcribe PATH` bypass verified.")
+
+    # Test 6: Conflict check for --live + --transcribe
+    bad_proc = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "--live", "--transcribe"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert bad_proc.returncode != 0
+    print("  [Pass 6/6] Conflicting `--live --transcribe` cleanly rejected.")
+
+    print("=" * 72)
+    print("  >>> ALL 6 STAGE 23.6 LAUNCHER MENU & CLI TESTS PASSED! <<<")
+    print("=" * 72)
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local conversational VoiceAgent.")
     parser.add_argument(
@@ -959,33 +1434,75 @@ def main() -> None:
         default=False,
         help="display granular model token counts, Ollama server stream timings, and debug frames",
     )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        default=False,
+        help="bypass interactive launcher menu and start Live Voice Agent directly",
+    )
+    parser.add_argument(
+        "--transcribe",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="bypass interactive launcher menu and transcribe an audio file (opens file picker when PATH is omitted)",
+    )
+    parser.add_argument(
+        "--no-save-prompt",
+        action="store_true",
+        default=False,
+        help="when using --transcribe, skip the [y/N] file save prompt after printing",
+    )
+    parser.add_argument(
+        "--test-menu",
+        action="store_true",
+        default=False,
+        help="run automated Stage 23.6 launcher menu & CLI bypass verification tests",
+    )
     args = parser.parse_args()
 
-    agent = VoiceAgentCoordinator(
-        silence_threshold_ms=args.silence_ms,
-        pre_roll_ms=args.pre_roll_ms,
-        max_history_turns=args.max_history_turns,
-        inject_delay_ms=args.inject_delay_ms,
-        stream_tts=args.stream_tts,
-        stream_stt=args.stream_stt,
-        phrase_tts=args.phrase_tts,
-        dynamic_turn_prediction=args.dynamic_endpointing,
-        listen_timeout_sec=args.listen_timeout_sec,
-        enable_barge_in=args.barge_in,
-        interruption_watermark_ms=args.interruption_watermark_ms,
-        interruption_prob_threshold=args.interruption_threshold,
-        enable_ducking=args.ducking,
-        ducking_gain=args.ducking_gain,
-        ducking_ramp_ms=args.ducking_ramp_ms,
-        unducking_ramp_ms=args.unducking_ramp_ms,
-        barge_in_watermark_ms=args.barge_in_watermark_ms,
-        enable_lexical_backchannel=args.lexical_backchannel,
-        anchor_word_count=args.anchor_word_count,
-        disfluency_mode=args.disfluency_mode,
-        force_webrtc=args.force_webrtc,
-        verbose=args.verbose,
+    if args.test_menu:
+        sys.exit(0 if run_menu_self_tests() else 1)
+
+    if args.live and args.transcribe is not None:
+        parser.error("Cannot combine --live and --transcribe.")
+
+    def _run_live() -> None:
+        agent = _create_coordinator_from_args(args)
+        agent.loop()
+
+    def _run_transcribe_once(explicit_path: str | None = None, skip_save: bool = False) -> bool:
+        result, _ = run_file_transcription_session(
+            audio_path=explicit_path,
+            chunk_timeout_sec=DEFAULT_CHUNK_TIMEOUT_SEC,
+            no_speech_threshold=DEFAULT_LONG_NO_SPEECH_THRESHOLD,
+            no_save_prompt=skip_save,
+        )
+        return result is not None
+
+    if args.live:
+        _run_live()
+        return
+
+    if args.transcribe is not None:
+        try:
+            _run_transcribe_once(
+                explicit_path=args.transcribe if args.transcribe.strip() else None,
+                skip_save=args.no_save_prompt,
+            )
+        except AudioIngestionError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            sys.exit(1)
+        except KeyboardInterrupt:
+            print("\nTranscription exited cleanly.")
+        return
+
+    exit_code = run_launcher_loop(
+        live_runner=_run_live,
+        transcribe_runner=lambda: _run_transcribe_once(explicit_path=None, skip_save=args.no_save_prompt),
     )
-    agent.loop()
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
