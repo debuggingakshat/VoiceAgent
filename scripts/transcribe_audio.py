@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import wave
@@ -121,17 +122,21 @@ def get_default_server_manager() -> WhisperServerManager:
     return _DEFAULT_MANAGER
 
 
-def is_whisper_hallucination(text: str, no_speech_prob: float = 0.0) -> bool:
+def is_whisper_hallucination(
+    text: str,
+    no_speech_prob: float = 0.0,
+    no_speech_threshold: float = 0.60,
+) -> bool:
     """Evaluate whether candidate transcript is a Whisper hallucination on noise or silence.
 
     Defense layers:
-    1. Confidence score: no_speech_prob >= 0.60
+    1. Confidence score: no_speech_prob >= no_speech_threshold (default 0.60)
     2. Bracketed / parenthetical descriptors (e.g. [Music], (water splashing), (clicking))
     3. YouTube & web training artifacts (e.g. 'Thank you for watching', 'Please subscribe')
     4. Solitary ghost pronouns (e.g. 'you', 'you.')
     5. Pure punctuation or empty whitespace
     """
-    if no_speech_prob >= 0.60:
+    if no_speech_prob >= no_speech_threshold:
         return True
 
     stripped = text.strip()
@@ -162,20 +167,32 @@ def is_whisper_hallucination(text: str, no_speech_prob: float = 0.0) -> bool:
     return False
 
 
-def clean_transcript(raw_text: str, no_speech_prob: float = 0.0) -> str:
+def clean_transcript(
+    raw_text: str,
+    no_speech_prob: float = 0.0,
+    no_speech_threshold: float = 0.60,
+) -> str:
     """Clean raw transcription text, stripping non-speech annotations and dropping hallucinations.
 
     Returns:
         Cleaned text string, or empty string '' if identified as a hallucination / non-speech.
     """
-    if is_whisper_hallucination(raw_text, no_speech_prob=no_speech_prob):
+    if is_whisper_hallucination(
+        raw_text,
+        no_speech_prob=no_speech_prob,
+        no_speech_threshold=no_speech_threshold,
+    ):
         return ""
 
     # Strip embedded bracketed tags (e.g. "[Music] Hello" -> "Hello")
     cleaned = re.sub(r"\[.*?\]|\(.*?\)", "", raw_text).strip()
 
     # Re-verify cleaned text after stripping
-    if is_whisper_hallucination(cleaned, no_speech_prob=no_speech_prob):
+    if is_whisper_hallucination(
+        cleaned,
+        no_speech_prob=no_speech_prob,
+        no_speech_threshold=no_speech_threshold,
+    ):
         return ""
 
     return cleaned
@@ -185,8 +202,9 @@ def build_multipart_body(
     wav_bytes: bytes,
     filename: str = "audio.wav",
     response_format: str = "json",
+    extra_fields: dict[str, str] | None = None,
 ) -> tuple[bytes, str]:
-    """Construct a standard multipart/form-data payload with the audio file."""
+    """Construct a standard multipart/form-data payload with the audio file and form options."""
     boundary = f"----VoiceAgentBoundary{int(time.time() * 1000)}"
     body = io.BytesIO()
 
@@ -203,23 +221,31 @@ def build_multipart_body(
     body.write(response_format.encode("utf-8"))
     body.write(b"\r\n")
 
+    if extra_fields:
+        for field_name, field_value in extra_fields.items():
+            body.write(f"--{boundary}\r\n".encode("utf-8"))
+            body.write(f'Content-Disposition: form-data; name="{field_name}"\r\n\r\n'.encode("utf-8"))
+            body.write(field_value.encode("utf-8"))
+            body.write(b"\r\n")
+
     body.write(f"--{boundary}--\r\n".encode("utf-8"))
     content_type = f"multipart/form-data; boundary={boundary}"
     return body.getvalue(), content_type
 
 
-def transcribe_via_server(
+def transcribe_via_server_detailed(
     wav_bytes: bytes,
     server_url: str = DEFAULT_SERVER_URL,
     timeout: float = 10.0,
     response_format: str = "json",
-) -> tuple[str, float]:
-    """Send WAV bytes to a running whisper-server instance via HTTP POST.
-
-    Returns:
-        (raw_text, no_speech_prob)
-    """
-    data, content_type = build_multipart_body(wav_bytes, response_format=response_format)
+    extra_fields: dict[str, str] | None = None,
+) -> tuple[str, float, list[dict[str, Any]]]:
+    """Send WAV bytes to whisper-server via HTTP POST and return text, no_speech_prob, segments."""
+    data, content_type = build_multipart_body(
+        wav_bytes,
+        response_format=response_format,
+        extra_fields=extra_fields,
+    )
     req = Request(
         server_url,
         data=data,
@@ -228,19 +254,43 @@ def transcribe_via_server(
     )
     with urlopen(req, timeout=timeout) as response:
         resp_data = json.loads(response.read().decode("utf-8"))
-        raw_text = resp_data.get("text", "")
+        raw_text = str(resp_data.get("text", ""))
         no_speech_prob = 0.0
-        segments = resp_data.get("segments", [])
+        raw_segments = resp_data.get("segments", [])
+        segments: list[dict[str, Any]] = raw_segments if isinstance(raw_segments, list) else []
         if segments:
             no_speech_probs = [float(s.get("no_speech_prob", 0.0)) for s in segments]
             no_speech_prob = float(np.mean(no_speech_probs)) if no_speech_probs else 0.0
-        return raw_text, no_speech_prob
+        return raw_text, no_speech_prob, segments
+
+
+def transcribe_via_server(
+    wav_bytes: bytes,
+    server_url: str = DEFAULT_SERVER_URL,
+    timeout: float = 10.0,
+    response_format: str = "json",
+    extra_fields: dict[str, str] | None = None,
+) -> tuple[str, float]:
+    """Send WAV bytes to a running whisper-server instance via HTTP POST.
+
+    Returns:
+        (raw_text, no_speech_prob)
+    """
+    raw_text, no_speech_prob, _ = transcribe_via_server_detailed(
+        wav_bytes,
+        server_url=server_url,
+        timeout=timeout,
+        response_format=response_format,
+        extra_fields=extra_fields,
+    )
+    return raw_text, no_speech_prob
 
 
 def transcribe_via_cli(
     wav_path: Path,
     model_path: Path = DEFAULT_MODEL_PATH,
     cli_path: Path = DEFAULT_CLI_PATH,
+    timeout: float = 60.0,
 ) -> str:
     """Run whisper-cli via local subprocess as a fallback."""
     if not cli_path.is_file():
@@ -256,7 +306,7 @@ def transcribe_via_cli(
         "--no-timestamps",
         "--no-prints",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=timeout)
     
     # Filter out miniaudio header lines if present
     lines = [
@@ -283,6 +333,8 @@ def transcribe(
     server_url: str = DEFAULT_SERVER_URL,
     allow_cli_fallback: bool = True,
     autostart_server: bool = True,
+    timeout: float = 10.0,
+    no_speech_threshold: float = 0.60,
 ) -> tuple[str, float, str]:
     """Transcribe audio (path or numpy array) returning (clean_text, latency_ms, engine_used)."""
     t0 = time.perf_counter()
@@ -304,7 +356,11 @@ def transcribe(
 
     # Attempt 1: Try persistent whisper-server
     try:
-        raw_text, no_speech_prob = transcribe_via_server(wav_bytes, server_url=server_url)
+        raw_text, no_speech_prob = transcribe_via_server(
+            wav_bytes,
+            server_url=server_url,
+            timeout=timeout,
+        )
         engine_used = "whisper-server (loopback)"
     except (URLError, TimeoutError, ConnectionRefusedError):
         if not allow_cli_fallback:
@@ -318,13 +374,17 @@ def transcribe(
             temp_path.parent.mkdir(parents=True, exist_ok=True)
             with open(temp_path, "wb") as f:
                 f.write(wav_bytes)
-            raw_text = transcribe_via_cli(temp_path)
+            raw_text = transcribe_via_cli(temp_path, timeout=max(30.0, timeout))
             temp_path.unlink(missing_ok=True)
         else:
-            raw_text = transcribe_via_cli(wav_path)
+            raw_text = transcribe_via_cli(wav_path, timeout=max(30.0, timeout))
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
-    clean_text = clean_transcript(raw_text, no_speech_prob=no_speech_prob)
+    clean_text = clean_transcript(
+        raw_text,
+        no_speech_prob=no_speech_prob,
+        no_speech_threshold=no_speech_threshold,
+    )
     return clean_text, latency_ms, engine_used
 
 
