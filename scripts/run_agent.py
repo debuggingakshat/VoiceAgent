@@ -29,6 +29,7 @@ from chat_with_ollama import (
     DEFAULT_MODEL as DEFAULT_OLLAMA_MODEL,
     DEFAULT_SYSTEM_PROMPT,
     stream_chat,
+    warm_ollama_model,
 )
 from detect_speech import (
     DEFAULT_VAD_MODEL,
@@ -170,6 +171,7 @@ class VoiceAgentCoordinator:
         anchor_word_count: int = 3,
         disfluency_mode: str = "normalize",
         force_webrtc: bool = False,
+        warm_llm: bool = False,
         verbose: bool = False,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
@@ -213,24 +215,48 @@ class VoiceAgentCoordinator:
             verbose=verbose,
         )
 
+        total_init_steps = 4 if warm_llm else 3
         print("Initializing local voice agent components...")
 
         # 1. Load VAD
         t0 = time.perf_counter()
         self.vad = SileroVAD(vad_model_path)
-        print(f"  [1/3] Silero VAD loaded ({(time.perf_counter() - t0)*1000:.1f} ms)")
+        print(f"  [1/{total_init_steps}] Silero VAD loaded ({(time.perf_counter() - t0)*1000:.1f} ms)")
 
         # 2. Check Whisper availability
         t0 = time.perf_counter()
         # Quick test audio array to verify STT engine
         dummy_audio = np.zeros(16000, dtype=np.float32)
         _, _, stt_engine = transcribe(dummy_audio)
-        print(f"  [2/3] Whisper STT engine ready: {stt_engine} ({(time.perf_counter() - t0)*1000:.1f} ms)")
+        print(f"  [2/{total_init_steps}] Whisper STT engine ready: {stt_engine} ({(time.perf_counter() - t0)*1000:.1f} ms)")
 
         # 3. Load Piper TTS voice into RAM
         t0 = time.perf_counter()
         self.piper_voice = PiperVoice.load(str(piper_model_path))
-        print(f"  [3/3] Piper TTS voice loaded: {piper_model_path.name} ({(time.perf_counter() - t0)*1000:.1f} ms)")
+        print(f"  [3/{total_init_steps}] Piper TTS voice loaded: {piper_model_path.name} ({(time.perf_counter() - t0)*1000:.1f} ms)")
+
+        # 4. Optionally pre-warm local Ollama LLM weights & system prompt KV cache
+        if warm_llm:
+            print(f"  [4/4] Warming up Ollama LLM ({ollama_model})...", end=" ", flush=True)
+            warm_res = warm_ollama_model(
+                model=ollama_model,
+                system_prompt=DEFAULT_SYSTEM_PROMPT,
+                endpoint=ollama_endpoint,
+                keep_alive="10m",
+                autostart=True,
+            )
+            if warm_res.reachable:
+                extra = "auto-started ollama serve, " if warm_res.started_server else ""
+                print(
+                    f"ready ({extra}{warm_res.latency_ms:.1f} ms, "
+                    f"load={warm_res.load_duration_ms:.1f} ms, "
+                    f"cached={warm_res.cached_prompt_tokens}/{warm_res.prompt_tokens} tok)"
+                )
+            else:
+                print(
+                    f"unavailable ({warm_res.error}). "
+                    "Start 'ollama serve' before speaking for live LLM replies."
+                )
 
         # 4. Initialize StreamingPipeline if enabled
         if self.stream_tts:
@@ -1080,6 +1106,7 @@ def _create_coordinator_from_args(args: argparse.Namespace) -> VoiceAgentCoordin
         anchor_word_count=args.anchor_word_count,
         disfluency_mode=args.disfluency_mode,
         force_webrtc=args.force_webrtc,
+        warm_llm=not getattr(args, "no_warm_llm", False),
         verbose=args.verbose,
     )
 
@@ -1142,7 +1169,7 @@ def run_menu_self_tests() -> bool:
     ]
     init_render = render_menu_lines(init_items, active_index=0, ansi_highlight=True)
     assert "Live Voice Agent" in init_render[3] and "❯ 1." in init_render[3]
-    print("  [Pass 1/6] Startup menu highlights Live Voice Agent first.")
+    print("  [Pass 1/7] Startup menu highlights Live Voice Agent first.")
 
     # Test 2: Non-TTY fallback rejects blind empty Enter and honors explicit choices
     fallback_inputs = iter(["", "9", "abc", "2"])
@@ -1157,7 +1184,7 @@ def run_menu_self_tests() -> bool:
         input_fn=lambda _p: "q",
         output_fn=lambda _s: None,
     ) == LAUNCHER_ACTION_QUIT
-    print("  [Pass 2/6] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
+    print("  [Pass 2/7] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
 
     # Test 3: Real POSIX PTY termios arrow-key escape sequences & state restoration
     def _run_pty_sequence(seq: bytes) -> tuple[str, str, Any, Any]:
@@ -1229,7 +1256,7 @@ def run_menu_self_tests() -> bool:
 
     sel_ctrlc, _out4, b_ctrlc, a_ctrlc = _run_pty_sequence(b"\x03")
     assert sel_ctrlc == LAUNCHER_ACTION_QUIT and (b_ctrlc[3] & lflag_mask) == (a_ctrlc[3] & lflag_mask)
-    print("  [Pass 3/6] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
+    print("  [Pass 3/7] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
 
     # Test 4: Launcher loop transitions (Transcription -> 'Transcribe Another Audio File' -> Quit)
     seen_labels: list[list[str]] = []
@@ -1257,7 +1284,7 @@ def run_menu_self_tests() -> bool:
     assert seen_labels[0][1] == "Audio File Transcription"
     assert seen_labels[1][1] == "Transcribe Another Audio File"
     assert seen_labels[2][1] == "Transcribe Another Audio File"
-    print("  [Pass 4/6] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
+    print("  [Pass 4/7] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
 
     # Test 5: Direct `run_agent.py --transcribe PATH` bypass CLI verification
     with tempfile.TemporaryDirectory(prefix="stage23_6_cli_") as td:
@@ -1279,7 +1306,7 @@ def run_menu_self_tests() -> bool:
         assert proc.returncode == 0, f"run_agent.py --transcribe failed:\n{proc.stderr}\n{proc.stdout}"
         assert "file transcription" in proc.stdout.lower(), f"Missing transcript:\n{proc.stdout}"
         assert "VoiceAgent Launcher" not in proc.stdout
-    print("  [Pass 5/6] `run_agent.py --transcribe PATH` bypass verified.")
+    print("  [Pass 5/7] `run_agent.py --transcribe PATH` bypass verified.")
 
     # Test 6: Conflict check for --live + --transcribe
     bad_proc = subprocess.run(
@@ -1290,10 +1317,18 @@ def run_menu_self_tests() -> bool:
         timeout=15,
     )
     assert bad_proc.returncode != 0
-    print("  [Pass 6/6] Conflicting `--live --transcribe` cleanly rejected.")
+    print("  [Pass 6/7] Conflicting `--live --transcribe` cleanly rejected.")
+
+    # Test 7: Startup Ollama [4/4] pre-warm fails soft without crashing Coordinator initialization
+    coord_soft = VoiceAgentCoordinator(
+        ollama_endpoint="http://127.0.0.1:19999/api/chat",
+        warm_llm=True,
+    )
+    assert coord_soft is not None
+    print("  [Pass 7/7] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
 
     print("=" * 72)
-    print("  >>> ALL 6 STAGE 23.6 LAUNCHER MENU & CLI TESTS PASSED! <<<")
+    print("  >>> ALL 7 STAGE 23.6 LAUNCHER MENU & CLI TESTS PASSED! <<<")
     print("=" * 72)
     return True
 
@@ -1439,6 +1474,12 @@ def main() -> None:
         action="store_true",
         default=False,
         help="bypass interactive launcher menu and start Live Voice Agent directly",
+    )
+    parser.add_argument(
+        "--no-warm-llm",
+        action="store_true",
+        default=False,
+        help="skip [4/4] Ollama startup auto-start & KV cache pre-warm in Live Voice Agent",
     )
     parser.add_argument(
         "--transcribe",
