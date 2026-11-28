@@ -13,6 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
 import time
@@ -33,7 +35,7 @@ from audio_chunker import (
     extract_wav_segment,
     plan_wav_chunks,
 )
-from audio_ingest import TARGET_SAMPLE_RATE, open_normalized_audio
+from audio_ingest import AudioIngestionError, TARGET_SAMPLE_RATE, open_normalized_audio
 from detect_speech import DEFAULT_VAD_MODEL, SileroVAD
 from transcribe_audio import (
     WhisperServerManager,
@@ -49,6 +51,9 @@ DEFAULT_CHUNK_TIMEOUT_SEC = 30.0
 DEFAULT_LONG_NO_SPEECH_THRESHOLD = 0.70
 DEFAULT_PARAGRAPH_PAUSE_SEC = 2.5
 DEFAULT_TRANSCRIPTS_DIR = Path("transcripts")
+
+_CANCEL_COMMANDS = frozenset({"back", "cancel", "quit", "exit", "q"})
+_SHELL_ESCAPE_RE = re.compile(r"\\([ \t'\"()\[\]{}&;<>|*?$`!#~])")
 
 _KNOWN_UNCERTAIN_LOOP_PHRASES = frozenset(
     {
@@ -635,6 +640,223 @@ def prompt_and_save_transcript(
     return None
 
 
+def is_cancel_command(raw_input: str) -> bool:
+    """Return True when the user enters a navigation/abort escape word."""
+    return raw_input.strip().lower() in _CANCEL_COMMANDS
+
+
+def parse_audio_path_input(raw_input: str) -> Path:
+    """Normalize pasted, quoted, shell-escaped, or drag-and-dropped file paths into a Path.
+
+    Handles:
+    - macOS Terminal / Zsh unquoted drag-and-drop paths with ``\\ `` spaces and trailing whitespace
+    - Single-quoted (``'/path/my audio.wav'``) or double-quoted paths
+    - Finder "Copy as Pathname" unescaped literal paths containing spaces or apostrophes
+    - Tilde home directory expansion (``~/...``), including inside quotes
+    """
+    raw_trimmed = re.sub(r"(?<!\\)[ \t\r\n]+$", "", raw_input.lstrip())
+    if not raw_trimmed:
+        return Path("")
+
+    # 1. Literal Finder Copy-as-Pathname check (e.g. unescaped "/Users/x/John's Audio.m4a")
+    literal_candidate = Path(raw_trimmed).expanduser()
+    if literal_candidate.is_file():
+        return literal_candidate
+
+    # 2. POSIX shell-style unquoting and backslash-unescaping (Terminal / iTerm2 drag-and-drop)
+    try:
+        tokens = shlex.split(raw_trimmed, posix=True)
+        if len(tokens) == 1 and tokens[0].strip():
+            return Path(tokens[0]).expanduser()
+        if len(tokens) > 1:
+            unescaped = _SHELL_ESCAPE_RE.sub(r"\1", raw_trimmed)
+            if (unescaped.startswith("'") and unescaped.endswith("'")) or (
+                unescaped.startswith('"') and unescaped.endswith('"')
+            ):
+                unescaped = unescaped[1:-1]
+            return Path(unescaped).expanduser()
+    except ValueError:
+        pass
+
+    # 3. Fallback cleanup for unbalanced quotes with backslash escapes
+    fallback = raw_trimmed
+    if len(fallback) >= 2 and fallback[0] == fallback[-1] and fallback[0] in {"'", '"'}:
+        fallback = fallback[1:-1]
+    fallback = _SHELL_ESCAPE_RE.sub(r"\1", fallback)
+    return Path(fallback).expanduser()
+
+
+def _pick_via_osascript() -> tuple[Path | None, bool]:
+    """Invoke macOS Finder audio file dialog via osascript.
+
+    Returns:
+        (selected_path_or_none, user_cancelled_or_handled)
+        If the user explicitly clicked Cancel (-128), returns (None, True) so no fallback popup opens.
+    """
+    apple_script = (
+        'POSIX path of (choose file of type {"public.audio"} '
+        'with prompt "Select an audio file to transcribe:")'
+    )
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", apple_script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None, False
+
+    if proc.returncode == 0:
+        selected = proc.stdout.strip()
+        return (Path(selected) if selected else None), True
+
+    stderr_low = proc.stderr.lower()
+    if "-128" in proc.stderr or "user canceled" in stderr_low or "user cancelled" in stderr_low:
+        return None, True
+
+    return None, False
+
+
+def _pick_via_tkinter() -> Path | None:
+    """Open cross-platform tkinter file dialog as fallback picker."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception:
+        return None
+
+    root: tk.Tk | None = None
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askopenfilename(
+            title="Select an audio file to transcribe",
+            filetypes=[
+                ("Audio Files", "*.wav *.m4a *.mp3 *.aac *.caf *.aiff *.aif *.flac *.ogg *.opus"),
+                ("All Files", "*.*"),
+            ],
+        )
+        return Path(selected) if selected else None
+    except Exception:
+        return None
+    finally:
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+
+def open_native_audio_picker(
+    *,
+    platform_name: str | None = None,
+    osascript_fn: Callable[[], tuple[Path | None, bool]] | None = None,
+    tkinter_fn: Callable[[], Path | None] | None = None,
+) -> Path | None:
+    """Open native macOS Finder file dialog (osascript) with tkinter.filedialog fallback."""
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat == "darwin":
+        picked, handled = (osascript_fn or _pick_via_osascript)()
+        if handled:
+            return picked
+
+    return (tkinter_fn or _pick_via_tkinter)()
+
+
+def prompt_for_audio_file(
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+    picker_fn: Callable[[], Path | None] | None = None,
+) -> Path | None:
+    """Prompt user to paste/drag-and-drop an audio file path or press Enter for native file picker.
+
+    Supports `'back'` / `'cancel'` (or Ctrl+C / EOF) to abort selection cleanly.
+    """
+    picker = picker_fn if picker_fn is not None else open_native_audio_picker
+    output_fn("Drag & drop or paste an audio file path, or press [Enter] for Finder picker.")
+    output_fn("Type 'back' or 'cancel' to return.")
+
+    while True:
+        try:
+            raw = input_fn("Audio file [Enter=Finder / 'back']: ")
+        except (EOFError, KeyboardInterrupt):
+            output_fn("")
+            return None
+
+        if is_cancel_command(raw):
+            return None
+
+        if raw.strip() == "":
+            picked = picker()
+            if picked is None:
+                output_fn("Picker cancelled or unavailable. Enter a path, press [Enter] to retry, or type 'back'.")
+                continue
+            resolved = picked.expanduser()
+            if resolved.is_file():
+                return resolved
+            output_fn(f"Selected path is not a readable file: {resolved}")
+            continue
+
+        candidate = parse_audio_path_input(raw)
+        if candidate.is_file():
+            return candidate
+        if candidate.exists():
+            output_fn(f"Path is not a regular file: {candidate}")
+        else:
+            output_fn(f"Audio file not found: {candidate}")
+
+
+def run_file_transcription_session(
+    audio_path: Path | str | None = None,
+    *,
+    chunk_timeout_sec: float = DEFAULT_CHUNK_TIMEOUT_SEC,
+    no_speech_threshold: float = DEFAULT_LONG_NO_SPEECH_THRESHOLD,
+    no_save_prompt: bool = False,
+    allow_cli_fallback: bool = True,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+    picker_fn: Callable[[], Path | None] | None = None,
+    transcripts_dir: Path = DEFAULT_TRANSCRIPTS_DIR,
+) -> tuple[FileTranscriptionResult | None, Path | None]:
+    """Run one interactive or non-interactive file transcription session end-to-end."""
+    if audio_path is not None and str(audio_path).strip():
+        target_path = parse_audio_path_input(str(audio_path))
+        if not target_path.is_file():
+            raise AudioIngestionError(f"Audio file not found: {target_path}")
+    else:
+        selected = prompt_for_audio_file(
+            input_fn=input_fn,
+            output_fn=output_fn,
+            picker_fn=picker_fn,
+        )
+        if selected is None:
+            return None, None
+        target_path = selected
+
+    output_fn(f"\nPreparing audio: {target_path}")
+    result = transcribe_audio_file(
+        target_path,
+        chunk_timeout_sec=chunk_timeout_sec,
+        no_speech_threshold=no_speech_threshold,
+        allow_cli_fallback=allow_cli_fallback,
+    )
+    present_transcription_result(result, output_fn=output_fn)
+    saved_path: Path | None = None
+    if not no_save_prompt:
+        saved_path = prompt_and_save_transcript(
+            result,
+            transcripts_dir=transcripts_dir,
+            input_fn=input_fn,
+            output_fn=output_fn,
+        )
+    return result, saved_path
+
+
 def _synth_piper_wav(wav_path: Path, sentences_with_gaps: list[tuple[str, float]]) -> None:
     """Create a 16 kHz mono PCM16 WAV from Piper sentences separated by silence gaps."""
     from piper.voice import PiperVoice
@@ -653,9 +875,9 @@ def _synth_piper_wav(wav_path: Path, sentences_with_gaps: list[tuple[str, float]
 
 
 def run_self_tests() -> bool:
-    """Verify Stage 23.3 + 23.4 chunked Whisper runner, paragraph assembler, and opt-in save UX."""
+    """Verify Stage 23.3 - 23.5 runner, assembler, save UX, Finder picker, and CLI flag."""
     print("=" * 72)
-    print(" Stage 23.3 + 23.4: Whisper Runner, Paragraph Assembler & Save UX")
+    print(" Stage 23.3 - 23.5: Runner, Paragraph Assembler, Save & File UX")
     print("=" * 72)
 
     # Test 1: Calibrated room/lecture no_speech_threshold=0.70 + loop guards
@@ -681,7 +903,7 @@ def run_self_tests() -> bool:
     t_b3, f_b3 = guard.apply("Algorithms determine asymptotic runtime complexity carefully.", 0.12)
     assert not f_b1 and not f_b2
     assert f_b3 and t_b3 == "", "Expected 3rd consecutive identical chunk filtered by loop guard"
-    print("  [Pass 1/7] Calibrated no_speech >= 0.70 & cross/intra-chunk loop guards verified.")
+    print("  [Pass 1/10] Calibrated no_speech >= 0.70 & cross/intra-chunk loop guards verified.")
 
     # Test 2: _clean_server_segments drops noisy segments while keeping adjacent speech segments
     cleaned_seg, eff_p = _clean_server_segments(
@@ -695,7 +917,7 @@ def run_self_tests() -> bool:
     )
     assert cleaned_seg == "Lecture starts now.", f"Expected only clean segment kept, got {repr(cleaned_seg)}"
     assert eff_p < 0.30
-    print("  [Pass 2/7] verbose_json segment-level no_speech filtering verified.")
+    print("  [Pass 2/10] verbose_json segment-level no_speech filtering verified.")
 
     with tempfile.TemporaryDirectory(prefix="stage23_3_test_") as td:
         wav_p = Path(td) / "multi_chunk_piper.wav"
@@ -728,7 +950,7 @@ def run_self_tests() -> bool:
         assert "welcome" in lowered and "overview" in lowered and "fault tolerance" in lowered, (
             f"Unexpected transcript: {repr(res.plain_text)}"
         )
-        print(f"  [Pass 3/7] Multi-chunk resident whisper-server run verified ({res.completed_chunks}/2 chunks):")
+        print(f"  [Pass 3/10] Multi-chunk resident whisper-server run verified ({res.completed_chunks}/2 chunks):")
         for line in progress_lines:
             print(f"      {line}")
 
@@ -761,7 +983,7 @@ def run_self_tests() -> bool:
         assert cli_res.completed_chunks == 2
         assert "whisper-cli (subprocess fallback)" in cli_res.engines_used
         assert "welcome" in cli_res.plain_text.lower()
-        print("  [Pass 4/7] Unreachable HTTP port -> whisper-cli fallback verified.")
+        print("  [Pass 4/10] Unreachable HTTP port -> whisper-cli fallback verified.")
 
         # Test 5: Ctrl+C (KeyboardInterrupt) partial chunk preservation
         def _interrupt_after_first(tc: TranscribedChunk, _total_s: float) -> None:
@@ -780,7 +1002,7 @@ def run_self_tests() -> bool:
             f"Partial text lost: {repr(partial_res.plain_text)}"
         )
         print(
-            f"  [Pass 5/7] Ctrl+C partial preservation verified "
+            f"  [Pass 5/10] Ctrl+C partial preservation verified "
             f"({partial_res.completed_chunks}/{partial_res.total_chunks} chunks saved cleanly)."
         )
 
@@ -848,7 +1070,7 @@ def run_self_tests() -> bool:
     report_blob = "\n".join(captured_lines)
     for required_label in ("Audio len:", "Speech/Skip:", "Elapsed:", "Speed:", "Word count:"):
         assert required_label in report_blob, f"Missing telemetry field {required_label!r} in report"
-    print(f"  [Pass 6/7] Paragraph break (>2.5s), spacing & telemetry verified ({res.word_count} words, {res.realtime_multiplier:.1f}x RT).")
+    print(f"  [Pass 6/10] Paragraph break (>2.5s), spacing & telemetry verified ({res.word_count} words, {res.realtime_multiplier:.1f}x RT).")
 
     # Test 7: Opt-in .txt save policy (never auto-save; n/Enter/Ctrl+C write nothing; y writes under transcripts dir)
     with tempfile.TemporaryDirectory(prefix="stage23_4_save_") as save_td:
@@ -889,36 +1111,174 @@ def run_self_tests() -> bool:
         disk_text = saved_path.read_text(encoding="utf-8")
         assert disk_text.strip() == res.plain_text.strip()
         assert saved_path.name == f"{res.source_path.stem}_transcript.txt"
-        print(f"  [Pass 7/7] Opt-in [y/N] save verified (0 files on n/Enter/EOF; saved {saved_path.name} on 'y').")
+        print(f"  [Pass 7/10] Opt-in [y/N] save verified (0 files on n/Enter/EOF; saved {saved_path.name} on 'y').")
+
+    # Test 8: Stage 23.5 Drag-and-drop / shell-escaped / Finder path parser
+    with tempfile.TemporaryDirectory(prefix="stage23_5_paths_") as path_td:
+        spaced_dir = Path(path_td) / "My Audio (Drop)"
+        spaced_dir.mkdir(parents=True, exist_ok=True)
+        real_spaced = spaced_dir / "John's lecture #1.wav"
+        real_spaced.write_bytes(b"RIFF0000WAVE")
+
+        # 8a. macOS Terminal unquoted drag-and-drop with backslash spaces/parens + trailing space
+        escaped_drag = str(real_spaced).replace(" ", r"\ ").replace("(", r"\(").replace(")", r"\)").replace("'", r"\'").replace("#", r"\#") + "  "
+        parsed_a = parse_audio_path_input(escaped_drag)
+        assert parsed_a == real_spaced, f"Failed Terminal drag-drop unescaping: {parsed_a!r} != {real_spaced!r}"
+
+        # 8b. Double-quoted drag-and-drop + trailing whitespace
+        double_quoted = f'"{real_spaced}"   '
+        assert parse_audio_path_input(double_quoted) == real_spaced
+
+        # 8c. Finder Option+Cmd+C raw unescaped path with spaces + apostrophe
+        assert parse_audio_path_input(str(real_spaced)) == real_spaced
+
+        # 8d. Single-quoted path (for filename without single quote)
+        plain_spaced = spaced_dir / "lecture final 2026.m4a"
+        plain_spaced.write_bytes(b"ftypM4A ")
+        single_quoted = f"  '{plain_spaced}'  "
+        assert parse_audio_path_input(single_quoted) == plain_spaced
+
+        # 8e. Home tilde expansion (including inside quotes)
+        tilde_path = parse_audio_path_input('"~/Music/Voice Memos/demo 1.m4a"')
+        assert tilde_path == Path.home() / "Music/Voice Memos/demo 1.m4a", f"Tilde failed: {tilde_path}"
+        assert parse_audio_path_input("~/sample.wav") == Path.home() / "sample.wav"
+
+        # 8f. Escape words check
+        for esc in ("back", " CANCEL ", "quit", "exit"):
+            assert is_cancel_command(esc), f"Expected {esc!r} to trigger cancel/back"
+        assert not is_cancel_command("/tmp/backup.wav")
+        print("  [Pass 8/10] Drag-and-drop unquoting, backslash/tilde parsing & 'back'/'cancel' verified.")
+
+        # Test 9: Stage 23.5 Native Finder picker + tkinter fallback + retry/escape prompt
+        tk_called = {"count": 0}
+
+        def _fake_tk() -> Path | None:
+            tk_called["count"] += 1
+            return plain_spaced
+
+        # 9a. macOS osascript returns file cleanly without hitting tk fallback
+        picked_mac = open_native_audio_picker(
+            platform_name="darwin",
+            osascript_fn=lambda: (real_spaced, True),
+            tkinter_fn=_fake_tk,
+        )
+        assert picked_mac == real_spaced and tk_called["count"] == 0
+
+        # 9b. macOS osascript Cancel (-128) returns None and MUST NOT trigger tk fallback popup
+        cancelled_mac = open_native_audio_picker(
+            platform_name="darwin",
+            osascript_fn=lambda: (None, True),
+            tkinter_fn=_fake_tk,
+        )
+        assert cancelled_mac is None and tk_called["count"] == 0
+
+        # 9c. Non-macOS / unhandled osascript falls back cleanly to tkinter
+        picked_fb = open_native_audio_picker(
+            platform_name="linux",
+            osascript_fn=lambda: (None, False),
+            tkinter_fn=_fake_tk,
+        )
+        assert picked_fb == plain_spaced and tk_called["count"] == 1
+
+        # 9d. Interactive prompt: empty Enter -> Finder cancel -> invalid path -> drag-drop valid path
+        prompt_inputs = iter(["", "/no/such/missing_file.wav", escaped_drag])
+        picker_calls = {"n": 0}
+
+        def _finder_first_cancel() -> Path | None:
+            picker_calls["n"] += 1
+            return None
+
+        chosen = prompt_for_audio_file(
+            input_fn=lambda _p: next(prompt_inputs),
+            output_fn=lambda _s: None,
+            picker_fn=_finder_first_cancel,
+        )
+        assert chosen == real_spaced and picker_calls["n"] == 1
+
+        # 9e. Interactive prompt: empty Enter -> Finder returns file cleanly
+        one_enter = iter([""])
+        chosen_finder = prompt_for_audio_file(
+            input_fn=lambda _p: next(one_enter),
+            output_fn=lambda _s: None,
+            picker_fn=lambda: plain_spaced,
+        )
+        assert chosen_finder == plain_spaced
+
+        # 9f. Interactive prompt: 'cancel' returns None cleanly
+        assert prompt_for_audio_file(
+            input_fn=lambda _p: "cancel",
+            output_fn=lambda _s: None,
+            picker_fn=lambda: plain_spaced,
+        ) is None
+        print("  [Pass 9/10] Finder picker (osascript + cancel + tk fallback) & prompt loop verified.")
+
+        # Test 10: Stage 23.5 Non-interactive `--transcribe PATH` CLI execution with spaced filename
+        cli_wav = spaced_dir / "CLI Test Clip (Spaced).wav"
+        _synth_piper_wav(
+            cli_wav,
+            [("Non interactive command line transcription works reliably.", 0.3)],
+        )
+        cli_proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--transcribe",
+                f'"{cli_wav}"',
+                "--no-save-prompt",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert cli_proc.returncode == 0, f"CLI --transcribe failed:\n{cli_proc.stderr}\n{cli_proc.stdout}"
+        assert "transcription works reliably" in cli_proc.stdout.lower(), f"Missing text:\n{cli_proc.stdout}"
+        assert "Word count:" in cli_proc.stdout
+        print("  [Pass 10/10] Non-interactive `--transcribe PATH` CLI execution verified.")
 
     print("=" * 72)
-    print("  >>> ALL 7 STAGE 23.3 + 23.4 TRANSCRIPTION & SAVE TESTS PASSED! <<<")
+    print("  >>> ALL 10 STAGE 23.3 - 23.5 FILE TRANSCRIPTION & UX TESTS PASSED! <<<")
     print("=" * 72)
     return True
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Long-audio chunked Whisper transcription runner.")
-    parser.add_argument("file", nargs="?", type=Path, default=None, help="path to audio file")
+    parser.add_argument("file", nargs="?", type=str, default=None, help="path to audio file")
+    parser.add_argument(
+        "--transcribe",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="transcribe PATH directly (or launch file picker/prompt when omitted)",
+    )
     parser.add_argument("--timeout", type=float, default=DEFAULT_CHUNK_TIMEOUT_SEC, help="per-chunk HTTP timeout (sec)")
     parser.add_argument("--no-speech-threshold", type=float, default=DEFAULT_LONG_NO_SPEECH_THRESHOLD, help="calibrated no_speech_prob cutoff")
     parser.add_argument("--no-save-prompt", action="store_true", help="skip interactive [y/N] file save prompt after printing")
-    parser.add_argument("--test", action="store_true", help="run Stage 23.3 + 23.4 self-tests")
+    parser.add_argument("--test", action="store_true", help="run Stage 23.3 - 23.5 self-tests")
     args = parser.parse_args()
 
     if args.test:
         sys.exit(0 if run_self_tests() else 1)
-    if args.file is None:
-        parser.error("file is required unless running --test")
 
-    result = transcribe_audio_file(
-        args.file,
-        chunk_timeout_sec=args.timeout,
-        no_speech_threshold=args.no_speech_threshold,
-    )
-    present_transcription_result(result)
-    if not args.no_save_prompt:
-        prompt_and_save_transcript(result)
+    target_arg = args.transcribe if args.transcribe is not None else args.file
+    if target_arg is None:
+        parser.error("provide an audio path, --transcribe [PATH], or --test")
+
+    try:
+        result, _ = run_file_transcription_session(
+            audio_path=target_arg if target_arg.strip() else None,
+            chunk_timeout_sec=args.timeout,
+            no_speech_threshold=args.no_speech_threshold,
+            no_save_prompt=args.no_save_prompt,
+        )
+    except AudioIngestionError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        sys.exit(1)
+
+    if result is None:
+        print("Transcription cancelled.")
 
 
 if __name__ == "__main__":
