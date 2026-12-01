@@ -64,6 +64,17 @@ from transcribe_file import (
 from audio_ingest import AudioIngestionError
 
 
+def strip_interruption_markers(text: str) -> str:
+    """Remove UI interruption markers (`— [interrupted]`) before saving turns into LLM history."""
+    cleaned = re.sub(
+        r"\s*—?\s*\[interrupted(?:\s+before\s+speaking)?\]\s*",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s+", " ", cleaned).rstrip("— ").strip()
+
+
 def print_turn_scorecard(
     turn_id: str,
     vad_delay_ms: float,
@@ -777,8 +788,9 @@ class VoiceAgentCoordinator:
         if self.verbose:
             print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
 
-        # Update bounded conversational history (store clean normalized query to prevent context poisoning)
-        if transcript and recorded_reply:
+        # Update bounded conversational history using sanitized assistant text (never leak `[interrupted]` tags)
+        history_assistant_text = strip_interruption_markers(recorded_reply)
+        if transcript and history_assistant_text:
             history_user_text = (
                 str(disfluency_meta.get("normalized_text", transcript))
                 if (disfluency_meta and disfluency_meta.get("is_disfluent"))
@@ -786,7 +798,7 @@ class VoiceAgentCoordinator:
             )
             self.history.extend([
                 {"role": "user", "content": history_user_text},
-                {"role": "assistant", "content": recorded_reply},
+                {"role": "assistant", "content": history_assistant_text},
             ])
             self.history = self.history[-(self.max_history_turns * 2):]
 
@@ -1169,7 +1181,7 @@ def run_menu_self_tests() -> bool:
     ]
     init_render = render_menu_lines(init_items, active_index=0, ansi_highlight=True)
     assert "Live Voice Agent" in init_render[3] and "❯ 1." in init_render[3]
-    print("  [Pass 1/7] Startup menu highlights Live Voice Agent first.")
+    print("  [Pass 1/8] Startup menu highlights Live Voice Agent first.")
 
     # Test 2: Non-TTY fallback rejects blind empty Enter and honors explicit choices
     fallback_inputs = iter(["", "9", "abc", "2"])
@@ -1184,7 +1196,7 @@ def run_menu_self_tests() -> bool:
         input_fn=lambda _p: "q",
         output_fn=lambda _s: None,
     ) == LAUNCHER_ACTION_QUIT
-    print("  [Pass 2/7] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
+    print("  [Pass 2/8] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
 
     # Test 3: Real POSIX PTY termios arrow-key escape sequences & state restoration
     def _run_pty_sequence(seq: bytes) -> tuple[str, str, Any, Any]:
@@ -1256,7 +1268,7 @@ def run_menu_self_tests() -> bool:
 
     sel_ctrlc, _out4, b_ctrlc, a_ctrlc = _run_pty_sequence(b"\x03")
     assert sel_ctrlc == LAUNCHER_ACTION_QUIT and (b_ctrlc[3] & lflag_mask) == (a_ctrlc[3] & lflag_mask)
-    print("  [Pass 3/7] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
+    print("  [Pass 3/8] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
 
     # Test 4: Launcher loop transitions (Transcription -> 'Transcribe Another Audio File' -> Quit)
     seen_labels: list[list[str]] = []
@@ -1284,7 +1296,7 @@ def run_menu_self_tests() -> bool:
     assert seen_labels[0][1] == "Audio File Transcription"
     assert seen_labels[1][1] == "Transcribe Another Audio File"
     assert seen_labels[2][1] == "Transcribe Another Audio File"
-    print("  [Pass 4/7] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
+    print("  [Pass 4/8] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
 
     # Test 5: Direct `run_agent.py --transcribe PATH` bypass CLI verification
     with tempfile.TemporaryDirectory(prefix="stage23_6_cli_") as td:
@@ -1306,7 +1318,7 @@ def run_menu_self_tests() -> bool:
         assert proc.returncode == 0, f"run_agent.py --transcribe failed:\n{proc.stderr}\n{proc.stdout}"
         assert "file transcription" in proc.stdout.lower(), f"Missing transcript:\n{proc.stdout}"
         assert "VoiceAgent Launcher" not in proc.stdout
-    print("  [Pass 5/7] `run_agent.py --transcribe PATH` bypass verified.")
+    print("  [Pass 5/8] `run_agent.py --transcribe PATH` bypass verified.")
 
     # Test 6: Conflict check for --live + --transcribe
     bad_proc = subprocess.run(
@@ -1317,7 +1329,7 @@ def run_menu_self_tests() -> bool:
         timeout=15,
     )
     assert bad_proc.returncode != 0
-    print("  [Pass 6/7] Conflicting `--live --transcribe` cleanly rejected.")
+    print("  [Pass 6/8] Conflicting `--live --transcribe` cleanly rejected.")
 
     # Test 7: Startup Ollama [4/4] pre-warm fails soft without crashing Coordinator initialization
     coord_soft = VoiceAgentCoordinator(
@@ -1325,10 +1337,16 @@ def run_menu_self_tests() -> bool:
         warm_llm=True,
     )
     assert coord_soft is not None
-    print("  [Pass 7/7] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
+    print("  [Pass 7/8] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
+
+    # Test 8: Interruption markers are stripped cleanly before LLM history and Piper TTS
+    assert strip_interruption_markers("I'll start dancing with— [interrupted]") == "I'll start dancing with"
+    assert strip_interruption_markers("[interrupted before speaking]") == ""
+    assert sanitize_text_for_tts("I can't explain that— [interrupted]") == "I can't explain that"
+    print("  [Pass 8/8] Interruption tag sanitization for LLM history & TTS verified.")
 
     print("=" * 72)
-    print("  >>> ALL 7 STAGE 23.6 LAUNCHER MENU & CLI TESTS PASSED! <<<")
+    print("  >>> ALL 8 STAGE 23.6 LAUNCHER MENU & CLI TESTS PASSED! <<<")
     print("=" * 72)
     return True
 

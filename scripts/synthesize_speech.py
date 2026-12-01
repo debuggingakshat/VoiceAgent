@@ -19,12 +19,14 @@ DEFAULT_MODEL_PATH = Path("models/piper/en_US-lessac-medium.onnx")
 
 
 def sanitize_text_for_tts(text: str) -> str:
-    """Strip emojis, markdown formatting, and redundant whitespace before TTS synthesis."""
+    """Strip emojis, internal UI tags, markdown formatting, and redundant whitespace before TTS synthesis."""
     # Remove emojis and miscellaneous pictographs/symbols
     emoji_pattern = re.compile(
         r"[\U00010000-\U0010ffff]|[\u2600-\u27bf]|[\ufe00-\ufe0f]|[\u200d]"
     )
     cleaned = emoji_pattern.sub("", text)
+    # Strip internal interruption markers so Piper never speaks UI tags aloud
+    cleaned = re.sub(r"\s*—?\s*\[interrupted(?:\s+before\s+speaking)?\]", "", cleaned, flags=re.IGNORECASE)
     # Strip markdown symbols (*, _, ~, #, `)
     cleaned = re.sub(r"[*_~#`]", "", cleaned)
     # Collapse multiple whitespace and newlines into single spaces

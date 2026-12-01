@@ -83,10 +83,30 @@ class ResumptionEngine:
     ) -> InterruptionEnvelope:
         """Construct and store an InterruptionEnvelope from an aborted turn."""
         full_clean = full_reply.strip()
-        spoken_clean = spoken_reply.strip()
+        raw_spoken = spoken_reply.strip()
 
         # Handle case where user interrupted before physical speech began
-        if spoken_clean in ("", "[interrupted before speaking]"):
+        if raw_spoken in ("", "[interrupted before speaking]"):
+            envelope = InterruptionEnvelope(
+                turn_id=turn_id,
+                full_assistant_reply=full_clean,
+                spoken_reply="",
+                anchor_words="",
+                unspoken_residual=full_clean,
+                interruption_type=interruption_type,
+                timestamp=time.perf_counter(),
+            )
+            self.active_envelope = envelope
+            return envelope
+
+        # Strip UI interruption marker (`— [interrupted]`) so anchors and residual matching stay exact
+        spoken_clean = re.sub(
+            r"\s*—?\s*\[interrupted(?:\s+before\s+speaking)?\]\s*$",
+            "",
+            raw_spoken,
+            flags=re.IGNORECASE,
+        ).rstrip("— ").strip()
+        if not spoken_clean:
             envelope = InterruptionEnvelope(
                 turn_id=turn_id,
                 full_assistant_reply=full_clean,

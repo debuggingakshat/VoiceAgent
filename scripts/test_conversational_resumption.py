@@ -134,6 +134,17 @@ def test_2_envelope_capture_and_anchor_rewind() -> bool:
     assert env_done.has_residual() is False
     assert engine.build_resumption_text(env_done) is None
 
+    # Case D: Tagged spoken cutoff (`— [interrupted]`) must NEVER pollute anchors or residual
+    env_tagged = engine.capture_interruption(
+        turn_id=4,
+        full_reply="I'll start dancing with you.",
+        spoken_reply="I'll start dancing with— [interrupted]",
+        interruption_type="lexical_barge_in",
+    )
+    assert "[interrupted]" not in env_tagged.anchor_words, f"Leaked tag into anchors: {env_tagged.anchor_words!r}"
+    assert env_tagged.anchor_words == "start dancing with", f"Unexpected anchor: {env_tagged.anchor_words!r}"
+    assert env_tagged.unspoken_residual == "you.", f"Expected clean residual 'you.', got {env_tagged.unspoken_residual!r}"
+
     print("  [PASS] Interruption envelope and 3-word overlap rewind mechanics verified!")
     return True
 
