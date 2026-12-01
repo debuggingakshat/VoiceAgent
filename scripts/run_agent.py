@@ -55,6 +55,7 @@ from synthesize_speech import (
     sanitize_text_for_tts,
     synthesize_and_play,
 )
+from audio_backend import AudioBackend, active_audio_session, get_audio_backend
 from transcribe_audio import transcribe
 from transcribe_file import (
     DEFAULT_CHUNK_TIMEOUT_SEC,
@@ -183,6 +184,8 @@ class VoiceAgentCoordinator:
         disfluency_mode: str = "normalize",
         force_webrtc: bool = False,
         warm_llm: bool = False,
+        persistent_audio: bool = False,
+        audio_backend: AudioBackend | None = None,
         verbose: bool = False,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
@@ -208,6 +211,8 @@ class VoiceAgentCoordinator:
         self.disfluency_mode = disfluency_mode
         self.disfluency_parser = DisfluencyParser() if disfluency_mode != "off" else None
         self.force_webrtc = force_webrtc
+        self.persistent_audio = persistent_audio
+        self.session_backend: AudioBackend | None = audio_backend
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -306,6 +311,28 @@ class VoiceAgentCoordinator:
             print("\033[2m(Run with --verbose to view granular Ollama token metrics & debug frames)\033[0m\n")
         else:
             print("\033[33m(Verbose mode active: displaying granular model & timing breakdowns)\033[0m\n")
+
+    def ensure_audio_backend(self) -> AudioBackend:
+        """Initialize or return the session-persistent AudioBackend across all turns."""
+        if self.session_backend is None:
+            self.session_backend = get_audio_backend(force_webrtc=self.force_webrtc)
+            if self.verbose:
+                print(f"[HAL] Session-persistent audio backend ready: {self.session_backend.get_name()}")
+        return self.session_backend
+
+    def close(self) -> None:
+        """Idempotently stop and release the session-persistent AudioBackend without stale locks."""
+        if self.session_backend is not None:
+            backend = self.session_backend
+            self.session_backend = None
+            try:
+                backend.stop()
+            except Exception:
+                pass
+            try:
+                backend.close()
+            except Exception:
+                pass
 
     def reset_history(self) -> None:
         """Clear conversational context and interruption residual from process memory."""
@@ -531,6 +558,11 @@ class VoiceAgentCoordinator:
                 output_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
                 self.streaming_pipeline.output_path = output_wav
 
+                active_session_backend = (
+                    self.ensure_audio_backend()
+                    if (self.persistent_audio or self.session_backend is not None)
+                    else None
+                )
                 try:
                     stream_metrics = self.streaming_pipeline.execute_turn(
                         self.llm_args,
@@ -539,6 +571,7 @@ class VoiceAgentCoordinator:
                         enable_barge_in=self.enable_barge_in,
                         interruption_watermark_ms=self.interruption_watermark_ms,
                         interruption_prob_threshold=self.interruption_prob_threshold,
+                        audio_backend=active_session_backend,
                         enable_ducking=self.enable_ducking,
                         ducking_gain=self.ducking_gain,
                         ducking_ramp_ms=self.ducking_ramp_ms,
@@ -546,6 +579,7 @@ class VoiceAgentCoordinator:
                         barge_in_watermark_ms=self.barge_in_watermark_ms,
                         enable_lexical_backchannel=self.enable_lexical_backchannel,
                         force_webrtc=self.force_webrtc,
+                        keep_backend_open=active_session_backend is not None,
                     )
                 except Exception as error:
                     print(f"[Streaming Error] Failed during turn execution: {error}")
@@ -858,8 +892,10 @@ class VoiceAgentCoordinator:
         return True
 
     def loop(self) -> None:
-        """Run the interactive conversation until interrupted or exited."""
+        """Run the interactive conversation until interrupted or exited, releasing audio on exit."""
         try:
+            if self.persistent_audio and self.stream_tts:
+                self.ensure_audio_backend()
             while True:
                 continue_loop = self.run_turn()
                 if not continue_loop:
@@ -867,6 +903,7 @@ class VoiceAgentCoordinator:
         except KeyboardInterrupt:
             print("\n\n[Coordinator] Keyboard interrupt received. Exiting.")
         finally:
+            self.close()
             print("Voice Agent session ended cleanly. Goodbye!")
 
 
@@ -1119,6 +1156,7 @@ def _create_coordinator_from_args(args: argparse.Namespace) -> VoiceAgentCoordin
         disfluency_mode=args.disfluency_mode,
         force_webrtc=args.force_webrtc,
         warm_llm=not getattr(args, "no_warm_llm", False),
+        persistent_audio=getattr(args, "persistent_audio", True),
         verbose=args.verbose,
     )
 
@@ -1181,7 +1219,7 @@ def run_menu_self_tests() -> bool:
     ]
     init_render = render_menu_lines(init_items, active_index=0, ansi_highlight=True)
     assert "Live Voice Agent" in init_render[3] and "❯ 1." in init_render[3]
-    print("  [Pass 1/8] Startup menu highlights Live Voice Agent first.")
+    print("  [Pass 1/9] Startup menu highlights Live Voice Agent first.")
 
     # Test 2: Non-TTY fallback rejects blind empty Enter and honors explicit choices
     fallback_inputs = iter(["", "9", "abc", "2"])
@@ -1196,7 +1234,7 @@ def run_menu_self_tests() -> bool:
         input_fn=lambda _p: "q",
         output_fn=lambda _s: None,
     ) == LAUNCHER_ACTION_QUIT
-    print("  [Pass 2/8] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
+    print("  [Pass 2/9] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
 
     # Test 3: Real POSIX PTY termios arrow-key escape sequences & state restoration
     def _run_pty_sequence(seq: bytes) -> tuple[str, str, Any, Any]:
@@ -1268,7 +1306,7 @@ def run_menu_self_tests() -> bool:
 
     sel_ctrlc, _out4, b_ctrlc, a_ctrlc = _run_pty_sequence(b"\x03")
     assert sel_ctrlc == LAUNCHER_ACTION_QUIT and (b_ctrlc[3] & lflag_mask) == (a_ctrlc[3] & lflag_mask)
-    print("  [Pass 3/8] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
+    print("  [Pass 3/9] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
 
     # Test 4: Launcher loop transitions (Transcription -> 'Transcribe Another Audio File' -> Quit)
     seen_labels: list[list[str]] = []
@@ -1296,7 +1334,7 @@ def run_menu_self_tests() -> bool:
     assert seen_labels[0][1] == "Audio File Transcription"
     assert seen_labels[1][1] == "Transcribe Another Audio File"
     assert seen_labels[2][1] == "Transcribe Another Audio File"
-    print("  [Pass 4/8] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
+    print("  [Pass 4/9] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
 
     # Test 5: Direct `run_agent.py --transcribe PATH` bypass CLI verification
     with tempfile.TemporaryDirectory(prefix="stage23_6_cli_") as td:
@@ -1318,7 +1356,7 @@ def run_menu_self_tests() -> bool:
         assert proc.returncode == 0, f"run_agent.py --transcribe failed:\n{proc.stderr}\n{proc.stdout}"
         assert "file transcription" in proc.stdout.lower(), f"Missing transcript:\n{proc.stdout}"
         assert "VoiceAgent Launcher" not in proc.stdout
-    print("  [Pass 5/8] `run_agent.py --transcribe PATH` bypass verified.")
+    print("  [Pass 5/9] `run_agent.py --transcribe PATH` bypass verified.")
 
     # Test 6: Conflict check for --live + --transcribe
     bad_proc = subprocess.run(
@@ -1329,7 +1367,7 @@ def run_menu_self_tests() -> bool:
         timeout=15,
     )
     assert bad_proc.returncode != 0
-    print("  [Pass 6/8] Conflicting `--live --transcribe` cleanly rejected.")
+    print("  [Pass 6/9] Conflicting `--live --transcribe` cleanly rejected.")
 
     # Test 7: Startup Ollama [4/4] pre-warm fails soft without crashing Coordinator initialization
     coord_soft = VoiceAgentCoordinator(
@@ -1337,16 +1375,86 @@ def run_menu_self_tests() -> bool:
         warm_llm=True,
     )
     assert coord_soft is not None
-    print("  [Pass 7/8] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
+    print("  [Pass 7/9] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
 
     # Test 8: Interruption markers are stripped cleanly before LLM history and Piper TTS
     assert strip_interruption_markers("I'll start dancing with— [interrupted]") == "I'll start dancing with"
     assert strip_interruption_markers("[interrupted before speaking]") == ""
     assert sanitize_text_for_tts("I can't explain that— [interrupted]") == "I can't explain that"
-    print("  [Pass 8/8] Interruption tag sanitization for LLM history & TTS verified.")
+    print("  [Pass 8/9] Interruption tag sanitization for LLM history & TTS verified.")
+
+    # Test 9: Stage 24.1 Session-persistent AudioBackend lifecycle across turns & Ctrl+C teardown
+    class _SpyAudioBackend(AudioBackend):
+        def __init__(self) -> None:
+            self.running = False
+            self.closed = False
+            self.start_calls = 0
+            self.stop_calls = 0
+            self.close_calls = 0
+
+        def start(self) -> None:
+            self.running = True
+            self.start_calls += 1
+
+        def stop(self) -> None:
+            self.running = False
+            self.stop_calls += 1
+
+        def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
+            return len(audio)
+
+        def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
+            return np.zeros(num_samples, dtype=np.float32)
+
+        def mic_available(self) -> int:
+            return 0
+
+        def clear_playback(self, fade_ms: float = 12.0) -> None:
+            pass
+
+        def clear_capture(self) -> None:
+            pass
+
+        def playback_queued(self) -> int:
+            return 0
+
+        def is_running(self) -> bool:
+            return self.running
+
+        def get_name(self) -> str:
+            return "SpyAudioBackend"
+
+        def close(self) -> None:
+            self.closed = True
+            self.close_calls += 1
+
+    spy = _SpyAudioBackend()
+    for _turn in range(3):
+        with active_audio_session(spy, keep_open=True):
+            assert spy.is_running()
+        assert spy.close_calls == 0 and not spy.closed, "Persistent session must not close between turns!"
+    assert spy.start_calls == 3 and spy.stop_calls == 3 and spy.close_calls == 0
+
+    coord_p = VoiceAgentCoordinator(persistent_audio=True, audio_backend=spy)
+    assert coord_p.ensure_audio_backend() is spy
+    coord_p.close()
+    assert spy.close_calls == 1 and spy.closed
+    coord_p.close()  # Idempotent second close must be safe
+    assert spy.close_calls == 1
+
+    # Verify Ctrl+C inside coordinator.loop() triggers close() cleanly
+    class _InterruptCoordinator(VoiceAgentCoordinator):
+        def run_turn(self) -> bool:
+            raise KeyboardInterrupt
+
+    spy_interrupt = _SpyAudioBackend()
+    coord_int = _InterruptCoordinator(persistent_audio=True, audio_backend=spy_interrupt)
+    coord_int.loop()
+    assert spy_interrupt.close_calls == 1 and spy_interrupt.closed, "Ctrl+C did not release session AudioBackend!"
+    print("  [Pass 9/9] Session-persistent AudioBackend lifecycle & Ctrl+C teardown verified.")
 
     print("=" * 72)
-    print("  >>> ALL 8 STAGE 23.6 LAUNCHER MENU & CLI TESTS PASSED! <<<")
+    print("  >>> ALL 9 STAGE 23.6 / 24.1 LAUNCHER & SESSION LIFECYCLE TESTS PASSED! <<<")
     print("=" * 72)
     return True
 
@@ -1481,6 +1589,12 @@ def main() -> None:
         help="force cross-platform WebRTC AEC3 software echo cancellation backend instead of macOS CoreAudio VPIO",
     )
     parser.add_argument(
+        "--persistent-audio",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="keep a single initialized AudioBackend session open across turns (default: True)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -1529,7 +1643,10 @@ def main() -> None:
 
     def _run_live() -> None:
         agent = _create_coordinator_from_args(args)
-        agent.loop()
+        try:
+            agent.loop()
+        finally:
+            agent.close()
 
     def _run_transcribe_once(explicit_path: str | None = None, skip_save: bool = False) -> bool:
         result, _ = run_file_transcription_session(

@@ -43,7 +43,7 @@ from detect_speech import (
     SileroVAD,
     is_impulsive_transient,
 )
-from audio_backend import AudioBackend, get_audio_backend
+from audio_backend import AudioBackend, active_audio_session, get_audio_backend
 from audio_dsp import apply_gain_ramp
 from backchannel_detector import BackchannelDetector, get_default_backchannel_detector
 from repetition_detector import RepetitionDetector
@@ -105,17 +105,16 @@ class StreamingPipeline:
         self.playback_state = "IDLE"
         self.chunker.reset()
         self.repetition_detector.reset()
-        # Drain queues if any residual items remain
-        while not self.sentence_queue.empty():
-            try:
-                self.sentence_queue.get_nowait()
-            except queue.Empty:
-                break
-        while not self.audio_queue.empty():
-            try:
-                self.audio_queue.get_nowait()
-            except queue.Empty:
-                break
+        self._drain_queues()
+
+    def _drain_queues(self) -> None:
+        """Drain sentence and audio queues without blocking."""
+        for q in (self.sentence_queue, self.audio_queue):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
 
     def cancel(self, fade_ms: float = 12.0) -> None:
         """Interrupt and cancel any active streaming turn with smooth click-free fade-out."""
@@ -125,16 +124,7 @@ class StreamingPipeline:
             self.audio_backend.clear_playback(fade_ms=fade_ms)
 
         # Atomically purge and drain sentence_queue and audio_queue
-        while not self.sentence_queue.empty():
-            try:
-                self.sentence_queue.get_nowait()
-            except queue.Empty:
-                break
-        while not self.audio_queue.empty():
-            try:
-                self.audio_queue.get_nowait()
-            except queue.Empty:
-                break
+        self._drain_queues()
 
         # Unblock any waiting get() calls
         try:
@@ -229,6 +219,7 @@ class StreamingPipeline:
         enable_lexical_backchannel: bool = True,
         direct_text: str | None = None,
         force_webrtc: bool = False,
+        keep_backend_open: bool = False,
     ) -> dict[str, Any]:
         """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
         self.reset()
@@ -381,20 +372,22 @@ class StreamingPipeline:
                         f"Engaging conversational recovery fallback.\033[0m"
                     )
                     # If nothing was synthesized yet, speak the conversational recovery phrase
-                    if metrics["chunks_synthesized"] == 0:
+                    if metrics["chunks_synthesized"] == 0 and not self.cancel_event.is_set():
                         recovery_text = self.fallback_recovery_phrase
                         metrics["assistant_reply"] = recovery_text
                         metrics["t_llm_stream_end"] = time.perf_counter()
                         try:
-                            self.sentence_queue.put(recovery_text, timeout=0.5)
+                            self.sentence_queue.put(recovery_text, timeout=0.05)
                             metrics["chunks_synthesized"] += 1
                         except queue.Full:
                             pass
                     else:
                         # Partial speech already synthesized; flush residual chunker buffer
                         for rem in self.chunker.flush():
+                            if self.cancel_event.is_set():
+                                break
                             try:
-                                self.sentence_queue.put(rem, timeout=0.1)
+                                self.sentence_queue.put(rem, timeout=0.05)
                                 metrics["chunks_synthesized"] += 1
                                 break
                             except queue.Full:
@@ -445,8 +438,9 @@ class StreamingPipeline:
             if self.play_audio:
                 backend = audio_backend if audio_backend is not None else get_audio_backend(force_webrtc=force_webrtc)
                 self.audio_backend = backend
+                monitor_stop = threading.Event()
 
-                with backend:
+                with active_audio_session(backend, keep_open=keep_backend_open and audio_backend is not None):
                     if enable_barge_in and vad is not None:
                         pre_playback_frames = max(1, int(interruption_watermark_ms / 32.0))
                         barge_in_ms = barge_in_watermark_ms if interruption_watermark_ms == 96.0 else interruption_watermark_ms
@@ -458,7 +452,11 @@ class StreamingPipeline:
                                 sustained_frames = 0
                                 is_pre_playback = True
 
-                                while not self.cancel_event.is_set() and backend.is_running():
+                                while (
+                                    not self.cancel_event.is_set()
+                                    and not monitor_stop.is_set()
+                                    and backend.is_running()
+                                ):
                                     # If playback physically starts on speakers, transition state
                                     if metrics["t_playback_onset"] is not None and is_pre_playback:
                                         # Playback started: clear residual buffer and reset VAD state for AEC
@@ -674,6 +672,8 @@ class StreamingPipeline:
                             chunk["samples_played"] = chunk["total_samples"]
                         self.playback_state = "COMPLETED"
 
+                    monitor_stop.set()
+
                 self.audio_backend = None
                 if barge_in_thread and barge_in_thread.is_alive():
                     barge_in_thread.join(timeout=0.5)
@@ -763,6 +763,8 @@ class StreamingPipeline:
         # Join background threads before finalizing text metrics
         llm_thread.join(timeout=2.0)
         tts_thread.join(timeout=2.0)
+        if self.cancel_event.is_set():
+            self._drain_queues()
 
         # Sanitize transcripts if repetition loop was detected
         if metrics.get("loop_detected"):

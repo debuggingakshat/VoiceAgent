@@ -9,6 +9,8 @@ Decouples high-level conversational orchestration from OS-specific audio drivers
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Generator
+from contextlib import contextmanager
 import sys
 from typing import Any
 
@@ -93,6 +95,33 @@ class AudioBackend(ABC):
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.stop()
         self.close()
+
+
+@contextmanager
+def active_audio_session(
+    backend: AudioBackend,
+    *,
+    keep_open: bool = False,
+) -> Generator[AudioBackend, None, None]:
+    """Run one turn against `backend` while honoring caller vs session-persistent ownership.
+
+    When `keep_open=False` (legacy one-shot turns), starts `backend` and tears it down
+    completely (`stop()` + `close()`) upon exit.
+    When `keep_open=True` (session-persistent coordinator), avoids calling `close()` between
+    turns so underlying C/C++ CoreAudio VPIO or WebRTC AEC3 contexts remain initialized;
+    if the caller had `backend` already running before the turn, it also remains running.
+    """
+    was_running = backend.is_running()
+    if not was_running:
+        backend.start()
+    try:
+        yield backend
+    finally:
+        if not keep_open:
+            backend.stop()
+            backend.close()
+        elif not was_running:
+            backend.stop()
 
 
 class CoreAudioVPIOBackend(AudioBackend):
