@@ -7,9 +7,9 @@
 [![Latency: Sub-Second](https://img.shields.io/badge/Turn--Latency-%3C%201000ms-brightgreen)](https://github.com/debuggingakshat/VoiceAgent)
 [![Inference: 100% Local](https://img.shields.io/badge/Inference-100%25%20Local%20(%240.00)-orange)](https://github.com/debuggingakshat/VoiceAgent)
 
-A high-performance, **100% local, zero-cost, full-duplex conversational voice agent** engineered from scratch for Apple Silicon (macOS). 
+A high-performance, **100% local, zero-cost, full-duplex conversational voice agent and long-audio transcription utility** engineered from scratch for Apple Silicon (macOS).
 
-`VoiceAgent` delivers sub-second turn-taking, headphone-free speaker playback via hardware Acoustic Echo Cancellation (AEC), click-free audio DSP, two-tier semantic backchannel discrimination (the *"Uh-huh"* vs *"Stop"* problem), Zero-LLM overlap resumption, and sub-10µs cognitive disfluency self-correction.
+`VoiceAgent` delivers sub-second conversational turn-taking, headphone-free speaker playback via hardware Acoustic Echo Cancellation (AEC), click-free audio DSP, two-tier semantic backchannel discrimination (the *"Uh-huh"* vs *"Stop"* problem), Zero-LLM overlap resumption, sub-10µs cognitive disfluency self-correction, and an interactive arrow-key launcher that also transcribes 30-minute+ audio files cleanly at >40x real-time.
 
 ---
 
@@ -104,6 +104,12 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
   - Query Pivot: *"Explain gravity... scratch that, tell me a quick joke."* $\implies$ *"Tell me a quick joke."*.
 - Sanitizes dialogue history to prevent abandoned entities from poisoning multi-turn context.
 
+### 7. Long-Audio File Transcription Pipeline & Interactive Launcher
+- **Arrow-Key POSIX Launcher (`termios`/`tty`)**: Running `scripts/run_agent.py` opens a zero-dependency interactive menu (`Live Voice Agent`, `Audio File Transcription`, `Quit`), handles non-TTY environments safely without a blind Enter default, and loops cleanly back as `Transcribe Another Audio File` after finishing.
+- **Cross-Format Zero-Dependency Ingestion ([scripts/audio_ingest.py](scripts/audio_ingest.py))**: Normalizes multi-rate WAVs via SciPy polyphase resampling (`direct-pcm16-16k` pass-through when already 16 kHz mono PCM16) and compressed `.m4a`/`.mp3`/`.aac`/`.caf`/`.aiff`/`.flac` files via native macOS `/usr/bin/afconvert` (or `ffmpeg` fallback) with guaranteed temporary file cleanup.
+- **Pause-Aware Silero VAD Chunker ([scripts/audio_chunker.py](scripts/audio_chunker.py))**: Uses a zero-allocation `SileroVAD` ring buffer and vectorized RMS to scan **30 minutes (`56,250` frames) in ~4.0 s**, segmenting along natural silence valleys ($\ge 300\text{ ms}$) with a hard `28 s` Whisper ceiling while skipping dead silences.
+- **Progressive Transcription & Opt-In Save ([scripts/transcribe_file.py](scripts/transcribe_file.py))**: Streams chunks (`[MM:SS / MM:SS] ...`) through resident `whisper-server` (`30 s` HTTP timeout, `whisper-cli` fallback, `no_speech_prob >= 0.70` calibration, cross-chunk loop guard, and `Ctrl+C` partial preservation), assembles `> 2.5 s` pause paragraphs cleanly in the terminal, and saves to `transcripts/<name>_transcript.txt` **only** when explicitly confirmed (`Save transcript to .txt file? [y/N]:`).
+
 ---
 
 ## Hardware & Software Stack
@@ -184,11 +190,11 @@ curl -L -o models/piper/en_US-lessac-medium.onnx.json \
 ```
 
 ### Step 4: Pull Local LLM Model
-Ensure the Ollama application is running or start it in a background terminal:
+Pull the quantized local Qwen model cleanly once (live mode auto-starts `ollama serve` on loopback and pre-warms the KV cache at startup unless `--no-warm-llm` is passed):
 ```bash
-ollama serve
 ollama pull qwen3:4b-instruct
 ```
+*(You can also run `ollama serve` manually in a dedicated terminal tab to keep the model warm across restarts.)*
 
 ### Step 5: Verify Environment
 ```bash
@@ -197,14 +203,31 @@ uv run python scripts/check_environment.py
 
 ---
 
-## Running the Voice Agent
+## Running VoiceAgent
 
-Launch the live conversational coordinator:
+### Interactive Launcher Menu (Recommended)
+Launch the interactive `↑`/`↓` arrow-key menu:
 ```bash
 uv run python scripts/run_agent.py
 ```
 
-Speak naturally into your Mac's microphone. You can converse through headphones or use the built-in laptop speakers directly (hardware echo cancellation is enabled by default).
+- **Option 1 (`Live Voice Agent`)** — Highlighted initially; starts full-duplex spoken conversation with startup `[1/4]–[4/4]` model pre-warming. Speak naturally through headphones or built-in speakers (hardware AEC is enabled by default).
+- **Option 2 (`Audio File Transcription`)** — Press `↓` then `Enter`:
+  - Press `Enter` on an empty prompt to open the native **macOS Finder** audio picker (`osascript`, with `tkinter` fallback), **or** drag-and-drop / paste any audio file path, **or** type `'back'`/`'cancel'`.
+  - After progressive `[MM:SS / MM:SS]` transcription completes (or partial capture on `Ctrl+C`), paragraphs and telemetry print to the terminal and ask `Save transcript to .txt file? [y/N]:` before looping back to the launcher menu.
+
+### Direct CLI Shortcuts
+```bash
+# Bypass the menu and start Live Voice Agent directly
+uv run python scripts/run_agent.py --live
+
+# Open the file picker / drag-and-drop prompt directly
+uv run python scripts/run_agent.py --transcribe
+
+# Transcribe a specific file directly (skipping the save prompt with --no-save-prompt)
+uv run python scripts/run_agent.py --transcribe "/path/to/recording.m4a"
+uv run python scripts/transcribe_file.py "/path/to/recording.m4a" --no-save-prompt
+```
 
 ### Example Terminal Turn Scorecard
 
@@ -240,6 +263,10 @@ uv run python scripts/run_agent.py [OPTIONS]
 
 | Flag | Default | Description |
 |---|---|---|
+| `--live` | `False` | Bypass the interactive launcher menu and start Live Voice Agent directly. |
+| `--transcribe [PATH]` | `None` | Bypass the menu and transcribe `PATH` directly (or open Finder/path prompt if `PATH` omitted). |
+| `--no-save-prompt` | `False` | Print file transcript + telemetry in terminal without prompting `Save transcript to .txt file? [y/N]:`. |
+| `--no-warm-llm` | `False` | Skip `[4/4]` Ollama startup auto-start and system-prompt KV cache pre-warming. |
 | `--silence-ms` | `800.0` | Base silence duration (ms) to declare turn completion. |
 | `--dynamic-endpointing` / `--no-dynamic-endpointing` | `True` | Fast 288ms turn prediction on complete clauses. |
 | `--stream-tts` / `--no-stream-tts` | `True` | Pipelined sentence-chunked streaming TTS. |
@@ -287,6 +314,9 @@ uv run python scripts/test_turn_collision.py
 
 # Runaway LLM repetition detector & socket stall watchdog
 uv run python scripts/test_runaway_defense.py
+
+# Audio file transcription pipeline, 30-min Silero scan (< 5s), opt-in export & PTY menu
+uv run python scripts/test_transcribe_file.py
 ```
 
 ---
@@ -296,18 +326,22 @@ uv run python scripts/test_runaway_defense.py
 ```text
 VoiceAgent/
 ├── scripts/
-│   ├── run_agent.py                      # Main full-duplex conversational coordinator
+│   ├── run_agent.py                      # Interactive arrow-key launcher & full-duplex coordinator
 │   ├── streaming_pipeline.py             # Pipelined STT/LLM/TTS worker engine
 │   ├── audio_backend.py                  # Cross-platform HAL (CoreAudio VPIO / WebRTC AEC3)
 │   ├── coreaudio_vpio.py                 # Apple CoreAudio VPIO hardware AEC bindings
 │   ├── webrtc_aec3.py                    # Cross-platform WebRTC AEC3 + miniaudio bindings
 │   ├── audio_dsp.py                      # Raised-cosine click-free fade & ducking DSP
+│   ├── audio_ingest.py                   # Multi-format WAV & macOS afconvert 16 kHz normalizer
+│   ├── audio_chunker.py                  # Pause-aware Silero VAD long-audio chunker (<= 28s)
+│   ├── transcribe_file.py                # Long-audio Whisper runner, paragraph assembler & Finder UX
 │   ├── backchannel_detector.py           # Micro-STT burst continuer classifier
 │   ├── conversational_resumption.py      # 3-word overlap rewind engine
 │   ├── disfluency_repair.py              # Cognitive disfluency & self-correction parser
 │   ├── detect_speech.py                  # Silero VAD frame-level speech detection
 │   ├── turn_predictor.py                 # Dynamic 288ms prosodic/syntactic turn predictor
 │   ├── transcribe_audio.py               # Whisper.cpp persistent server interface
+│   ├── chat_with_ollama.py               # Streaming Ollama client & startup KV cache pre-warm
 │   ├── synthesize_speech.py              # Piper neural speech synthesis
 │   └── test_*.py                         # Comprehensive verification battery suites
 ├── src/
