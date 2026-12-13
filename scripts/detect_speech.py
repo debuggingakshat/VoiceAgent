@@ -19,7 +19,7 @@ import numpy as np
 import onnxruntime as ort
 import sounddevice as sd
 
-from audio_backend import resolve_audio_device
+from audio_backend import AudioBackend, active_audio_session, resolve_audio_device
 from play_audio import load_pcm16_wav
 
 
@@ -178,6 +178,35 @@ def is_impulsive_transient(
     return is_transient, metrics
 
 
+class _BackendCaptureStream:
+    """Adapter exposing a shared full-duplex AudioBackend as a blocking capture stream."""
+
+    def __init__(self, backend: AudioBackend, *, keep_open: bool = False) -> None:
+        self.backend = backend
+        self.keep_open = keep_open
+        self._session_cm: Any | None = None
+
+    def __enter__(self) -> _BackendCaptureStream:
+        self._session_cm = active_audio_session(self.backend, keep_open=self.keep_open)
+        self._session_cm.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._session_cm is not None:
+            self._session_cm.__exit__(exc_type, exc_val, exc_tb)
+            self._session_cm = None
+
+    def read(self, num_samples: int) -> tuple[np.ndarray, bool]:
+        if not self.backend.is_running():
+            raise EOFError("AudioBackend capture stopped")
+        samples = self.backend.read_mic(num_samples, blocking=True)
+        if not self.backend.is_running() and not np.any(samples):
+            raise EOFError("AudioBackend capture stopped during read")
+        if len(samples) < num_samples:
+            samples = np.pad(samples, (0, num_samples - len(samples)))
+        return samples.reshape(-1, 1), False
+
+
 def listen_and_endpoint(
     vad: SileroVAD,
     output_path: Path | None = None,
@@ -193,6 +222,8 @@ def listen_and_endpoint(
     verbose: bool = False,
     initial_speech_frames: list[np.ndarray] | None = None,
     audio_stream: Any | None = None,
+    audio_backend: AudioBackend | None = None,
+    keep_backend_open: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
@@ -233,10 +264,17 @@ def listen_and_endpoint(
         else:
             print("\n\033[32m>>> Speech detected! Speak now...\033[0m")
 
-    if audio_stream is None:
-        device_idx, device_name = resolve_audio_device(input_device, kind="input")
-    else:
+    use_backend_capture = (
+        audio_stream is None
+        and audio_backend is not None
+        and audio_backend.supports_capture()
+    )
+    if audio_stream is not None:
         device_idx, device_name = None, "SimulatedAudioStream"
+    elif use_backend_capture and audio_backend is not None:
+        device_idx, device_name = None, audio_backend.get_name()
+    else:
+        device_idx, device_name = resolve_audio_device(input_device, kind="input")
 
     if verbose:
         print(f"\nListening on: {device_name}")
@@ -245,20 +283,26 @@ def listen_and_endpoint(
     else:
         print(f"\n\033[1;36m🎤 Listening on: {device_name}...\033[0m")
 
-    input_stream = audio_stream if audio_stream is not None else sd.InputStream(
-        device=device_idx,
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype="float32",
-        blocksize=FRAME_SIZE,
-    )
-
-    active_stream = input_stream
-    is_mock_stream = audio_stream is not None
-    if is_mock_stream:
+    is_context_stream = False
+    if audio_stream is not None:
+        active_stream: Any = audio_stream
         active_stream.__enter__()
+        is_context_stream = True
+    elif use_backend_capture and audio_backend is not None:
+        backend_stream = _BackendCaptureStream(audio_backend, keep_open=keep_backend_open)
+        backend_stream.__enter__()
+        active_stream = backend_stream
+        is_context_stream = True
     else:
-        active_stream.start()
+        sd_stream = sd.InputStream(
+            device=device_idx,
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=FRAME_SIZE,
+        )
+        sd_stream.start()
+        active_stream = sd_stream
 
     max_rebinds = 3
     rebind_count = 0
@@ -271,6 +315,12 @@ def listen_and_endpoint(
             except (EOFError, StopIteration):
                 break
             except Exception as stream_err:
+                if use_backend_capture:
+                    print(f"\n\033[1;91m❌ [AUDIO DISCONNECT] Shared backend capture error: {stream_err}\033[0m")
+                    if speech_frames:
+                        break
+                    return None
+
                 rebind_count += 1
                 if rebind_count > max_rebinds:
                     print(f"\n\033[1;91m❌ [AUDIO DISCONNECT] Maximum re-bind attempts exceeded: {stream_err}\033[0m")
@@ -292,15 +342,16 @@ def listen_and_endpoint(
 
                 dev_idx, dev_name = resolve_audio_device(None, kind="input")
                 print(f"\033[1;92m✓ [AUDIO ROUTING] Re-bound to: '{dev_name}' (index {dev_idx})\033[0m")
-                active_stream = sd.InputStream(
+                rebound_stream = sd.InputStream(
                     device=dev_idx,
                     samplerate=SAMPLE_RATE,
                     channels=1,
                     dtype="float32",
                     blocksize=FRAME_SIZE,
                 )
-                active_stream.start()
-                is_mock_stream = False
+                rebound_stream.start()
+                active_stream = rebound_stream
+                is_context_stream = False
                 continue
             chunk_flat = audio_chunk.flatten()
             now = time.perf_counter()
@@ -507,7 +558,7 @@ def listen_and_endpoint(
         return None
     finally:
         try:
-            if is_mock_stream:
+            if is_context_stream:
                 active_stream.__exit__(None, None, None)
             else:
                 if hasattr(active_stream, "stop"):

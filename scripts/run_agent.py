@@ -312,12 +312,15 @@ class VoiceAgentCoordinator:
         else:
             print("\033[33m(Verbose mode active: displaying granular model & timing breakdowns)\033[0m\n")
 
-    def ensure_audio_backend(self) -> AudioBackend:
-        """Initialize or return the session-persistent AudioBackend across all turns."""
+    def ensure_audio_backend(self, *, start: bool = False) -> AudioBackend:
+        """Initialize (and optionally start) the session-persistent AudioBackend across all turns."""
         if self.session_backend is None:
             self.session_backend = get_audio_backend(force_webrtc=self.force_webrtc)
             if self.verbose:
                 print(f"[HAL] Session-persistent audio backend ready: {self.session_backend.get_name()}")
+        if start and not self.session_backend.is_running():
+            self.session_backend.start()
+            self.session_backend.clear_capture()
         return self.session_backend
 
     def close(self) -> None:
@@ -347,6 +350,12 @@ class VoiceAgentCoordinator:
         collector = self.logger.new_turn(self.turn_counter)
         print(f"\n\033[1;34m{'='*25} {turn_id} {'='*25}\033[0m")
 
+        active_session_backend = (
+            self.ensure_audio_backend(start=True)
+            if (self.persistent_audio and self.stream_tts) or self.session_backend is not None
+            else None
+        )
+
         # ----------------------------------------------------
         # STATE 1: LISTENING & ENDPOINTING (VAD)
         # ----------------------------------------------------
@@ -367,6 +376,8 @@ class VoiceAgentCoordinator:
             turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
             verbose=self.verbose,
             initial_speech_frames=initial_frames,
+            audio_backend=active_session_backend,
+            keep_backend_open=active_session_backend is not None,
         )
 
         if endpoint_result is None:
@@ -463,12 +474,26 @@ class VoiceAgentCoordinator:
         if is_stall_phrase(effective_transcript):
             print(f"\n[Coordinator] Short stall/hold phrase detected (\"{effective_transcript}\"). Acknowledging immediately...")
             ack_text = "I'm listening, go ahead."
-            synthesize_and_play(
-                voice=self.piper_voice,
-                text=ack_text,
-                output_path=Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav"),
-                play_audio=True,
-            )
+            ack_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
+            if active_session_backend is not None and self.stream_tts:
+                self.streaming_pipeline.output_path = ack_wav
+                self.streaming_pipeline.execute_text_turn(
+                    text=ack_text,
+                    vad=self.vad,
+                    enable_barge_in=False,
+                    enable_ducking=False,
+                    audio_backend=active_session_backend,
+                    keep_backend_open=True,
+                )
+            else:
+                synthesize_and_play(
+                    voice=self.piper_voice,
+                    text=ack_text,
+                    output_path=ack_wav,
+                    play_audio=True,
+                )
+                if active_session_backend is not None and active_session_backend.is_running():
+                    active_session_backend.clear_capture()
             collector.set_transcripts(transcript, ack_text)
             collector.finish(include_transcripts=False)
             self.history.extend([
@@ -519,6 +544,7 @@ class VoiceAgentCoordinator:
                         enable_barge_in=self.enable_barge_in,
                         interruption_watermark_ms=self.interruption_watermark_ms,
                         interruption_prob_threshold=self.interruption_prob_threshold,
+                        audio_backend=active_session_backend,
                         enable_ducking=self.enable_ducking,
                         ducking_gain=self.ducking_gain,
                         ducking_ramp_ms=self.ducking_ramp_ms,
@@ -526,9 +552,12 @@ class VoiceAgentCoordinator:
                         barge_in_watermark_ms=self.barge_in_watermark_ms,
                         enable_lexical_backchannel=self.enable_lexical_backchannel,
                         force_webrtc=self.force_webrtc,
+                        keep_backend_open=active_session_backend is not None,
                     )
                 except Exception as error:
                     print(f"[Streaming Error] Failed during resumption turn: {error}")
+                    if active_session_backend is not None and active_session_backend.is_running():
+                        active_session_backend.clear_capture()
                     collector.set_metadata("stream_error", str(error))
                     collector.finish(include_transcripts=False)
                     return True
@@ -558,11 +587,6 @@ class VoiceAgentCoordinator:
                 output_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
                 self.streaming_pipeline.output_path = output_wav
 
-                active_session_backend = (
-                    self.ensure_audio_backend()
-                    if (self.persistent_audio or self.session_backend is not None)
-                    else None
-                )
                 try:
                     stream_metrics = self.streaming_pipeline.execute_turn(
                         self.llm_args,
@@ -583,6 +607,8 @@ class VoiceAgentCoordinator:
                     )
                 except Exception as error:
                     print(f"[Streaming Error] Failed during turn execution: {error}")
+                    if active_session_backend is not None and active_session_backend.is_running():
+                        active_session_backend.clear_capture()
                     collector.set_metadata("stream_error", str(error))
                     collector.finish(include_transcripts=False)
                     return True
@@ -887,15 +913,16 @@ class VoiceAgentCoordinator:
                 f"Measured queue: {measured_queue:.1f} ms (Delta: {delta_err:.2f} ms)"
             )
 
-        # Half-duplex buffer flush: small pause to ensure audio devices settle
-        time.sleep(0.1)
+        # Legacy half-duplex buffer settle pause only needed when no persistent duplex capture runs
+        if active_session_backend is None or not active_session_backend.supports_capture():
+            time.sleep(0.1)
         return True
 
     def loop(self) -> None:
         """Run the interactive conversation until interrupted or exited, releasing audio on exit."""
         try:
             if self.persistent_audio and self.stream_tts:
-                self.ensure_audio_backend()
+                self.ensure_audio_backend(start=True)
             while True:
                 continue_loop = self.run_turn()
                 if not continue_loop:
@@ -1435,6 +1462,49 @@ def run_menu_self_tests() -> bool:
         assert spy.close_calls == 0 and not spy.closed, "Persistent session must not close between turns!"
     assert spy.start_calls == 3 and spy.stop_calls == 3 and spy.close_calls == 0
 
+    # Continuous running session keeps start_calls == 1 and stop_calls == 0 across turns
+    spy_cont = _SpyAudioBackend()
+    spy_cont.start()
+    for _turn in range(3):
+        with active_audio_session(spy_cont, keep_open=True):
+            assert spy_cont.is_running()
+        assert spy_cont.is_running()
+    assert spy_cont.start_calls == 1 and spy_cont.stop_calls == 0 and spy_cont.close_calls == 0
+
+    # Verify listen_and_endpoint reads directly from active shared AudioBackend without closing it
+    class _SpyCaptureBackend(_SpyAudioBackend):
+        def __init__(self, frames: list[np.ndarray]) -> None:
+            super().__init__()
+            self._frames = list(frames)
+            self._idx = 0
+
+        def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
+            if self._idx < len(self._frames):
+                f = self._frames[self._idx]
+                self._idx += 1
+                return f
+            return np.zeros(num_samples, dtype=np.float32)
+
+    cap_voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    cap_chunks = list(cap_voice.synthesize("Hello there."))
+    cap_pcm = np.concatenate([c.audio_float_array for c in cap_chunks])
+    from scipy.signal import resample_poly
+    cap_16k = resample_poly(cap_pcm, 320, 441).astype(np.float32)
+    cap_frames = [cap_16k[i : i + FRAME_SIZE] for i in range(0, len(cap_16k) - FRAME_SIZE, FRAME_SIZE)]
+    cap_frames.extend([np.zeros(FRAME_SIZE, dtype=np.float32) for _ in range(25)])
+    spy_cap = _SpyCaptureBackend(cap_frames)
+    spy_cap.start()
+    cap_vad = SileroVAD(DEFAULT_VAD_MODEL)
+    cap_res = listen_and_endpoint(
+        vad=cap_vad,
+        silence_threshold_ms=500.0,
+        listen_timeout_sec=3.0,
+        audio_backend=spy_cap,
+        keep_backend_open=True,
+    )
+    assert cap_res is not None and len(cap_res[0]) > 0
+    assert spy_cap.is_running() and spy_cap.start_calls == 1 and spy_cap.stop_calls == 0 and spy_cap.close_calls == 0
+
     coord_p = VoiceAgentCoordinator(persistent_audio=True, audio_backend=spy)
     assert coord_p.ensure_audio_backend() is spy
     coord_p.close()
@@ -1451,7 +1521,7 @@ def run_menu_self_tests() -> bool:
     coord_int = _InterruptCoordinator(persistent_audio=True, audio_backend=spy_interrupt)
     coord_int.loop()
     assert spy_interrupt.close_calls == 1 and spy_interrupt.closed, "Ctrl+C did not release session AudioBackend!"
-    print("  [Pass 9/9] Session-persistent AudioBackend lifecycle & Ctrl+C teardown verified.")
+    print("  [Pass 9/9] Session-persistent AudioBackend lifecycle & continuous capture routing verified.")
 
     print("=" * 72)
     print("  >>> ALL 9 STAGE 23.6 / 24.1 LAUNCHER & SESSION LIFECYCLE TESTS PASSED! <<<")

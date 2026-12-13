@@ -80,6 +80,10 @@ class AudioBackend(ABC):
     def is_running(self) -> bool:
         """Return True if the backend is actively running."""
 
+    def supports_capture(self) -> bool:
+        """Return True if `read_mic()` yields captured microphone frames."""
+        return True
+
     @abstractmethod
     def get_name(self) -> str:
         """Return human-readable backend name."""
@@ -350,6 +354,9 @@ class StandardSoundDeviceBackend(AudioBackend):
 
     def is_running(self) -> bool:
         return self._is_running
+
+    def supports_capture(self) -> bool:
+        return False
 
     def get_name(self) -> str:
         return "Standard SoundDevice (Cross-Platform Fallback)"
