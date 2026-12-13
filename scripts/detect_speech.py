@@ -370,6 +370,7 @@ def listen_and_endpoint(
     audio_backend: AudioBackend | None = None,
     keep_backend_open: bool = False,
     min_rms: float | None = None,
+    stop_event: Any | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
@@ -435,6 +436,8 @@ def listen_and_endpoint(
     try:
         listen_frame_count = 0
         while True:
+            if stop_event is not None and stop_event.is_set():
+                break
             try:
                 audio_chunk, _ = active_stream.read(FRAME_SIZE)
             except (EOFError, StopIteration):

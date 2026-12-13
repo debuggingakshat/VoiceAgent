@@ -6,12 +6,14 @@ Connects: Microphone -> Silero VAD -> Whisper STT -> Ollama Qwen -> Piper TTS ->
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
 import select
 import sys
+import threading
 import time
 from typing import Any, TextIO
 
@@ -191,8 +193,15 @@ class VoiceAgentCoordinator:
         audio_backend: AudioBackend | None = None,
         calibrate_ambient: bool = True,
         min_rms: float | None = None,
+        wake_word: str | None = None,
+        ptt: bool = False,
         verbose: bool = False,
     ) -> None:
+        norm_wake = normalize_wake_phrase(wake_word) if wake_word is not None else ""
+        if wake_word is not None and not norm_wake:
+            raise ValueError("wake_word must be a non-empty phrase.")
+        if norm_wake and ptt:
+            raise ValueError("Cannot combine wake_word and ptt activation modes.")
         self.silence_threshold_ms = silence_threshold_ms
         self.pre_roll_ms = pre_roll_ms
         self.max_history_turns = max_history_turns
@@ -222,6 +231,8 @@ class VoiceAgentCoordinator:
         self.min_rms = min_rms
         self.ambient_profile: AmbientNoiseProfile | None = None
         self._ambient_calibrated = min_rms is not None
+        self.wake_word: str | None = wake_word.strip() if wake_word is not None and norm_wake else None
+        self.ptt = ptt
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -308,6 +319,10 @@ class VoiceAgentCoordinator:
         mode_parts.append(
             "Software AEC (WebRTC AEC3 + miniaudio)" if using_webrtc else "Hardware AEC (Apple CoreAudio VPIO)"
         )
+        if self.wake_word:
+            mode_parts.append(f"Wake-Word Gate ('{self.wake_word}')")
+        elif self.ptt:
+            mode_parts.append("Push-to-Talk (Space/Enter)")
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
         print(f"\033[1;32mMode:\033[0m {mode_str}")
         print(
@@ -356,6 +371,62 @@ class VoiceAgentCoordinator:
         )
         return self.min_rms
 
+    def await_wake_word_or_command(
+        self,
+        *,
+        active_backend: AudioBackend | None = None,
+        min_rms: float | None = None,
+        listen_fn: Callable[..., tuple[np.ndarray, dict[str, Any]] | None] = listen_and_endpoint,
+        transcribe_fn: Callable[..., tuple[str, float, str]] = transcribe,
+    ) -> tuple[str, str | None, np.ndarray, dict[str, Any], float, str] | None:
+        """Listen idly until `self.wake_word` is spoken (alone or with an inline command)."""
+        assert self.wake_word is not None
+        deadline = time.perf_counter() + max(1.0, float(self.listen_timeout_sec))
+        print(
+            f"\n\033[1;35m🔒 [Wake Word] Listening for \"{self.wake_word}\"...\033[0m "
+            f"\033[2m(timeout: {self.listen_timeout_sec:.0f}s)\033[0m"
+        )
+        while True:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0.25:
+                return None
+            wake_listen = listen_fn(
+                vad=self.vad,
+                output_path=None,
+                threshold=0.5,
+                silence_threshold_ms=min(self.silence_threshold_ms, 400.0),
+                pre_roll_ms=self.pre_roll_ms,
+                listen_timeout_sec=remaining,
+                streaming_stt=None,
+                turn_predictor=None,
+                verbose=self.verbose,
+                audio_backend=active_backend,
+                keep_backend_open=active_backend is not None,
+                min_rms=min_rms,
+            )
+            if wake_listen is None:
+                return None
+
+            wake_audio, wake_meta = wake_listen
+            text, stt_ms, stt_engine = transcribe_fn(wake_audio)
+            matched, trailing = parse_wake_word_utterance(text, self.wake_word)
+            if not matched:
+                if self.verbose and text:
+                    print(f"[Wake Word] Ignored non-wake speech: {text!r}")
+                continue
+
+            if trailing:
+                print(
+                    f"\033[1;92m🔓 [Wake Word] Detected \"{self.wake_word}\"\033[0m "
+                    f"\033[2m-> inline query: \"{trailing}\"\033[0m"
+                )
+                return ("INLINE", trailing, wake_audio, wake_meta, stt_ms, stt_engine)
+
+            print(
+                f"\033[1;92m🔓 [Wake Word] Detected \"{self.wake_word}\"! Listening for your question...\033[0m"
+            )
+            return ("TRIGGERED", None, wake_audio, wake_meta, 0.0, stt_engine)
+
     def close(self) -> None:
         """Idempotently stop and release the session-persistent AudioBackend without stale locks."""
         if self.session_backend is not None:
@@ -398,22 +469,84 @@ class VoiceAgentCoordinator:
 
         initial_frames = list(self.carryover_audio_frames) if self.carryover_audio_frames else None
         self.carryover_audio_frames.clear()
+        turn_audio_out = Path(f"recordings/processed/turn_{self.turn_counter}_user.wav")
+        inline_wake_transcript: tuple[str, float, str] | None = None
 
-        endpoint_result = listen_and_endpoint(
-            vad=self.vad,
-            output_path=Path(f"recordings/processed/turn_{self.turn_counter}_user.wav"),
-            threshold=0.5,
-            silence_threshold_ms=self.silence_threshold_ms,
-            pre_roll_ms=self.pre_roll_ms,
-            listen_timeout_sec=self.listen_timeout_sec,
-            streaming_stt=self.streaming_stt if self.stream_stt else None,
-            turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
-            verbose=self.verbose,
-            initial_speech_frames=initial_frames,
-            audio_backend=active_session_backend,
-            keep_backend_open=active_session_backend is not None,
-            min_rms=active_min_rms,
-        )
+        if initial_frames is None and self.ptt:
+            if not wait_for_ptt_trigger():
+                print("\n[Push-to-Talk] Session exited cleanly.")
+                return False
+            if active_session_backend is not None and active_session_backend.is_running():
+                active_session_backend.clear_capture()
+            ptt_stop_event = threading.Event()
+            with _ptt_stop_watcher(ptt_stop_event):
+                endpoint_result = listen_and_endpoint(
+                    vad=self.vad,
+                    output_path=turn_audio_out,
+                    threshold=0.5,
+                    silence_threshold_ms=self.silence_threshold_ms,
+                    pre_roll_ms=self.pre_roll_ms,
+                    listen_timeout_sec=self.listen_timeout_sec,
+                    streaming_stt=self.streaming_stt if self.stream_stt else None,
+                    turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
+                    verbose=self.verbose,
+                    audio_backend=active_session_backend,
+                    keep_backend_open=active_session_backend is not None,
+                    min_rms=active_min_rms,
+                    stop_event=ptt_stop_event,
+                )
+            if endpoint_result is None:
+                print("\n[Push-to-Talk] No speech captured; ready for next Space/Enter trigger.")
+                return True
+        elif initial_frames is None and self.wake_word is not None:
+            wake_res = self.await_wake_word_or_command(
+                active_backend=active_session_backend,
+                min_rms=active_min_rms,
+            )
+            if wake_res is None:
+                print(
+                    f"\n[State: IDLE] Wake word \"{self.wake_word}\" not heard within "
+                    f"{self.listen_timeout_sec:.0f} seconds. Exiting cleanly."
+                )
+                return False
+            wake_kind, wake_cmd, wake_audio, wake_meta, wake_stt_ms, wake_stt_engine = wake_res
+            if wake_kind == "INLINE" and wake_cmd is not None:
+                endpoint_result = (wake_audio, wake_meta)
+                inline_wake_transcript = (wake_cmd, wake_stt_ms, f"{wake_stt_engine} (wake-word inline)")
+            else:
+                endpoint_result = listen_and_endpoint(
+                    vad=self.vad,
+                    output_path=turn_audio_out,
+                    threshold=0.5,
+                    silence_threshold_ms=self.silence_threshold_ms,
+                    pre_roll_ms=self.pre_roll_ms,
+                    listen_timeout_sec=self.listen_timeout_sec,
+                    streaming_stt=self.streaming_stt if self.stream_stt else None,
+                    turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
+                    verbose=self.verbose,
+                    audio_backend=active_session_backend,
+                    keep_backend_open=active_session_backend is not None,
+                    min_rms=active_min_rms,
+                )
+                if endpoint_result is None:
+                    print("\n[Wake Word] No follow-up command captured; returning to wake listening.")
+                    return True
+        else:
+            endpoint_result = listen_and_endpoint(
+                vad=self.vad,
+                output_path=turn_audio_out,
+                threshold=0.5,
+                silence_threshold_ms=self.silence_threshold_ms,
+                pre_roll_ms=self.pre_roll_ms,
+                listen_timeout_sec=self.listen_timeout_sec,
+                streaming_stt=self.streaming_stt if self.stream_stt else None,
+                turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
+                verbose=self.verbose,
+                initial_speech_frames=initial_frames,
+                audio_backend=active_session_backend,
+                keep_backend_open=active_session_backend is not None,
+                min_rms=active_min_rms,
+            )
 
         if endpoint_result is None:
             print(f"\n[State: IDLE] No speech detected within {self.listen_timeout_sec:.0f} seconds. Exiting cleanly.")
@@ -439,7 +572,9 @@ class VoiceAgentCoordinator:
         t_stt_start = time.perf_counter()
         collector.record_event(EventName.STT_START, t_stt_start)
 
-        if self.stream_stt and vad_metrics.get("stream_text") is not None:
+        if inline_wake_transcript is not None:
+            transcript, stt_latency_ms, stt_engine = inline_wake_transcript
+        elif self.stream_stt and vad_metrics.get("stream_text") is not None:
             transcript = str(vad_metrics["stream_text"])
             stt_latency_ms = float(vad_metrics.get("stream_stt_lat_ms") or 0.0)
             stt_engine = "whisper-streaming (overlapped)"
@@ -1034,6 +1169,8 @@ def read_posix_menu_key(
         return "CTRL_C"
     if ch in (b"\r", b"\n"):
         return "ENTER"
+    if ch == b" ":
+        return "SPACE"
     if ch in (b"k", b"K", b"w", b"W"):
         return "UP"
     if ch in (b"j", b"J", b"s", b"S", b"\t"):
@@ -1080,6 +1217,138 @@ def _can_use_posix_raw_menu(input_stream: TextIO, output_stream: TextIO) -> bool
         return False
 
 
+@contextmanager
+def _posix_raw_cbreak(
+    input_stream: TextIO,
+    *,
+    hide_cursor: bool = False,
+    output_stream: TextIO | None = None,
+) -> Generator[int, None, None]:
+    """Enter raw POSIX cbreak mode (passing Ctrl+C as 0x03) and restore termios in finally."""
+    import termios
+    import tty
+
+    fd = input_stream.fileno()
+    old_attrs = termios.tcgetattr(fd)
+    if hide_cursor and output_stream is not None:
+        output_stream.write("\033[?25l")
+        output_stream.flush()
+    try:
+        tty.setcbreak(fd, termios.TCSADRAIN)
+        cbreak_attrs = termios.tcgetattr(fd)
+        cbreak_attrs[3] = int(cbreak_attrs[3]) & ~(termios.ISIG | termios.IEXTEN)
+        termios.tcsetattr(fd, termios.TCSADRAIN, cbreak_attrs)
+        yield fd
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        if hide_cursor and output_stream is not None:
+            output_stream.write("\033[?25h\n")
+            output_stream.flush()
+
+
+def normalize_wake_phrase(phrase: str) -> str:
+    """Normalize a wake phrase into lowercase single-spaced words."""
+    return " ".join(re.sub(r"[^\w\s]", " ", phrase.lower()).split())
+
+
+def parse_wake_word_utterance(transcript: str, wake_word: str) -> tuple[bool, str]:
+    """Match `wake_word` at word boundaries and return `(matched, trailing_command)`."""
+    wake_tokens = normalize_wake_phrase(wake_word).split()
+    if not wake_tokens:
+        return True, transcript.strip()
+    if not transcript.strip():
+        return False, ""
+
+    pattern = r"\b" + r"[\s,.:;!?-]+".join(re.escape(tok) for tok in wake_tokens) + r"\b"
+    match = re.search(pattern, transcript, flags=re.IGNORECASE)
+    if match is None:
+        return False, ""
+    trailing = transcript[match.end() :].lstrip(" \t\n,.:;!?-").strip()
+    return True, trailing
+
+
+def wait_for_ptt_trigger(
+    *,
+    input_stream: TextIO | None = None,
+    output_stream: TextIO | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] = print,
+) -> bool:
+    """Block until user triggers Push-to-Talk (Space/Enter) or quits (q/Esc/EOF)."""
+    in_s = input_stream if input_stream is not None else sys.stdin
+    out_s = output_stream if output_stream is not None else sys.stdout
+
+    if input_fn is None and _can_use_posix_raw_menu(in_s, out_s):
+        output_fn("\033[1;36m🎙️ [Push-to-Talk] Press Space or Enter to speak (q/Esc to quit)...\033[0m")
+        with _posix_raw_cbreak(in_s) as fd:
+            while True:
+                key = read_posix_menu_key(
+                    lambda: os.read(fd, 1),
+                    lambda timeout_sec: bool(select.select([fd], [], [], timeout_sec)[0]),
+                )
+                if key in ("SPACE", "ENTER"):
+                    return True
+                if key in ("QUIT", "ESC", "EOF"):
+                    return False
+                if key == "CTRL_C":
+                    raise KeyboardInterrupt
+
+    reader = input_fn if input_fn is not None else input
+    while True:
+        try:
+            raw = reader("🎙️ [Push-to-Talk] Press Enter (or Space+Enter) to speak, 'q' to quit: ")
+        except EOFError:
+            return False
+        cleaned = raw.strip().lower()
+        if cleaned in ("q", "quit", "exit"):
+            return False
+        if cleaned == "" or raw == " ":
+            return True
+        output_fn("Press Enter (or Space) to start recording, or 'q' to quit.")
+
+
+@contextmanager
+def _ptt_stop_watcher(
+    stop_event: threading.Event,
+    *,
+    input_stream: TextIO | None = None,
+    output_stream: TextIO | None = None,
+) -> Generator[None, None, None]:
+    """Allow a second Space/Enter press on TTYs to conclude a Push-to-Talk turn early."""
+    in_s = input_stream if input_stream is not None else sys.stdin
+    out_s = output_stream if output_stream is not None else sys.stdout
+    if not _can_use_posix_raw_menu(in_s, out_s):
+        yield
+        return
+
+    done = threading.Event()
+
+    def _watch() -> None:
+        try:
+            with _posix_raw_cbreak(in_s) as fd:
+                while not done.is_set() and not stop_event.is_set():
+                    ready, _, _ = select.select([fd], [], [], 0.05)
+                    if not ready or done.is_set():
+                        continue
+                    key = read_posix_menu_key(
+                        lambda: os.read(fd, 1),
+                        lambda timeout_sec: bool(select.select([fd], [], [], timeout_sec)[0]),
+                    )
+                    if key in ("SPACE", "ENTER", "QUIT", "ESC", "EOF", "CTRL_C"):
+                        stop_event.set()
+                        break
+        except Exception:
+            pass
+
+    watcher = threading.Thread(target=_watch, daemon=True, name="PTT-StopWatcher")
+    watcher.start()
+    try:
+        yield
+    finally:
+        done.set()
+        watcher.join(timeout=0.5)
+
+
 def _interactive_arrow_select_posix(
     items: list[tuple[str, str]],
     title: str,
@@ -1087,23 +1356,11 @@ def _interactive_arrow_select_posix(
     output_stream: TextIO,
 ) -> str:
     """Run raw cbreak arrow-key selector, always restoring termios state & cursor in finally."""
-    import termios
-    import tty
-
-    fd = input_stream.fileno()
-    old_attrs = termios.tcgetattr(fd)
     active_idx = 0
     lines = render_menu_lines(items, active_idx, title=title, ansi_highlight=True)
 
-    output_stream.write("\033[?25l" + "\n".join(lines) + "\n")
+    output_stream.write("\n".join(lines) + "\n")
     output_stream.flush()
-
-    def _read_byte() -> bytes:
-        return os.read(fd, 1)
-
-    def _has_pending(timeout_sec: float) -> bool:
-        ready, _, _ = select.select([fd], [], [], timeout_sec)
-        return bool(ready)
 
     def _redraw() -> None:
         nonlocal lines
@@ -1115,34 +1372,33 @@ def _interactive_arrow_select_posix(
         output_stream.flush()
 
     try:
-        tty.setcbreak(fd, termios.TCSADRAIN)
-        # Disable ISIG/IEXTEN locally so Ctrl+C arrives deterministically as 0x03 on all PTYs
-        cbreak_attrs = termios.tcgetattr(fd)
-        cbreak_attrs[3] = int(cbreak_attrs[3]) & ~(termios.ISIG | termios.IEXTEN)
-        termios.tcsetattr(fd, termios.TCSADRAIN, cbreak_attrs)
-        while True:
-            key = read_posix_menu_key(_read_byte, _has_pending)
-            if key == "UP":
-                active_idx = (active_idx - 1) % len(items)
-                _redraw()
-            elif key == "DOWN":
-                active_idx = (active_idx + 1) % len(items)
-                _redraw()
-            elif key.startswith("DIGIT:"):
-                digit_idx = int(key.split(":", 1)[1])
-                if 0 <= digit_idx < len(items):
-                    active_idx = digit_idx
+        with _posix_raw_cbreak(input_stream, hide_cursor=True, output_stream=output_stream) as fd:
+            def _read_byte() -> bytes:
+                return os.read(fd, 1)
+
+            def _has_pending(timeout_sec: float) -> bool:
+                ready, _, _ = select.select([fd], [], [], timeout_sec)
+                return bool(ready)
+
+            while True:
+                key = read_posix_menu_key(_read_byte, _has_pending)
+                if key == "UP":
+                    active_idx = (active_idx - 1) % len(items)
                     _redraw()
-            elif key == "ENTER":
-                return items[active_idx][1]
-            elif key in ("CTRL_C", "EOF", "QUIT", "ESC"):
-                return LAUNCHER_ACTION_QUIT
+                elif key == "DOWN":
+                    active_idx = (active_idx + 1) % len(items)
+                    _redraw()
+                elif key.startswith("DIGIT:"):
+                    digit_idx = int(key.split(":", 1)[1])
+                    if 0 <= digit_idx < len(items):
+                        active_idx = digit_idx
+                        _redraw()
+                elif key == "ENTER":
+                    return items[active_idx][1]
+                elif key in ("CTRL_C", "EOF", "QUIT", "ESC"):
+                    return LAUNCHER_ACTION_QUIT
     except KeyboardInterrupt:
         return LAUNCHER_ACTION_QUIT
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-        output_stream.write("\033[?25h\n")
-        output_stream.flush()
 
 
 def _fallback_numeric_menu(
@@ -1228,6 +1484,8 @@ def _create_coordinator_from_args(args: argparse.Namespace) -> VoiceAgentCoordin
         persistent_audio=getattr(args, "persistent_audio", True),
         calibrate_ambient=getattr(args, "ambient_calibration", True),
         min_rms=getattr(args, "min_rms", None),
+        wake_word=getattr(args, "wake_word", None),
+        ptt=getattr(args, "ptt", False),
         verbose=args.verbose,
     )
 
@@ -1290,7 +1548,7 @@ def run_menu_self_tests() -> bool:
     ]
     init_render = render_menu_lines(init_items, active_index=0, ansi_highlight=True)
     assert "Live Voice Agent" in init_render[3] and "❯ 1." in init_render[3]
-    print("  [Pass 1/9] Startup menu highlights Live Voice Agent first.")
+    print("  [Pass 1/11] Startup menu highlights Live Voice Agent first.")
 
     # Test 2: Non-TTY fallback rejects blind empty Enter and honors explicit choices
     fallback_inputs = iter(["", "9", "abc", "2"])
@@ -1305,7 +1563,7 @@ def run_menu_self_tests() -> bool:
         input_fn=lambda _p: "q",
         output_fn=lambda _s: None,
     ) == LAUNCHER_ACTION_QUIT
-    print("  [Pass 2/9] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
+    print("  [Pass 2/11] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
 
     # Test 3: Real POSIX PTY termios arrow-key escape sequences & state restoration
     def _run_pty_sequence(seq: bytes) -> tuple[str, str, Any, Any]:
@@ -1377,7 +1635,7 @@ def run_menu_self_tests() -> bool:
 
     sel_ctrlc, _out4, b_ctrlc, a_ctrlc = _run_pty_sequence(b"\x03")
     assert sel_ctrlc == LAUNCHER_ACTION_QUIT and (b_ctrlc[3] & lflag_mask) == (a_ctrlc[3] & lflag_mask)
-    print("  [Pass 3/9] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
+    print("  [Pass 3/11] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
 
     # Test 4: Launcher loop transitions (Transcription -> 'Transcribe Another Audio File' -> Quit)
     seen_labels: list[list[str]] = []
@@ -1405,7 +1663,7 @@ def run_menu_self_tests() -> bool:
     assert seen_labels[0][1] == "Audio File Transcription"
     assert seen_labels[1][1] == "Transcribe Another Audio File"
     assert seen_labels[2][1] == "Transcribe Another Audio File"
-    print("  [Pass 4/9] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
+    print("  [Pass 4/11] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
 
     # Test 5: Direct `run_agent.py --transcribe PATH` bypass CLI verification
     with tempfile.TemporaryDirectory(prefix="stage23_6_cli_") as td:
@@ -1427,7 +1685,7 @@ def run_menu_self_tests() -> bool:
         assert proc.returncode == 0, f"run_agent.py --transcribe failed:\n{proc.stderr}\n{proc.stdout}"
         assert "file transcription" in proc.stdout.lower(), f"Missing transcript:\n{proc.stdout}"
         assert "VoiceAgent Launcher" not in proc.stdout
-    print("  [Pass 5/9] `run_agent.py --transcribe PATH` bypass verified.")
+    print("  [Pass 5/11] `run_agent.py --transcribe PATH` bypass verified.")
 
     # Test 6: Conflict check for --live + --transcribe
     bad_proc = subprocess.run(
@@ -1438,7 +1696,7 @@ def run_menu_self_tests() -> bool:
         timeout=15,
     )
     assert bad_proc.returncode != 0
-    print("  [Pass 6/9] Conflicting `--live --transcribe` cleanly rejected.")
+    print("  [Pass 6/11] Conflicting `--live --transcribe` cleanly rejected.")
 
     # Test 7: Startup Ollama [4/4] pre-warm fails soft without crashing Coordinator initialization
     coord_soft = VoiceAgentCoordinator(
@@ -1446,13 +1704,13 @@ def run_menu_self_tests() -> bool:
         warm_llm=True,
     )
     assert coord_soft is not None
-    print("  [Pass 7/9] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
+    print("  [Pass 7/11] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
 
     # Test 8: Interruption markers are stripped cleanly before LLM history and Piper TTS
     assert strip_interruption_markers("I'll start dancing with— [interrupted]") == "I'll start dancing with"
     assert strip_interruption_markers("[interrupted before speaking]") == ""
     assert sanitize_text_for_tts("I can't explain that— [interrupted]") == "I can't explain that"
-    print("  [Pass 8/9] Interruption tag sanitization for LLM history & TTS verified.")
+    print("  [Pass 8/11] Interruption tag sanitization for LLM history & TTS verified.")
 
     # Test 9: Stage 24.1 Session-persistent AudioBackend lifecycle across turns & Ctrl+C teardown
     class _SpyAudioBackend(AudioBackend):
@@ -1517,12 +1775,15 @@ def run_menu_self_tests() -> bool:
 
     # Verify listen_and_endpoint reads directly from active shared AudioBackend without closing it
     class _SpyCaptureBackend(_SpyAudioBackend):
-        def __init__(self, frames: list[np.ndarray]) -> None:
+        def __init__(self, frames: list[np.ndarray], frame_delay: float = 0.0) -> None:
             super().__init__()
             self._frames = list(frames)
             self._idx = 0
+            self._frame_delay = frame_delay
 
         def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
+            if self._frame_delay > 0.0:
+                time.sleep(self._frame_delay)
             if self._idx < len(self._frames):
                 f = self._frames[self._idx]
                 self._idx += 1
@@ -1566,10 +1827,95 @@ def run_menu_self_tests() -> bool:
     coord_int.loop()
     assert coord_int.ambient_profile is not None and coord_int.min_rms is not None
     assert spy_interrupt.close_calls == 1 and spy_interrupt.closed, "Ctrl+C did not release session AudioBackend!"
-    print("  [Pass 9/9] Session-persistent AudioBackend lifecycle & continuous capture routing verified.")
+    print("  [Pass 9/11] Session-persistent AudioBackend lifecycle & continuous capture routing verified.")
+
+    # Test 10: Stage 24.4 Wake-Word Phrase Matching, Inline Extraction & Idle Dispatch
+    assert parse_wake_word_utterance("Hey, agent!", "hey agent") == (True, "")
+    assert parse_wake_word_utterance("Hey agent, tell me a joke.", "hey agent") == (True, "tell me a joke.")
+    assert parse_wake_word_utterance("The secret agent arrived.", "hey agent") == (False, "")
+
+    coord_ww = VoiceAgentCoordinator(wake_word="hey assistant", stream_stt=False)
+    mock_transcripts = iter([
+        ("talking about the weather", 12.0, "mock-stt"),
+        ("Hey assistant, what time is it?", 15.0, "mock-stt"),
+        ("hey assistant", 11.0, "mock-stt"),
+    ])
+    mock_wav = np.ones(FRAME_SIZE * 4, dtype=np.float32) * 0.05
+    ww_inline = coord_ww.await_wake_word_or_command(
+        listen_fn=lambda **_kw: (mock_wav, {"audio_duration_sec": 0.128, "endpoint_delay_ms": 0.0}),
+        transcribe_fn=lambda _audio: next(mock_transcripts),
+    )
+    assert ww_inline is not None and ww_inline[0] == "INLINE" and ww_inline[1] == "what time is it?"
+    ww_trig = coord_ww.await_wake_word_or_command(
+        listen_fn=lambda **_kw: (mock_wav, {"audio_duration_sec": 0.128, "endpoint_delay_ms": 0.0}),
+        transcribe_fn=lambda _audio: next(mock_transcripts),
+    )
+    assert ww_trig is not None and ww_trig[0] == "TRIGGERED" and ww_trig[1] is None
+
+    bad_mode_proc = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "--wake-word", "hey agent", "--ptt"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert bad_mode_proc.returncode != 0
+    print("  [Pass 10/11] Wake-word detection, inline command extraction & --ptt conflict guard verified.")
+
+    # Test 11: Stage 24.4 Push-to-Talk Space/Enter Trigger (Fallback & Real PTY) + stop_event
+    fb_ptt = iter(["invalid", " ", "", "q"])
+    assert wait_for_ptt_trigger(input_fn=lambda _p: next(fb_ptt), output_fn=lambda _s: None) is True
+    assert wait_for_ptt_trigger(input_fn=lambda _p: next(fb_ptt), output_fn=lambda _s: None) is True
+    assert wait_for_ptt_trigger(input_fn=lambda _p: next(fb_ptt), output_fn=lambda _s: None) is False
+
+    def _run_pty_ptt(seq: bytes) -> bool:
+        m_fd, s_fd = pty.openpty()
+        orig_a = termios.tcgetattr(s_fd)
+        s_in = os.fdopen(s_fd, "r", buffering=1, closefd=False)
+        s_out = os.fdopen(s_fd, "w", buffering=1, closefd=False)
+
+        def _send() -> None:
+            try:
+                os.write(m_fd, seq)
+            except OSError:
+                pass
+
+        t_send = threading.Timer(0.03, _send)
+        t_send.start()
+        try:
+            res = wait_for_ptt_trigger(input_stream=s_in, output_stream=s_out, output_fn=lambda _s: None)
+            restored_a = termios.tcgetattr(s_fd)
+            assert (orig_a[3] & lflag_mask) == (restored_a[3] & lflag_mask), "PTT did not restore termios state!"
+            return res
+        finally:
+            t_send.cancel()
+            s_in.close()
+            s_out.close()
+            os.close(m_fd)
+            os.close(s_fd)
+
+    assert _run_pty_ptt(b" ") is True
+    assert _run_pty_ptt(b"\r") is True
+    assert _run_pty_ptt(b"q") is False
+
+    ptt_stop_evt = threading.Event()
+    ptt_frames = list(cap_frames[:12])
+    ptt_spy = _SpyCaptureBackend(ptt_frames, frame_delay=0.01)
+    ptt_spy.start()
+    threading.Timer(0.18, ptt_stop_evt.set).start()
+    ptt_cap = listen_and_endpoint(
+        vad=cap_vad,
+        silence_threshold_ms=2000.0,
+        listen_timeout_sec=3.0,
+        audio_backend=ptt_spy,
+        keep_backend_open=True,
+        stop_event=ptt_stop_evt,
+    )
+    assert ptt_cap is not None and 0 < len(ptt_cap[0]) < 35 * FRAME_SIZE
+    print("  [Pass 11/11] Push-to-Talk Space/Enter triggers, PTY termios restoration & early stop verified.")
 
     print("=" * 72)
-    print("  >>> ALL 9 STAGE 23.6 / 24.1 LAUNCHER & SESSION LIFECYCLE TESTS PASSED! <<<")
+    print("  >>> ALL 11 STAGE 23.6 / 24 LAUNCHER & ACTIVATION TESTS PASSED! <<<")
     print("=" * 72)
     return True
 
@@ -1722,6 +2068,18 @@ def main() -> None:
         help="explicit minimum RMS speech gate (skips startup calibration when specified)",
     )
     parser.add_argument(
+        "--wake-word",
+        type=str,
+        default=None,
+        help="optional wake phrase (e.g. 'hey agent') gating idle listening before LLM turns",
+    )
+    parser.add_argument(
+        "--ptt",
+        action="store_true",
+        default=False,
+        help="enable Push-to-Talk mode activated via Space or Enter instead of continuous idle listening",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -1767,6 +2125,10 @@ def main() -> None:
 
     if args.live and args.transcribe is not None:
         parser.error("Cannot combine --live and --transcribe.")
+    if args.wake_word is not None and not normalize_wake_phrase(args.wake_word):
+        parser.error("--wake-word must be a non-empty phrase.")
+    if args.wake_word is not None and args.ptt:
+        parser.error("Cannot combine --wake-word and --ptt.")
 
     def _run_live() -> None:
         agent = _create_coordinator_from_args(args)
