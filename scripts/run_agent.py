@@ -32,10 +32,13 @@ from chat_with_ollama import (
     warm_ollama_model,
 )
 from detect_speech import (
+    DEFAULT_CALIBRATION_MS,
     DEFAULT_VAD_MODEL,
     FRAME_SIZE,
     SAMPLE_RATE,
+    AmbientNoiseProfile,
     SileroVAD,
+    calibrate_ambient_noise,
     listen_and_endpoint,
 )
 from latency_logger import EventName, LatencyLogger
@@ -186,6 +189,8 @@ class VoiceAgentCoordinator:
         warm_llm: bool = False,
         persistent_audio: bool = False,
         audio_backend: AudioBackend | None = None,
+        calibrate_ambient: bool = True,
+        min_rms: float | None = None,
         verbose: bool = False,
     ) -> None:
         self.silence_threshold_ms = silence_threshold_ms
@@ -213,6 +218,10 @@ class VoiceAgentCoordinator:
         self.force_webrtc = force_webrtc
         self.persistent_audio = persistent_audio
         self.session_backend: AudioBackend | None = audio_backend
+        self.calibrate_ambient = calibrate_ambient
+        self.min_rms = min_rms
+        self.ambient_profile: AmbientNoiseProfile | None = None
+        self._ambient_calibrated = min_rms is not None
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -323,6 +332,30 @@ class VoiceAgentCoordinator:
             self.session_backend.clear_capture()
         return self.session_backend
 
+    def ensure_ambient_calibration(
+        self, *, active_backend: AudioBackend | None = None
+    ) -> float | None:
+        """Measure a ~300 ms room baseline once at session start and derive adaptive min RMS gate."""
+        if self.min_rms is not None:
+            return self.min_rms
+        if not self.calibrate_ambient or self._ambient_calibrated:
+            return self.min_rms
+
+        self._ambient_calibrated = True
+        print("\033[2mCalibrating ambient room noise (~300 ms)...\033[0m", end=" ", flush=True)
+        profile = calibrate_ambient_noise(
+            duration_ms=DEFAULT_CALIBRATION_MS,
+            audio_backend=active_backend,
+            keep_backend_open=active_backend is not None,
+        )
+        self.ambient_profile = profile
+        self.min_rms = profile.min_rms
+        print(
+            f"\033[2mready (median={profile.median_rms:.4f}, peak={profile.peak_rms:.4f} -> "
+            f"gate={profile.min_rms:.4f} RMS)\033[0m"
+        )
+        return self.min_rms
+
     def close(self) -> None:
         """Idempotently stop and release the session-persistent AudioBackend without stale locks."""
         if self.session_backend is not None:
@@ -355,6 +388,7 @@ class VoiceAgentCoordinator:
             if (self.persistent_audio and self.stream_tts) or self.session_backend is not None
             else None
         )
+        active_min_rms = self.ensure_ambient_calibration(active_backend=active_session_backend)
 
         # ----------------------------------------------------
         # STATE 1: LISTENING & ENDPOINTING (VAD)
@@ -378,6 +412,7 @@ class VoiceAgentCoordinator:
             initial_speech_frames=initial_frames,
             audio_backend=active_session_backend,
             keep_backend_open=active_session_backend is not None,
+            min_rms=active_min_rms,
         )
 
         if endpoint_result is None:
@@ -394,6 +429,9 @@ class VoiceAgentCoordinator:
         collector.record_event(EventName.ENDPOINT_DECISION, vad_metrics.get("t_decision"))
         collector.set_metadata("audio_duration_sec", audio_dur_sec)
         collector.set_metadata("speech_frames", vad_metrics.get("speech_frames"))
+        if active_min_rms is not None:
+            collector.set_metadata("energy_floor_rms", active_min_rms)
+            collector.set_metadata("energy_gated_frames", vad_metrics.get("energy_gated_frames", 0))
 
         # ----------------------------------------------------
         # STATE 2: TRANSCRIBING (Whisper STT)
@@ -921,8 +959,12 @@ class VoiceAgentCoordinator:
     def loop(self) -> None:
         """Run the interactive conversation until interrupted or exited, releasing audio on exit."""
         try:
-            if self.persistent_audio and self.stream_tts:
+            backend = (
                 self.ensure_audio_backend(start=True)
+                if (self.persistent_audio and self.stream_tts) or self.session_backend is not None
+                else None
+            )
+            self.ensure_ambient_calibration(active_backend=backend)
             while True:
                 continue_loop = self.run_turn()
                 if not continue_loop:
@@ -1184,6 +1226,8 @@ def _create_coordinator_from_args(args: argparse.Namespace) -> VoiceAgentCoordin
         force_webrtc=args.force_webrtc,
         warm_llm=not getattr(args, "no_warm_llm", False),
         persistent_audio=getattr(args, "persistent_audio", True),
+        calibrate_ambient=getattr(args, "ambient_calibration", True),
+        min_rms=getattr(args, "min_rms", None),
         verbose=args.verbose,
     )
 
@@ -1520,6 +1564,7 @@ def run_menu_self_tests() -> bool:
     spy_interrupt = _SpyAudioBackend()
     coord_int = _InterruptCoordinator(persistent_audio=True, audio_backend=spy_interrupt)
     coord_int.loop()
+    assert coord_int.ambient_profile is not None and coord_int.min_rms is not None
     assert spy_interrupt.close_calls == 1 and spy_interrupt.closed, "Ctrl+C did not release session AudioBackend!"
     print("  [Pass 9/9] Session-persistent AudioBackend lifecycle & continuous capture routing verified.")
 
@@ -1663,6 +1708,18 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="keep a single initialized AudioBackend session open across turns (default: True)",
+    )
+    parser.add_argument(
+        "--ambient-calibration",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="calibrate ~300 ms ambient room noise at startup for adaptive RMS gating (default: True)",
+    )
+    parser.add_argument(
+        "--min-rms",
+        type=float,
+        default=None,
+        help="explicit minimum RMS speech gate (skips startup calibration when specified)",
     )
     parser.add_argument(
         "-v",

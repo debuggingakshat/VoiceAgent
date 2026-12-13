@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from dataclasses import dataclass
+import math
 from pathlib import Path
 import sys
 import time
@@ -27,6 +29,45 @@ DEFAULT_VAD_MODEL = Path("models/vad/silero_vad.onnx")
 SAMPLE_RATE = 16_000
 FRAME_SIZE = 512  # 32 ms at 16 kHz
 CONTEXT_SIZE = 64  # Silero VAD v5 context prepending
+DEFAULT_CALIBRATION_MS = 300.0
+DEFAULT_MIN_ENERGY_FLOOR = 0.002
+DEFAULT_MAX_ENERGY_FLOOR = 0.030
+
+
+@dataclass(frozen=True)
+class AmbientNoiseProfile:
+    """Measured startup room noise baseline and derived adaptive RMS gate."""
+
+    median_rms: float
+    peak_rms: float
+    min_rms: float
+    frames_measured: int
+    duration_ms: float
+
+
+def compute_frame_rms(frame: np.ndarray) -> float:
+    """Compute root-mean-square amplitude of an audio frame."""
+    flat = np.asarray(frame, dtype=np.float32).ravel()
+    if flat.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(flat))))
+
+
+def derive_energy_floor(
+    median_rms: float,
+    peak_rms: float,
+    min_floor_rms: float = DEFAULT_MIN_ENERGY_FLOOR,
+    max_floor_rms: float = DEFAULT_MAX_ENERGY_FLOOR,
+) -> float:
+    """Derive adaptive minimum RMS speech gate from room baseline median and peak RMS."""
+    med = max(0.0, float(median_rms))
+    peak = max(med, float(peak_rms))
+    # Cap isolated startup click/knock outliers (>5x median) from skewing quiet rooms
+    outlier_limit = max(med * 5.0, 0.015)
+    capped_peak = min(peak, outlier_limit) if peak > outlier_limit else peak
+    baseline = max(med * 1.6, capped_peak * 1.15)
+    margin = 0.001 if baseline > 0.0 else 0.0
+    return float(min(max_floor_rms, max(min_floor_rms, baseline + margin)))
 
 
 class SileroVAD:
@@ -207,6 +248,110 @@ class _BackendCaptureStream:
         return samples.reshape(-1, 1), False
 
 
+def _open_capture_stream(
+    *,
+    input_device: str | int | None = None,
+    audio_stream: Any | None = None,
+    audio_backend: AudioBackend | None = None,
+    keep_backend_open: bool = False,
+) -> tuple[Any, str, bool, bool]:
+    """Open capture stream with priority: mock stream -> shared AudioBackend -> sd.InputStream."""
+    use_backend_capture = (
+        audio_stream is None
+        and audio_backend is not None
+        and audio_backend.supports_capture()
+    )
+    if audio_stream is not None:
+        active_stream: Any = audio_stream
+        active_stream.__enter__()
+        return active_stream, "SimulatedAudioStream", True, False
+    if use_backend_capture and audio_backend is not None:
+        backend_stream = _BackendCaptureStream(audio_backend, keep_open=keep_backend_open)
+        backend_stream.__enter__()
+        return backend_stream, audio_backend.get_name(), True, True
+
+    device_idx, device_name = resolve_audio_device(input_device, kind="input")
+    sd_stream = sd.InputStream(
+        device=device_idx,
+        samplerate=SAMPLE_RATE,
+        channels=1,
+        dtype="float32",
+        blocksize=FRAME_SIZE,
+    )
+    sd_stream.start()
+    return sd_stream, device_name, False, False
+
+
+def _close_capture_stream(active_stream: Any, *, is_context_stream: bool) -> None:
+    """Cleanly stop/close a capture stream without propagating teardown errors."""
+    try:
+        if is_context_stream:
+            active_stream.__exit__(None, None, None)
+        else:
+            if hasattr(active_stream, "stop"):
+                active_stream.stop()
+            if hasattr(active_stream, "close"):
+                active_stream.close()
+    except Exception:
+        pass
+
+
+def calibrate_ambient_noise(
+    duration_ms: float = DEFAULT_CALIBRATION_MS,
+    input_device: str | int | None = None,
+    audio_stream: Any | None = None,
+    audio_backend: AudioBackend | None = None,
+    keep_backend_open: bool = False,
+    min_floor_rms: float = DEFAULT_MIN_ENERGY_FLOOR,
+    max_floor_rms: float = DEFAULT_MAX_ENERGY_FLOOR,
+) -> AmbientNoiseProfile:
+    """Measure ~300 ms quiet room baseline (median + peak RMS) and compute adaptive RMS gate."""
+    target_frames = max(1, math.ceil(duration_ms / 32.0))
+    active_stream, _device_name, is_context_stream, _uses_backend = _open_capture_stream(
+        input_device=input_device,
+        audio_stream=audio_stream,
+        audio_backend=audio_backend,
+        keep_backend_open=keep_backend_open,
+    )
+    frame_rms_values: list[float] = []
+    try:
+        for _ in range(target_frames):
+            try:
+                audio_chunk, _ = active_stream.read(FRAME_SIZE)
+            except (EOFError, StopIteration):
+                break
+            except Exception:
+                break
+            frame_rms_values.append(compute_frame_rms(audio_chunk))
+    finally:
+        _close_capture_stream(active_stream, is_context_stream=is_context_stream)
+
+    if not frame_rms_values:
+        return AmbientNoiseProfile(
+            median_rms=0.0,
+            peak_rms=0.0,
+            min_rms=float(min_floor_rms),
+            frames_measured=0,
+            duration_ms=0.0,
+        )
+
+    median_rms = float(np.median(frame_rms_values))
+    peak_rms = float(np.max(frame_rms_values))
+    min_rms = derive_energy_floor(
+        median_rms=median_rms,
+        peak_rms=peak_rms,
+        min_floor_rms=min_floor_rms,
+        max_floor_rms=max_floor_rms,
+    )
+    return AmbientNoiseProfile(
+        median_rms=median_rms,
+        peak_rms=peak_rms,
+        min_rms=min_rms,
+        frames_measured=len(frame_rms_values),
+        duration_ms=len(frame_rms_values) * (FRAME_SIZE / SAMPLE_RATE) * 1000.0,
+    )
+
+
 def listen_and_endpoint(
     vad: SileroVAD,
     output_path: Path | None = None,
@@ -224,6 +369,7 @@ def listen_and_endpoint(
     audio_stream: Any | None = None,
     audio_backend: AudioBackend | None = None,
     keep_backend_open: bool = False,
+    min_rms: float | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
@@ -238,6 +384,7 @@ def listen_and_endpoint(
     state = "LISTENING"  # LISTENING -> IN_SPEECH -> ENDPOINT
     silence_counter = 0
     speech_frame_count = 0
+    energy_gated_frames = 0
     turn_predicted_fast = False
     turn_prediction_reason = "static_silence_cutoff"
     vad.reset()
@@ -264,45 +411,23 @@ def listen_and_endpoint(
         else:
             print("\n\033[32m>>> Speech detected! Speak now...\033[0m")
 
-    use_backend_capture = (
-        audio_stream is None
-        and audio_backend is not None
-        and audio_backend.supports_capture()
+    active_stream, device_name, is_context_stream, use_backend_capture = _open_capture_stream(
+        input_device=input_device,
+        audio_stream=audio_stream,
+        audio_backend=audio_backend,
+        keep_backend_open=keep_backend_open,
     )
-    if audio_stream is not None:
-        device_idx, device_name = None, "SimulatedAudioStream"
-    elif use_backend_capture and audio_backend is not None:
-        device_idx, device_name = None, audio_backend.get_name()
-    else:
-        device_idx, device_name = resolve_audio_device(input_device, kind="input")
 
     if verbose:
         print(f"\nListening on: {device_name}")
         print(f"Waiting for you to speak... (timeout: {listen_timeout_sec:g}s)")
-        print(f"[Settings: threshold={threshold}, silence_cutoff={silence_threshold_ms:.0f}ms, pre_roll={pre_roll_ms:.0f}ms]")
+        rms_info = f", min_rms={min_rms:.4f}" if min_rms is not None else ""
+        print(
+            f"[Settings: threshold={threshold}, silence_cutoff={silence_threshold_ms:.0f}ms, "
+            f"pre_roll={pre_roll_ms:.0f}ms{rms_info}]"
+        )
     else:
         print(f"\n\033[1;36m🎤 Listening on: {device_name}...\033[0m")
-
-    is_context_stream = False
-    if audio_stream is not None:
-        active_stream: Any = audio_stream
-        active_stream.__enter__()
-        is_context_stream = True
-    elif use_backend_capture and audio_backend is not None:
-        backend_stream = _BackendCaptureStream(audio_backend, keep_open=keep_backend_open)
-        backend_stream.__enter__()
-        active_stream = backend_stream
-        is_context_stream = True
-    else:
-        sd_stream = sd.InputStream(
-            device=device_idx,
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="float32",
-            blocksize=FRAME_SIZE,
-        )
-        sd_stream.start()
-        active_stream = sd_stream
 
     max_rebinds = 3
     rebind_count = 0
@@ -356,12 +481,14 @@ def listen_and_endpoint(
             chunk_flat = audio_chunk.flatten()
             now = time.perf_counter()
             prob = vad.step(chunk_flat)
+            frame_rms = compute_frame_rms(chunk_flat) if min_rms is not None else 0.0
 
             if state == "LISTENING":
                 listen_frame_count += 1
                 pre_roll_buffer.append(chunk_flat)
 
-                if prob >= threshold:
+                onset_energy_ok = (min_rms is None) or (frame_rms >= min_rms)
+                if prob >= threshold and onset_energy_ok:
                     state = "IN_SPEECH"
                     turn_start_time = now
                     last_speech_time = now
@@ -373,9 +500,15 @@ def listen_and_endpoint(
                         for pr_frame in pre_roll_buffer:
                             streaming_stt.feed_frame(pr_frame)
                     if verbose:
-                        print(f"\n>>> Speech detected! (VAD prob: {prob:.2f}) - Speak now...")
+                        rms_note = f", RMS: {frame_rms:.4f}" if min_rms is not None else ""
+                        print(f"\n>>> Speech detected! (VAD prob: {prob:.2f}{rms_note}) - Speak now...")
                     else:
                         print("\n\033[32m>>> Speech detected! Speak now...\033[0m")
+                elif prob >= threshold and not onset_energy_ok:
+                    energy_gated_frames += 1
+                    if listen_frame_count >= max_listen_frames:
+                        print(f"\nNo speech detected within {listen_timeout_sec:g} seconds. Exiting.")
+                        return None
                 elif listen_frame_count >= max_listen_frames:
                     print(f"\nNo speech detected within {listen_timeout_sec:g} seconds. Exiting.")
                     return None
@@ -385,7 +518,8 @@ def listen_and_endpoint(
                 if streaming_stt is not None:
                     streaming_stt.feed_frame(chunk_flat)
 
-                if prob >= threshold:
+                continue_energy_ok = (min_rms is None) or (frame_rms >= (min_rms * 0.75))
+                if prob >= threshold and continue_energy_ok:
                     speech_frame_count += 1
                     silence_counter = 0
                     last_speech_time = now
@@ -476,6 +610,8 @@ def listen_and_endpoint(
                             "stream_stt_lat_ms": stream_lat_ms,
                             "turn_predicted_fast": turn_predicted_fast,
                             "turn_prediction_reason": turn_prediction_reason,
+                            "min_rms": min_rms,
+                            "energy_gated_frames": energy_gated_frames,
                         }
                     else:
                         # Brief transient noise (<250 ms) -> discard and continue listening
@@ -521,6 +657,8 @@ def listen_and_endpoint(
                         "t_decision": decision_time,
                         "stream_text": stream_text,
                         "stream_stt_lat_ms": stream_lat_ms,
+                        "min_rms": min_rms,
+                        "energy_gated_frames": energy_gated_frames,
                     }
 
         if speech_frames:
@@ -553,20 +691,13 @@ def listen_and_endpoint(
                 "stream_stt_lat_ms": stream_lat_ms,
                 "turn_predicted_fast": turn_predicted_fast,
                 "turn_prediction_reason": turn_prediction_reason,
+                "min_rms": min_rms,
+                "energy_gated_frames": energy_gated_frames,
             }
 
         return None
     finally:
-        try:
-            if is_context_stream:
-                active_stream.__exit__(None, None, None)
-            else:
-                if hasattr(active_stream, "stop"):
-                    active_stream.stop()
-                if hasattr(active_stream, "close"):
-                    active_stream.close()
-        except Exception:
-            pass
+        _close_capture_stream(active_stream, is_context_stream=is_context_stream)
 
 
 def parse_args() -> argparse.Namespace:
@@ -609,9 +740,21 @@ def parse_args() -> argparse.Namespace:
         help="audio pre-roll in milliseconds to retain before speech onset (default: 300 ms)",
     )
     parser.add_argument(
+        "--min-rms",
+        type=float,
+        default=None,
+        help="explicit minimum RMS energy floor gate alongside VAD (skips startup calibration)",
+    )
+    parser.add_argument(
+        "--calibrate-ambient",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="measure ~300 ms room baseline before listening to adapt minimum RMS gate (default: True)",
+    )
+    parser.add_argument(
         "--test-dsp",
         action="store_true",
-        help="run automated self-tests for the DSP transient discriminator",
+        help="run automated self-tests for DSP transient discriminator & ambient noise calibration",
     )
     return parser.parse_args()
 
@@ -630,7 +773,7 @@ def run_dsp_self_tests() -> bool:
     ).astype(np.float32)
     is_tr, m = is_impulsive_transient(speech)
     assert not is_tr, f"Expected voiced speech NOT to be transient, got {is_tr} with {m}"
-    print(f"  [Pass 1/4] Voiced speech correctly classified as speech (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
+    print(f"  [Pass 1/6] Voiced speech correctly classified as speech (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
 
     # Test 2: Keystroke Click Impulses
     clicks = np.zeros(8000, dtype=np.float32)
@@ -638,13 +781,13 @@ def run_dsp_self_tests() -> bool:
         clicks[pos : pos + 100] = np.random.randn(100) * np.exp(-np.linspace(0, 5, 100))
     is_tr, m = is_impulsive_transient(clicks)
     assert is_tr, f"Expected keystroke clicks to be transient, got {is_tr} with {m}"
-    print(f"  [Pass 2/4] Mechanical keystrokes correctly identified as transient (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
+    print(f"  [Pass 2/6] Mechanical keystrokes correctly identified as transient (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
 
     # Test 3: White Noise / Environmental Hiss
     noise = (np.random.randn(8000) * 0.05).astype(np.float32)
     is_tr, m = is_impulsive_transient(noise)
     assert is_tr, f"Expected white noise to be transient/noise, got {is_tr} with {m}"
-    print(f"  [Pass 3/4] High-frequency white noise correctly identified as non-speech (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
+    print(f"  [Pass 3/6] High-frequency white noise correctly identified as non-speech (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
 
     # Test 4: Real User Spoken Audio File (if present)
     real_sample = Path("recordings/processed/turn_1_user.wav")
@@ -652,11 +795,84 @@ def run_dsp_self_tests() -> bool:
         samples, sr = load_pcm16_wav(real_sample)
         is_tr, m = is_impulsive_transient(samples.flatten(), sample_rate=sr)
         assert not is_tr, f"Expected real user speech NOT to be transient, got {is_tr} with {m}"
-        print(f"  [Pass 4/4] Real user spoken audio correctly classified as speech (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
+        print(f"  [Pass 4/6] Real user spoken audio correctly classified as speech (SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f})")
     else:
-        print("  [Pass 4/4] Real sample skipped (not present); synthetic checks complete.")
+        print("  [Pass 4/6] Real sample skipped (not present); synthetic checks complete.")
 
-    print("\n--- All DSP Transient Discriminator Self-Tests Passed Cleanly! ---")
+    # Test 5: Startup ~300ms Ambient Noise Calibration (Median + Peak + Outlier Guard)
+    class _FrameListStream:
+        def __init__(self, frames: list[np.ndarray]) -> None:
+            self._frames = list(frames)
+            self._idx = 0
+
+        def __enter__(self) -> _FrameListStream:
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            pass
+
+        def read(self, num_samples: int) -> tuple[np.ndarray, bool]:
+            if self._idx >= len(self._frames):
+                raise EOFError
+            f = self._frames[self._idx]
+            self._idx += 1
+            return f.reshape(-1, 1), False
+
+    t_frame = np.linspace(0.0, FRAME_SIZE / SAMPLE_RATE, FRAME_SIZE, endpoint=False, dtype=np.float32)
+    hvac_hum = (0.009 * np.sqrt(2.0) * np.sin(2.0 * np.pi * 120.0 * t_frame)).astype(np.float32)
+    ambient_frames = [hvac_hum.copy() for _ in range(10)]
+    ambient_frames[4] = (0.20 * np.sin(2.0 * np.pi * 440.0 * t_frame)).astype(np.float32)  # startup bump outlier
+    prof = calibrate_ambient_noise(duration_ms=300.0, audio_stream=_FrameListStream(ambient_frames))
+    assert prof.frames_measured == 10 and 280.0 <= prof.duration_ms <= 350.0
+    assert 0.008 <= prof.median_rms <= 0.011
+    assert prof.min_rms > prof.median_rms and prof.min_rms <= DEFAULT_MAX_ENERGY_FLOOR
+    print(
+        f"  [Pass 5/6] Ambient calibration baseline verified "
+        f"(median={prof.median_rms:.4f}, peak={prof.peak_rms:.4f}, gate={prof.min_rms:.4f})"
+    )
+
+    # Test 6: Energy Floor Gate Suppresses Distant Murmur Without Dropping Real Voice
+    class _ProbVad(SileroVAD):
+        def __init__(self) -> None:
+            pass
+
+        def reset(self) -> None:
+            pass
+
+        def step(self, chunk: np.ndarray) -> float:
+            return 0.90 if compute_frame_rms(chunk) > 0.002 else 0.05
+
+    murmur = (0.007 * np.sqrt(2.0) * np.sin(2.0 * np.pi * 220.0 * t_frame)).astype(np.float32)
+    voice_sig = (0.045 * np.sqrt(2.0) * np.sin(2.0 * np.pi * 220.0 * t_frame)).astype(np.float32)
+    silence = np.zeros(FRAME_SIZE, dtype=np.float32)
+
+    gated_res = listen_and_endpoint(
+        vad=_ProbVad(),
+        threshold=0.50,
+        silence_threshold_ms=200.0,
+        min_speech_ms=160.0,
+        listen_timeout_sec=1.0,
+        audio_stream=_FrameListStream([murmur] * 12),
+        min_rms=prof.min_rms,
+    )
+    assert gated_res is None, "Sub-floor murmur must not trigger speech capture!"
+
+    speech_mix = [murmur] * 8 + [voice_sig] * 10 + [murmur] * 10 + [silence] * 10
+    speech_res = listen_and_endpoint(
+        vad=_ProbVad(),
+        threshold=0.50,
+        silence_threshold_ms=200.0,
+        min_speech_ms=160.0,
+        listen_timeout_sec=2.0,
+        audio_stream=_FrameListStream(speech_mix),
+        min_rms=prof.min_rms,
+    )
+    assert speech_res is not None
+    assert speech_res[1].get("energy_gated_frames", 0) >= 8
+    assert speech_res[1].get("speech_frames", 0) >= 8
+    print("  [Pass 6/6] Adaptive RMS energy gate suppressed murmur & preserved close speech cleanly.")
+
+    print("\n--- All DSP Transient & Ambient Noise Self-Tests Passed Cleanly! ---")
     return True
 
 
@@ -676,12 +892,21 @@ def main() -> None:
         return
 
     if args.listen:
+        active_min_rms = args.min_rms
+        if active_min_rms is None and args.calibrate_ambient:
+            profile = calibrate_ambient_noise(duration_ms=DEFAULT_CALIBRATION_MS)
+            active_min_rms = profile.min_rms
+            print(
+                f"Ambient noise baseline: median={profile.median_rms:.4f}, peak={profile.peak_rms:.4f} "
+                f"-> min_rms gate={active_min_rms:.4f}"
+            )
         listen_and_endpoint(
             vad,
             output_path=args.output,
             threshold=args.threshold,
             silence_threshold_ms=args.silence_ms,
             pre_roll_ms=args.pre_roll_ms,
+            min_rms=active_min_rms,
         )
         return
 
