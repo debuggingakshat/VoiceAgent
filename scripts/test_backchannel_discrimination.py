@@ -66,18 +66,22 @@ class MockFloorAudioBackend(AudioBackend):
         self.played_chunks_count = 0
         self.mic_index = 0
         self.cleared_fade_ms: float | None = None
+        self._playback_until: float = 0.0
 
     def start(self) -> None:
         self.running = True
 
     def stop(self) -> None:
         self.running = False
+        self._playback_until = 0.0
 
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
         if not self.running:
             return 0
+        now = time.perf_counter()
         if self.t_playback_start is None:
-            self.t_playback_start = time.perf_counter()
+            self.t_playback_start = now
+        self._playback_until = max(now, self._playback_until) + (len(audio) / max(1, source_rate))
         self.played_audio.append(audio.copy())
         self.played_chunks_count += 1
         return len(audio)
@@ -106,12 +110,16 @@ class MockFloorAudioBackend(AudioBackend):
     def clear_playback(self, fade_ms: float = 12.0) -> None:
         self.cleared_fade_ms = fade_ms
         self.played_audio.clear()
+        self._playback_until = 0.0
 
     def clear_capture(self) -> None:
         pass
 
     def playback_queued(self) -> int:
-        return 0
+        if not self.running:
+            return 0
+        rem_sec = self._playback_until - time.perf_counter()
+        return max(0, int(rem_sec * 16000))
 
     def is_running(self) -> bool:
         return self.running
