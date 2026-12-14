@@ -44,6 +44,7 @@ from detect_speech import (
     calibrate_ambient_noise,
     listen_and_endpoint,
 )
+from builtin_tools import TimerManager, synthesize_timer_expiry_chime
 from latency_logger import EventName, LatencyLogger
 from local_tools import ToolRegistry
 from conversational_resumption import ResumptionEngine
@@ -207,6 +208,7 @@ class VoiceAgentCoordinator:
         wake_word: str | None = None,
         ptt: bool = False,
         tool_registry: ToolRegistry | None = None,
+        timer_manager: TimerManager | None = None,
         verbose: bool = False,
     ) -> None:
         norm_wake = normalize_wake_phrase(wake_word) if wake_word is not None else ""
@@ -246,6 +248,7 @@ class VoiceAgentCoordinator:
         self.wake_word: str | None = wake_word.strip() if wake_word is not None and norm_wake else None
         self.ptt = ptt
         self.tool_registry: ToolRegistry | None = tool_registry
+        self.timer_manager: TimerManager | None = timer_manager
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -400,23 +403,28 @@ class VoiceAgentCoordinator:
             f"\033[2m(timeout: {self.listen_timeout_sec:.0f}s)\033[0m"
         )
         while True:
+            if self.timer_manager is not None and self.timer_manager.has_pending_expired():
+                return None
             remaining = deadline - time.perf_counter()
             if remaining <= 0.25:
                 return None
-            wake_listen = listen_fn(
-                vad=self.vad,
-                output_path=None,
-                threshold=0.5,
-                silence_threshold_ms=min(self.silence_threshold_ms, 400.0),
-                pre_roll_ms=self.pre_roll_ms,
-                listen_timeout_sec=remaining,
-                streaming_stt=None,
-                turn_predictor=None,
-                verbose=self.verbose,
-                audio_backend=active_backend,
-                keep_backend_open=active_backend is not None,
-                min_rms=min_rms,
-            )
+            listen_kwargs: dict[str, Any] = {
+                "vad": self.vad,
+                "output_path": None,
+                "threshold": 0.5,
+                "silence_threshold_ms": min(self.silence_threshold_ms, 400.0),
+                "pre_roll_ms": self.pre_roll_ms,
+                "listen_timeout_sec": remaining,
+                "streaming_stt": None,
+                "turn_predictor": None,
+                "verbose": self.verbose,
+                "audio_backend": active_backend,
+                "keep_backend_open": active_backend is not None,
+                "min_rms": min_rms,
+            }
+            if self.timer_manager is not None:
+                listen_kwargs["stop_event"] = self.timer_manager.due_event
+            wake_listen = listen_fn(**listen_kwargs)
             if wake_listen is None:
                 return None
 
@@ -441,7 +449,12 @@ class VoiceAgentCoordinator:
             return ("TRIGGERED", None, wake_audio, wake_meta, 0.0, stt_engine)
 
     def close(self) -> None:
-        """Idempotently stop and release the session-persistent AudioBackend without stale locks."""
+        """Idempotently stop session audio and background timers without stale locks."""
+        if self.timer_manager is not None:
+            try:
+                self.timer_manager.shutdown()
+            except Exception:
+                pass
         if self.session_backend is not None:
             backend = self.session_backend
             self.session_backend = None
@@ -453,6 +466,75 @@ class VoiceAgentCoordinator:
                 backend.close()
             except Exception:
                 pass
+
+    def announce_due_timers(self, *, active_backend: AudioBackend | None = None) -> str | None:
+        """Chime and vocalize any expired background timers/alarms, returning spoken notice."""
+        if self.timer_manager is None:
+            return None
+        expired = self.timer_manager.pop_expired()
+        if not expired:
+            return None
+
+        notice = " ".join(entry.format_expiry_notice() for entry in expired).strip()
+        print(f"\n\033[1;93m⏰ [Timer/Alarm] {notice}\033[0m", flush=True)
+        alert_wav = Path(f"recordings/derived/turn_{self.turn_counter}_timer.wav")
+
+        if self.stream_tts:
+            sample_rate = self.streaming_pipeline.sample_rate
+            if self.streaming_pipeline.play_audio:
+                chime = synthesize_timer_expiry_chime(sample_rate)
+                if active_backend is not None:
+                    with active_audio_session(active_backend, keep_open=True):
+                        active_backend.write_speaker(chime, source_rate=sample_rate)
+                        chime_deadline = time.perf_counter() + (len(chime) / float(sample_rate)) + 0.15
+                        while active_backend.playback_queued() > 0 and time.perf_counter() < chime_deadline:
+                            time.sleep(0.02)
+                else:
+                    try:
+                        sd.play(chime, samplerate=sample_rate, blocking=True)
+                    except Exception:
+                        pass
+
+            self.streaming_pipeline.output_path = alert_wav
+            self.streaming_pipeline.execute_text_turn(
+                text=notice,
+                vad=self.vad,
+                enable_barge_in=False,
+                enable_ducking=False,
+                audio_backend=active_backend,
+                keep_backend_open=active_backend is not None,
+            )
+        else:
+            chime = synthesize_timer_expiry_chime(22050)
+            try:
+                sd.play(chime, samplerate=22050, blocking=True)
+            except Exception:
+                pass
+            synthesize_and_play(
+                voice=self.piper_voice,
+                text=notice,
+                output_path=alert_wav,
+                play_audio=True,
+            )
+
+        if active_backend is not None and active_backend.is_running():
+            active_backend.clear_capture()
+        return notice
+
+    def _try_announce_timer_alert(
+        self,
+        *,
+        collector: Any,
+        active_backend: AudioBackend | None,
+    ) -> bool:
+        """Announce any expired background timers and log telemetry; return True if handled."""
+        due_notice = self.announce_due_timers(active_backend=active_backend)
+        if not due_notice:
+            return False
+        collector.set_transcripts("[TIMER_EXPIRED]", due_notice)
+        collector.set_metadata("timer_alert", True)
+        collector.finish(include_transcripts=False)
+        return True
 
     def reset_history(self) -> None:
         """Clear conversational context and interruption residual from process memory."""
@@ -474,6 +556,9 @@ class VoiceAgentCoordinator:
         )
         active_min_rms = self.ensure_ambient_calibration(active_backend=active_session_backend)
 
+        if self._try_announce_timer_alert(collector=collector, active_backend=active_session_backend):
+            return True
+
         # ----------------------------------------------------
         # STATE 1: LISTENING & ENDPOINTING (VAD)
         # ----------------------------------------------------
@@ -484,9 +569,12 @@ class VoiceAgentCoordinator:
         self.carryover_audio_frames.clear()
         turn_audio_out = Path(f"recordings/processed/turn_{self.turn_counter}_user.wav")
         inline_wake_transcript: tuple[str, float, str] | None = None
+        timer_due_event = self.timer_manager.due_event if self.timer_manager is not None else None
 
         if initial_frames is None and self.ptt:
-            if not wait_for_ptt_trigger():
+            if not wait_for_ptt_trigger(wake_event=timer_due_event):
+                if self._try_announce_timer_alert(collector=collector, active_backend=active_session_backend):
+                    return True
                 print("\n[Push-to-Talk] Session exited cleanly.")
                 return False
             if active_session_backend is not None and active_session_backend.is_running():
@@ -509,6 +597,8 @@ class VoiceAgentCoordinator:
                     stop_event=ptt_stop_event,
                 )
             if endpoint_result is None:
+                if self._try_announce_timer_alert(collector=collector, active_backend=active_session_backend):
+                    return True
                 print("\n[Push-to-Talk] No speech captured; ready for next Space/Enter trigger.")
                 return True
         elif initial_frames is None and self.wake_word is not None:
@@ -517,6 +607,8 @@ class VoiceAgentCoordinator:
                 min_rms=active_min_rms,
             )
             if wake_res is None:
+                if self._try_announce_timer_alert(collector=collector, active_backend=active_session_backend):
+                    return True
                 print(
                     f"\n[State: IDLE] Wake word \"{self.wake_word}\" not heard within "
                     f"{self.listen_timeout_sec:.0f} seconds. Exiting cleanly."
@@ -540,8 +632,11 @@ class VoiceAgentCoordinator:
                     audio_backend=active_session_backend,
                     keep_backend_open=active_session_backend is not None,
                     min_rms=active_min_rms,
+                    stop_event=timer_due_event,
                 )
                 if endpoint_result is None:
+                    if self._try_announce_timer_alert(collector=collector, active_backend=active_session_backend):
+                        return True
                     print("\n[Wake Word] No follow-up command captured; returning to wake listening.")
                     return True
         else:
@@ -559,9 +654,12 @@ class VoiceAgentCoordinator:
                 audio_backend=active_session_backend,
                 keep_backend_open=active_session_backend is not None,
                 min_rms=active_min_rms,
+                stop_event=timer_due_event,
             )
 
         if endpoint_result is None:
+            if self._try_announce_timer_alert(collector=collector, active_backend=active_session_backend):
+                return True
             print(f"\n[State: IDLE] No speech detected within {self.listen_timeout_sec:.0f} seconds. Exiting cleanly.")
             return False
 
@@ -1309,8 +1407,9 @@ def wait_for_ptt_trigger(
     output_stream: TextIO | None = None,
     input_fn: Callable[[str], str] | None = None,
     output_fn: Callable[[str], None] = print,
+    wake_event: threading.Event | None = None,
 ) -> bool:
-    """Block until user triggers Push-to-Talk (Space/Enter) or quits (q/Esc/EOF)."""
+    """Block until user triggers Push-to-Talk (Space/Enter), quits, or wake_event fires."""
     in_s = input_stream if input_stream is not None else sys.stdin
     out_s = output_stream if output_stream is not None else sys.stdout
 
@@ -1318,6 +1417,10 @@ def wait_for_ptt_trigger(
         output_fn("\033[1;36m🎙️ [Push-to-Talk] Press Space or Enter to speak (q/Esc to quit)...\033[0m")
         with _posix_raw_cbreak(in_s) as fd:
             while True:
+                if wake_event is not None:
+                    while not select.select([fd], [], [], 0.1)[0]:
+                        if wake_event.is_set():
+                            return False
                 key = read_posix_menu_key(
                     lambda: os.read(fd, 1),
                     lambda timeout_sec: bool(select.select([fd], [], [], timeout_sec)[0]),
