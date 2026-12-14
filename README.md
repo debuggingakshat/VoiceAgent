@@ -104,7 +104,12 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
   - Query Pivot: *"Explain gravity... scratch that, tell me a quick joke."* $\implies$ *"Tell me a quick joke."*.
 - Sanitizes dialogue history to prevent abandoned entities from poisoning multi-turn context.
 
-### 7. Long-Audio File Transcription Pipeline & Interactive Launcher
+### 7. Session-Persistent Duplex Audio, Ambient Calibration & Activation Modes
+- **Single-Session Hardware/WebRTC Stream Lifecycle ([scripts/audio_backend.py](scripts/audio_backend.py), [scripts/detect_speech.py](scripts/detect_speech.py))**: Opens one `CoreAudioVPIOBackend` or `WebRTCAEC3Backend` session for the entire conversation (`--persistent-audio`, enabled by default) and routes both turn listening (`listen_and_endpoint()`) and barge-in monitoring (`StreamingPipeline.monitor_mic()`) through the shared capture ring buffer—keeping AEC continuously converged across turns, eliminating per-turn `sd.InputStream` rebuilds, and preserving barge-in carryover syllables (`clear_playback(fade_ms=12.0)` / `clear_capture()`).
+- **Startup ~300 ms Ambient Noise Calibration & RMS Gate**: Measures quiet-room baseline energy (`median + peak RMS` with startup outlier guard, clamped to `[0.002, 0.030]`) and enforces an adaptive `min_rms` energy floor alongside Silero VAD probabilities (`--ambient-calibration` / `--min-rms`) to reject HVAC hum and distant TV murmur without clipping close-talk speech.
+- **Optional Wake-Word & Push-to-Talk Gating**: Keeps continuous hands-free listening as the default while supporting `--wake-word PHRASE` (including single-breath queries like *"Hey agent, what time is it?"*) and `--ptt` (`Space`/`Enter` start and optional early-send in raw POSIX terminals).
+
+### 8. Long-Audio File Transcription Pipeline & Interactive Launcher
 - **Arrow-Key POSIX Launcher (`termios`/`tty`)**: Running `scripts/run_agent.py` opens a zero-dependency interactive menu (`Live Voice Agent`, `Audio File Transcription`, `Quit`), handles non-TTY environments safely without a blind Enter default, and loops cleanly back as `Transcribe Another Audio File` after finishing.
 - **Cross-Format Zero-Dependency Ingestion ([scripts/audio_ingest.py](scripts/audio_ingest.py))**: Normalizes multi-rate WAVs via SciPy polyphase resampling (`direct-pcm16-16k` pass-through when already 16 kHz mono PCM16) and compressed `.m4a`/`.mp3`/`.aac`/`.caf`/`.aiff`/`.flac` files via native macOS `/usr/bin/afconvert` (or `ffmpeg` fallback) with guaranteed temporary file cleanup.
 - **Pause-Aware Silero VAD Chunker ([scripts/audio_chunker.py](scripts/audio_chunker.py))**: Uses a zero-allocation `SileroVAD` ring buffer and vectorized RMS to scan **30 minutes (`56,250` frames) in ~4.0 s**, segmenting along natural silence valleys ($\ge 300\text{ ms}$) with a hard `28 s` Whisper ceiling while skipping dead silences.
@@ -221,6 +226,10 @@ uv run python scripts/run_agent.py
 # Bypass the menu and start Live Voice Agent directly
 uv run python scripts/run_agent.py --live
 
+# Live Voice Agent with wake-word gating or Push-to-Talk (Space / Enter)
+uv run python scripts/run_agent.py --live --wake-word "hey agent"
+uv run python scripts/run_agent.py --live --ptt
+
 # Open the file picker / drag-and-drop prompt directly
 uv run python scripts/run_agent.py --transcribe
 
@@ -279,6 +288,11 @@ uv run python scripts/run_agent.py [OPTIONS]
 | `--anchor-word-count` | `3` | Words to rewind during conversational overlap resumption. |
 | `--disfluency-mode` | `normalize` | Resolution mode: `normalize` (Mode A), `steering` (Mode B), `hybrid`, or `off`. |
 | `--force-webrtc` | `False` | Force cross-platform WebRTC AEC3 + `miniaudio` backend instead of macOS CoreAudio VPIO. |
+| `--persistent-audio` / `--no-persistent-audio` | `True` | Keep one initialized `AudioBackend` stream running across all conversational turns. |
+| `--ambient-calibration` / `--no-ambient-calibration` | `True` | Measure ~300 ms room baseline at session start for adaptive RMS noise-floor gating. |
+| `--min-rms` | `None` | Explicit minimum RMS energy floor gate alongside VAD (skips startup calibration). |
+| `--wake-word` | `None` | Optional wake phrase (e.g., `"hey agent"`) gating idle listening before LLM turns. |
+| `--ptt` | `False` | Enable `Space`/`Enter` Push-to-Talk activation instead of continuous idle listening. |
 | `--verbose`, `-v` | `False` | Display raw token metrics, chunk logs, and debug frames. |
 
 ---
@@ -312,6 +326,11 @@ uv run python scripts/test_click_free_fade.py
 # Pre-playback turn collision & carryover buffer
 uv run python scripts/test_turn_collision.py
 
+# Persistent duplex stream lifecycle, ~300ms ambient RMS gate, wake-word & PTT modes
+uv run python scripts/test_persistent_audio.py
+uv run python scripts/detect_speech.py --test-dsp
+uv run python scripts/run_agent.py --test-menu
+
 # Runaway LLM repetition detector & socket stall watchdog
 uv run python scripts/test_runaway_defense.py
 
@@ -326,7 +345,7 @@ uv run python scripts/test_transcribe_file.py
 ```text
 VoiceAgent/
 ├── scripts/
-│   ├── run_agent.py                      # Interactive arrow-key launcher & full-duplex coordinator
+│   ├── run_agent.py                      # Interactive launcher, full-duplex coordinator, wake-word & PTT modes
 │   ├── streaming_pipeline.py             # Pipelined STT/LLM/TTS worker engine
 │   ├── audio_backend.py                  # Cross-platform HAL (CoreAudio VPIO / WebRTC AEC3)
 │   ├── coreaudio_vpio.py                 # Apple CoreAudio VPIO hardware AEC bindings
@@ -338,7 +357,7 @@ VoiceAgent/
 │   ├── backchannel_detector.py           # Micro-STT burst continuer classifier
 │   ├── conversational_resumption.py      # 3-word overlap rewind engine
 │   ├── disfluency_repair.py              # Cognitive disfluency & self-correction parser
-│   ├── detect_speech.py                  # Silero VAD frame-level speech detection
+│   ├── detect_speech.py                  # Silero VAD endpointing, ambient calibration & RMS energy gate
 │   ├── turn_predictor.py                 # Dynamic 288ms prosodic/syntactic turn predictor
 │   ├── transcribe_audio.py               # Whisper.cpp persistent server interface
 │   ├── chat_with_ollama.py               # Streaming Ollama client & startup KV cache pre-warm
