@@ -3,13 +3,10 @@
 Provides zero-arbitrary-shell allowlisted utilities registered into `ToolRegistry`:
 - Background countdown timers & wall-clock alarms (`TimerManager`) with gentle
   synthesized chime (`synthesize_timer_expiry_chime`) and idle-listening expiry alerts.
-- Read-only local status & productivity tools (`READ_ONLY`):
-  - `get_current_datetime` : Local date, time, day of week, and timezone.
-  - `get_battery_status`   : macOS `pmset -g batt` charge %, AC/battery source, time left.
-  - `get_wifi_status`      : macOS Wi-Fi interface, link state, IPv4, and SSID (or redaction note).
-  - `get_disk_space`       : Local disk/workspace free & total capacity via `shutil.disk_usage`.
-  - `read_clipboard`       : macOS `pbpaste` bounded UTF-8 clipboard reader for summarization.
-  - `search_workspace_notes`: Traversal-safe markdown/text lookup inside workspace/notes roots.
+- Side-effect macOS actions (`SIDE_EFFECT`, explicit confirmation-gated):
+  - `open_macos_app`       : Open an allowlisted macOS desktop application (`/usr/bin/open -a`).
+  - `open_web_url`         : Open a validated `https://` or `http://` URL in default browser.
+  - `add_macos_reminder`   : Create an Apple Reminder safely using `osascript` `on run argv` (no string interpolation).
 """
 
 from __future__ import annotations
@@ -28,6 +25,7 @@ import sys
 import threading
 import time
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -59,6 +57,40 @@ SKIP_DIR_NAMES = frozenset({
 
 TIME_12H_PATTERN = re.compile(r"^\s*(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)\s*$", re.IGNORECASE)
 TIME_24H_PATTERN = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\s*$")
+
+ALLOWED_MACOS_APPS: dict[str, str] = {
+    "safari": "Safari",
+    "notes": "Notes",
+    "reminders": "Reminders",
+    "calendar": "Calendar",
+    "calculator": "Calculator",
+    "finder": "Finder",
+    "music": "Music",
+    "apple music": "Music",
+    "messages": "Messages",
+    "mail": "Mail",
+    "preview": "Preview",
+    "settings": "System Settings",
+    "system settings": "System Settings",
+    "clock": "Clock",
+    "weather": "Weather",
+    "maps": "Maps",
+    "activity monitor": "Activity Monitor",
+}
+
+ADD_REMINDER_APPLESCRIPT = """
+on run argv
+    set remTitle to item 1 of argv
+    set remNotes to item 2 of argv
+    tell application "Reminders"
+        if remNotes is not "" then
+            make new reminder with properties {name:remTitle, body:remNotes}
+        else
+            make new reminder with properties {name:remTitle}
+        end if
+    end tell
+end run
+""".strip()
 
 
 def _run_readonly_cmd(argv: list[str], timeout_sec: float = 2.0) -> tuple[int, str, str]:
@@ -489,11 +521,13 @@ def create_builtin_tool_registry(
     workspace_root: Path | None = None,
     extra_notes_dirs: Sequence[Path] = (),
     now_provider: Callable[[], datetime] | None = None,
+    command_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
 ) -> tuple[ToolRegistry, TimerManager]:
-    """Build an allowlisted `ToolRegistry` wired with all Stage 25.3 local utility tools."""
+    """Build an allowlisted `ToolRegistry` wired with all Stage 25.3-25.4 local utility tools."""
     tm = timer_manager if timer_manager is not None else TimerManager()
     ws_root = (workspace_root if workspace_root is not None else Path(__file__).resolve().parent.parent).resolve()
     search_roots = [ws_root, *extra_notes_dirs]
+    exec_cmd = command_runner if command_runner is not None else (lambda argv: _run_readonly_cmd(argv, timeout_sec=3.0))
     registry = ToolRegistry()
 
     def _get_current_datetime() -> dict[str, Any]:
@@ -689,6 +723,55 @@ def create_builtin_tool_registry(
             "summary": summary,
         }
 
+    def _open_macos_app(app_name: str) -> dict[str, Any]:
+        key = " ".join(app_name.strip().lower().split())
+        resolved = ALLOWED_MACOS_APPS.get(key)
+        if resolved is None:
+            supported = ", ".join(sorted(set(ALLOWED_MACOS_APPS.values())))
+            raise ValueError(
+                f"Application '{app_name}' is not in the safe allowlist. Allowed apps: {supported}."
+            )
+        rc, _out, err = exec_cmd(["/usr/bin/open", "-a", resolved])
+        if rc != 0:
+            raise RuntimeError(f"Failed to launch {resolved}: {err or 'open failed'}")
+        return {
+            "app_name": resolved,
+            "summary": f"Opened {resolved}.",
+        }
+
+    def _open_web_url(url: str) -> dict[str, Any]:
+        raw = url.strip()
+        if any(ch.isspace() for ch in raw):
+            raise ValueError("URL cannot contain whitespace.")
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
+            raise ValueError("Only valid http:// or https:// URLs with a hostname are permitted.")
+        safe_url = parsed.geturl()
+        rc, _out, err = exec_cmd(["/usr/bin/open", safe_url])
+        if rc != 0:
+            raise RuntimeError(f"Failed to open URL: {err or 'open failed'}")
+        return {
+            "url": safe_url,
+            "host": parsed.netloc,
+            "summary": f"Opened {parsed.netloc} in your browser.",
+        }
+
+    def _add_macos_reminder(title: str, notes: str = "") -> dict[str, Any]:
+        clean_title = " ".join(title.strip().split())
+        if not clean_title:
+            raise ValueError("Reminder title cannot be empty.")
+        clean_notes = notes.strip()
+        rc, _out, err = exec_cmd(
+            ["/usr/bin/osascript", "-e", ADD_REMINDER_APPLESCRIPT, "--", clean_title, clean_notes]
+        )
+        if rc != 0:
+            raise RuntimeError(f"Failed to add reminder: {err or 'Reminders unavailable'}")
+        return {
+            "title": clean_title,
+            "notes": clean_notes,
+            "summary": f"Added reminder '{clean_title}'.",
+        }
+
     specs = (
         ToolSpec(
             name="get_current_datetime",
@@ -855,6 +938,63 @@ def create_builtin_tool_registry(
                 ),
             ),
         ),
+        ToolSpec(
+            name="open_macos_app",
+            description="Launch an allowlisted macOS application (Safari, Notes, Reminders, Calendar, Calculator, Finder, Music, Settings).",
+            risk_tier=RiskTier.SIDE_EFFECT,
+            handler=_open_macos_app,
+            params=(
+                ToolParamSpec(
+                    name="app_name",
+                    param_type="string",
+                    description="Allowlisted macOS app name (e.g., 'Safari', 'Notes', 'Calculator').",
+                    required=True,
+                    min_length=2,
+                    max_length=32,
+                    pattern=r"[A-Za-z0-9 ]+",
+                ),
+            ),
+        ),
+        ToolSpec(
+            name="open_web_url",
+            description="Open a safe http:// or https:// website URL in the default browser.",
+            risk_tier=RiskTier.SIDE_EFFECT,
+            handler=_open_web_url,
+            params=(
+                ToolParamSpec(
+                    name="url",
+                    param_type="string",
+                    description="Full http:// or https:// URL to open.",
+                    required=True,
+                    min_length=10,
+                    max_length=512,
+                ),
+            ),
+        ),
+        ToolSpec(
+            name="add_macos_reminder",
+            description="Create a new reminder in Apple Reminders.",
+            risk_tier=RiskTier.SIDE_EFFECT,
+            handler=_add_macos_reminder,
+            params=(
+                ToolParamSpec(
+                    name="title",
+                    param_type="string",
+                    description="Short title of the reminder.",
+                    required=True,
+                    min_length=1,
+                    max_length=120,
+                ),
+                ToolParamSpec(
+                    name="notes",
+                    param_type="string",
+                    description="Optional reminder body/notes.",
+                    required=False,
+                    default="",
+                    max_length=240,
+                ),
+            ),
+        ),
     )
 
     for spec in specs:
@@ -887,11 +1027,17 @@ def run_self_tests() -> bool:
         except OSError:
             pass
 
-        registry, tm = create_builtin_tool_registry(workspace_root=notes_dir)
+        recorded_cmds: list[list[str]] = []
+
+        def _fake_runner(argv: list[str]) -> tuple[int, str, str]:
+            recorded_cmds.append(list(argv))
+            return 0, "", ""
+
+        registry, tm = create_builtin_tool_registry(workspace_root=notes_dir, command_runner=_fake_runner)
         try:
-            # Test 1: All 10 tools export valid Ollama schemas
+            # Test 1: All 13 tools export valid Ollama schemas
             schemas = registry.ollama_tools()
-            assert len(schemas) == 10
+            assert len(schemas) == 13
             expected_names = {
                 "get_current_datetime",
                 "get_battery_status",
@@ -903,9 +1049,12 @@ def run_self_tests() -> bool:
                 "set_alarm",
                 "list_timers",
                 "cancel_timer",
+                "open_macos_app",
+                "open_web_url",
+                "add_macos_reminder",
             }
             assert {s["function"]["name"] for s in schemas} == expected_names
-            print("  [Pass 1/6] All 10 built-in local tools export valid Ollama schemas.")
+            print("  [Pass 1/7] All 13 built-in local tools export valid Ollama schemas.")
 
             # Test 2: Date/time, battery, Wi-Fi, disk space & clipboard READ_ONLY execution
             dt_res = registry.execute("get_current_datetime")
@@ -923,7 +1072,7 @@ def run_self_tests() -> bool:
             clip_res = registry.execute("read_clipboard", {"max_chars": 200})
             assert clip_res.ok and isinstance(clip_res.output["char_count"], int)
             print(
-                f"  [Pass 2/6] Telemetry & clipboard OK: "
+                f"  [Pass 2/7] Telemetry & clipboard OK: "
                 f"disk={disk_res.output['free_gb']}GB free, wifi_conn={wifi_res.output['connected']}, "
                 f"batt={batt_res.output.get('percent', 'n/a')}%"
             )
@@ -934,7 +1083,7 @@ def run_self_tests() -> bool:
             assert hit.output["results"][0]["file"] == "meeting.md"
             leak = registry.execute("search_workspace_notes", {"query": "SECRET_TOKEN_DO_NOT_LEAK"})
             assert leak.ok and leak.output["total_matches"] == 0
-            print("  [Pass 3/6] Workspace/notes search verified (symlink outside root blocked cleanly).")
+            print("  [Pass 3/7] Workspace/notes search verified (symlink outside root blocked cleanly).")
 
             # Test 4: Fast background countdown timer expiry + chime synthesis + list/cancel
             t_res = registry.execute(
@@ -952,7 +1101,7 @@ def run_self_tests() -> bool:
             chime = synthesize_timer_expiry_chime(22050)
             assert chime.dtype == np.float32 and 9500 <= len(chime) <= 11500
             assert abs(float(chime[0])) < 1e-4 and abs(float(chime[-1])) < 1e-4
-            print("  [Pass 4/6] Background timer expiry event, spoken notice & click-free chime verified.")
+            print("  [Pass 4/7] Background timer expiry event, spoken notice & click-free chime verified.")
 
             # Test 5: Wall-clock alarm scheduling & label cancellation
             now_local = datetime.now().astimezone()
@@ -966,9 +1115,33 @@ def run_self_tests() -> bool:
             c_res = registry.execute("cancel_timer", {"label": "night"})
             assert c_res.ok and c_res.output["cancelled_count"] == 1
             assert registry.execute("list_timers").output["count"] == 0
-            print("  [Pass 5/6] Wall-clock alarm parsing, scheduling & cancellation verified cleanly.")
+            print("  [Pass 5/7] Wall-clock alarm parsing, scheduling & cancellation verified cleanly.")
 
-            # Test 6: AST-verified zero arbitrary shell execution / no eval / no exec
+            # Test 6: SIDE_EFFECT macOS actions confirmation-gated & injection-safe
+            unconfirmed_app = registry.execute("open_macos_app", {"app_name": "Safari"}, confirmed=False)
+            assert not unconfirmed_app.ok and unconfirmed_app.confirmation_required
+            assert not recorded_cmds
+
+            bad_app = registry.execute("open_macos_app", {"app_name": "Terminal"}, confirmed=True)
+            assert not bad_app.ok and "allowlist" in bad_app.error
+            bad_url = registry.execute("open_web_url", {"url": "javascript:alert(1)"}, confirmed=True)
+            assert not bad_url.ok and "http" in bad_url.error
+
+            ok_app = registry.execute("open_macos_app", {"app_name": "safari"}, confirmed=True)
+            ok_url = registry.execute("open_web_url", {"url": "https://example.com"}, confirmed=True)
+            ok_rem = registry.execute(
+                "add_macos_reminder",
+                {"title": 'Buy "milk" & tea', "notes": "from store"},
+                confirmed=True,
+            )
+            assert ok_app.ok and ok_url.ok and ok_rem.ok
+            assert recorded_cmds[0] == ["/usr/bin/open", "-a", "Safari"]
+            assert recorded_cmds[1] == ["/usr/bin/open", "https://example.com"]
+            assert recorded_cmds[2][:3] == ["/usr/bin/osascript", "-e", ADD_REMINDER_APPLESCRIPT]
+            assert recorded_cmds[2][3:] == ["--", 'Buy "milk" & tea', "from store"]
+            print("  [Pass 6/7] SIDE_EFFECT macOS actions confirmation-gated & argv-safe.")
+
+            # Test 7: AST-verified zero arbitrary shell execution / no eval / no exec
             tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call):
@@ -979,12 +1152,12 @@ def run_self_tests() -> bool:
                     for kw in node.keywords:
                         if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                             raise AssertionError("Disallowed subprocess call with shell=True")
-            print("  [Pass 6/6] AST-verified zero-arbitrary-shell / no-eval contract passed.")
+            print("  [Pass 7/7] AST-verified zero-arbitrary-shell / no-eval contract passed.")
         finally:
             tm.shutdown()
 
     print("=" * 72)
-    print("  >>> ALL 6 STAGE 25.3 LOCAL UTILITY & TIMER TESTS PASSED! <<<")
+    print("  >>> ALL 7 STAGE 25.3-25.4 LOCAL UTILITY & SAFETY TESTS PASSED! <<<")
     print("=" * 72)
     return True
 

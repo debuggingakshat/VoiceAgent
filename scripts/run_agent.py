@@ -15,7 +15,8 @@ import select
 import sys
 import threading
 import time
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
+from urllib.parse import urlparse
 
 # Ensure scripts directory is in sys.path so sibling imports resolve cleanly
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -44,7 +45,11 @@ from detect_speech import (
     calibrate_ambient_noise,
     listen_and_endpoint,
 )
-from builtin_tools import TimerManager, synthesize_timer_expiry_chime
+from builtin_tools import (
+    TimerManager,
+    create_builtin_tool_registry,
+    synthesize_timer_expiry_chime,
+)
 from latency_logger import EventName, LatencyLogger
 from local_tools import ToolRegistry
 from conversational_resumption import ResumptionEngine
@@ -86,6 +91,77 @@ def strip_interruption_markers(text: str) -> str:
         flags=re.IGNORECASE,
     )
     return re.sub(r"\s+", " ", cleaned).rstrip("— ").strip()
+
+
+_CANCEL_CONFIRM_PHRASES = (
+    "never mind",
+    "nevermind",
+    "do not",
+    "forget it",
+    "wait no",
+    "abort",
+    "cancel",
+    "decline",
+    "deny",
+    "don't",
+    "dont",
+    "nah",
+    "nope",
+    "no",
+    "skip",
+    "stop",
+)
+
+_APPROVE_CONFIRM_PHRASES = (
+    "go ahead",
+    "please do",
+    "do it",
+    "affirmative",
+    "confirmed",
+    "confirm",
+    "approve",
+    "proceed",
+    "yeah",
+    "yep",
+    "yup",
+    "yes",
+    "sure",
+    "okay",
+    "ok",
+)
+
+
+def format_confirmation_prompt(tool_name: str, arguments: dict[str, Any]) -> str:
+    """Build a concise spoken yes/no confirmation question for a `SIDE_EFFECT` action."""
+    if tool_name == "open_macos_app":
+        app = str(arguments.get("app_name") or "that application").strip()
+        return f"Should I open {app}? Say yes to confirm, or no to cancel."
+    if tool_name == "open_web_url":
+        raw_url = str(arguments.get("url") or "").strip()
+        host = urlparse(raw_url).netloc or "that website"
+        return f"Should I open {host} in your browser? Say yes to confirm, or no to cancel."
+    if tool_name == "add_macos_reminder":
+        title = str(arguments.get("title") or "that item").strip()
+        return f"Should I add a reminder for {title}? Say yes to confirm, or no to cancel."
+    readable = tool_name.replace("_", " ").strip()
+    return f"Action {readable} requires confirmation. Say yes to confirm, or no to cancel."
+
+
+def parse_confirmation_intent(transcript: str) -> Literal["confirm", "cancel", "unclear"]:
+    """Classify a spoken response into explicit 'confirm', 'cancel', or fail-safe 'unclear'."""
+    norm = " ".join(re.findall(r"[a-z0-9']+", transcript.lower())).strip()
+    if not norm:
+        return "unclear"
+
+    for phrase in _CANCEL_CONFIRM_PHRASES:
+        if re.search(rf"(?<![a-z0-9']){re.escape(phrase)}(?![a-z0-9'])", norm):
+            return "cancel"
+
+    for phrase in _APPROVE_CONFIRM_PHRASES:
+        if re.search(rf"(?<![a-z0-9']){re.escape(phrase)}(?![a-z0-9'])", norm):
+            return "confirm"
+
+    return "unclear"
 
 
 def print_turn_scorecard(
@@ -207,8 +283,10 @@ class VoiceAgentCoordinator:
         min_rms: float | None = None,
         wake_word: str | None = None,
         ptt: bool = False,
+        enable_tools: bool = False,
         tool_registry: ToolRegistry | None = None,
         timer_manager: TimerManager | None = None,
+        confirmation_handler: Callable[[str, dict[str, Any]], bool] | None = None,
         verbose: bool = False,
     ) -> None:
         norm_wake = normalize_wake_phrase(wake_word) if wake_word is not None else ""
@@ -247,8 +325,17 @@ class VoiceAgentCoordinator:
         self._ambient_calibrated = min_rms is not None
         self.wake_word: str | None = wake_word.strip() if wake_word is not None and norm_wake else None
         self.ptt = ptt
-        self.tool_registry: ToolRegistry | None = tool_registry
-        self.timer_manager: TimerManager | None = timer_manager
+        if tool_registry is not None:
+            self.tool_registry = tool_registry
+            self.timer_manager = timer_manager
+        elif enable_tools:
+            self.tool_registry, self.timer_manager = create_builtin_tool_registry(
+                timer_manager=timer_manager
+            )
+        else:
+            self.tool_registry = None
+            self.timer_manager = timer_manager
+        self.confirmation_handler: Callable[[str, dict[str, Any]], bool] | None = confirmation_handler
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -339,6 +426,8 @@ class VoiceAgentCoordinator:
             mode_parts.append(f"Wake-Word Gate ('{self.wake_word}')")
         elif self.ptt:
             mode_parts.append("Push-to-Talk (Space/Enter)")
+        if self.tool_registry is not None:
+            mode_parts.append(f"Local Tools ({len(self.tool_registry.names())}, Confirmation-Gated)")
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
         print(f"\033[1;32mMode:\033[0m {mode_str}")
         print(
@@ -467,6 +556,98 @@ class VoiceAgentCoordinator:
             except Exception:
                 pass
 
+    def _play_pcm_clip(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        *,
+        active_backend: AudioBackend | None = None,
+    ) -> None:
+        """Play a short mono float32 clip synchronously through active_backend or sounddevice."""
+        if len(audio) == 0:
+            return
+        if self.stream_tts and not self.streaming_pipeline.play_audio:
+            return
+        if active_backend is not None:
+            with active_audio_session(active_backend, keep_open=True):
+                offset = 0
+                block_size = 1024
+                while offset < len(audio):
+                    blk = audio[offset : offset + block_size]
+                    active_backend.write_speaker(blk, source_rate=sample_rate)
+                    offset += len(blk)
+                deadline = time.perf_counter() + (len(audio) / float(sample_rate)) + 0.2
+                while active_backend.playback_queued() > 0 and time.perf_counter() < deadline:
+                    time.sleep(0.02)
+            if active_backend.is_running():
+                active_backend.clear_capture()
+        else:
+            try:
+                sd.play(audio, samplerate=sample_rate, blocking=True)
+            except Exception:
+                pass
+
+    def request_side_effect_confirmation(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        active_backend: AudioBackend | None = None,
+        listen_fn: Callable[..., tuple[np.ndarray, dict[str, Any]] | None] = listen_and_endpoint,
+        transcribe_fn: Callable[..., tuple[str, float, str]] = transcribe,
+    ) -> bool:
+        """Ask the user aloud to confirm a `SIDE_EFFECT` action; fail closed unless explicit Yes/Confirm."""
+        prompt_text = format_confirmation_prompt(tool_name, arguments)
+        print(f"\n\033[1;93m🛡️  [Confirmation Required] {prompt_text}\033[0m", flush=True)
+
+        chunks = list(self.piper_voice.synthesize(prompt_text))
+        if chunks:
+            prompt_audio = np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32)
+            self._play_pcm_clip(
+                prompt_audio,
+                self.piper_voice.config.sample_rate,
+                active_backend=active_backend,
+            )
+
+        if active_backend is not None and active_backend.is_running():
+            active_backend.clear_capture()
+
+        listen_res = listen_fn(
+            vad=self.vad,
+            output_path=None,
+            threshold=0.5,
+            silence_threshold_ms=min(self.silence_threshold_ms, 500.0),
+            pre_roll_ms=self.pre_roll_ms,
+            listen_timeout_sec=8.0,
+            streaming_stt=None,
+            turn_predictor=None,
+            verbose=self.verbose,
+            audio_backend=active_backend,
+            keep_backend_open=active_backend is not None,
+            min_rms=self.min_rms,
+        )
+        if listen_res is None:
+            print("  \033[93m🛑 [Cancelled]\033[0m Confirmation timed out; action aborted safely.", flush=True)
+            return False
+
+        reply_audio, _ = listen_res
+        reply_tx, _, _ = transcribe_fn(reply_audio)
+        print(f"  \033[1;36m🗣️  [Confirmation Response]\033[0m \"{reply_tx}\"", flush=True)
+
+        effective_tx = reply_tx
+        if self.disfluency_parser is not None and reply_tx.strip():
+            parsed = self.disfluency_parser.parse(reply_tx)
+            if parsed.is_disfluent and parsed.normalized_text.strip():
+                effective_tx = parsed.normalized_text
+
+        intent = parse_confirmation_intent(effective_tx)
+        if intent == "confirm":
+            print(f"  \033[92m✓ [Confirmed]\033[0m Executing {tool_name}.", flush=True)
+            return True
+
+        print(f"  \033[93m🛑 [Cancelled]\033[0m Aborted {tool_name} cleanly ({intent}).", flush=True)
+        return False
+
     def announce_due_timers(self, *, active_backend: AudioBackend | None = None) -> str | None:
         """Chime and vocalize any expired background timers/alarms, returning spoken notice."""
         if self.timer_manager is None:
@@ -481,20 +662,11 @@ class VoiceAgentCoordinator:
 
         if self.stream_tts:
             sample_rate = self.streaming_pipeline.sample_rate
-            if self.streaming_pipeline.play_audio:
-                chime = synthesize_timer_expiry_chime(sample_rate)
-                if active_backend is not None:
-                    with active_audio_session(active_backend, keep_open=True):
-                        active_backend.write_speaker(chime, source_rate=sample_rate)
-                        chime_deadline = time.perf_counter() + (len(chime) / float(sample_rate)) + 0.15
-                        while active_backend.playback_queued() > 0 and time.perf_counter() < chime_deadline:
-                            time.sleep(0.02)
-                else:
-                    try:
-                        sd.play(chime, samplerate=sample_rate, blocking=True)
-                    except Exception:
-                        pass
-
+            self._play_pcm_clip(
+                synthesize_timer_expiry_chime(sample_rate),
+                sample_rate,
+                active_backend=active_backend,
+            )
             self.streaming_pipeline.output_path = alert_wav
             self.streaming_pipeline.execute_text_turn(
                 text=notice,
@@ -505,11 +677,11 @@ class VoiceAgentCoordinator:
                 keep_backend_open=active_backend is not None,
             )
         else:
-            chime = synthesize_timer_expiry_chime(22050)
-            try:
-                sd.play(chime, samplerate=22050, blocking=True)
-            except Exception:
-                pass
+            self._play_pcm_clip(
+                synthesize_timer_expiry_chime(22050),
+                22050,
+                active_backend=None,
+            )
             synthesize_and_play(
                 voice=self.piper_voice,
                 text=notice,
@@ -872,6 +1044,13 @@ class VoiceAgentCoordinator:
                 self.streaming_pipeline.output_path = output_wav
 
                 try:
+                    confirm_cb = self.confirmation_handler or (
+                        lambda t_name, t_args: self.request_side_effect_confirmation(
+                            t_name,
+                            t_args,
+                            active_backend=active_session_backend,
+                        )
+                    )
                     stream_metrics = self.streaming_pipeline.execute_turn(
                         self.llm_args,
                         messages,
@@ -889,6 +1068,7 @@ class VoiceAgentCoordinator:
                         force_webrtc=self.force_webrtc,
                         keep_backend_open=active_session_backend is not None,
                         tool_registry=self.tool_registry,
+                        confirm_side_effect=confirm_cb,
                     )
                 except Exception as error:
                     print(f"[Streaming Error] Failed during turn execution: {error}")
@@ -1043,6 +1223,13 @@ class VoiceAgentCoordinator:
                             sd.play(chime, samplerate=22050, blocking=False)
 
                         on_start, on_res = make_tool_indicator_callbacks(chime_player=_play_seq_chime)
+                        confirm_cb = self.confirmation_handler or (
+                            lambda t_name, t_args: self.request_side_effect_confirmation(
+                                t_name,
+                                t_args,
+                                active_backend=active_session_backend,
+                            )
+                        )
                         assistant_reply, llm_meta = stream_chat_with_tools(
                             self.llm_args,
                             [dict(m) for m in messages],
@@ -1050,6 +1237,7 @@ class VoiceAgentCoordinator:
                             return_metadata=True,
                             on_tool_start=on_start,
                             on_tool_result=on_res,
+                            confirm_side_effect=confirm_cb,
                         )
                     else:
                         assistant_reply, llm_meta = stream_chat(
@@ -1625,6 +1813,7 @@ def _create_coordinator_from_args(args: argparse.Namespace) -> VoiceAgentCoordin
         min_rms=getattr(args, "min_rms", None),
         wake_word=getattr(args, "wake_word", None),
         ptt=getattr(args, "ptt", False),
+        enable_tools=getattr(args, "tools", True),
         verbose=args.verbose,
     )
 
@@ -2217,6 +2406,12 @@ def main() -> None:
         action="store_true",
         default=False,
         help="enable Push-to-Talk mode activated via Space or Enter instead of continuous idle listening",
+    )
+    parser.add_argument(
+        "--tools",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable built-in allowlisted local utility tools & spoken-confirmed macOS actions (default: True)",
     )
     parser.add_argument(
         "-v",

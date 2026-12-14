@@ -604,23 +604,29 @@ def stream_chat_with_tools(
 
             # Pre-validate to extract risk tier & sanitized arguments before confirmation/indicator
             confirmed = False
+            requires_confirmation = False
             indicator_args: dict[str, Any] = {}
             try:
                 spec, indicator_args = tool_registry.validate_call(tool_name, raw_args)
-                if not spec.risk_tier.requires_confirmation:
+                requires_confirmation = spec.risk_tier.requires_confirmation
+                if not requires_confirmation:
                     confirmed = True
                 elif confirm_side_effect is not None:
                     confirmed = confirm_side_effect(spec.name, indicator_args)
             except Exception:
                 indicator_args = raw_args if isinstance(raw_args, dict) else {}
 
-            if on_tool_start is not None:
-                on_tool_start(tool_name, indicator_args, step)
-            else:
-                print(f"\n\033[1;33m⚙️  [Tool] Running {tool_name}...\033[0m", flush=True)
+            should_announce_start = (not requires_confirmation) or confirmed
+            if should_announce_start:
+                if on_tool_start is not None:
+                    on_tool_start(tool_name, indicator_args, step)
+                else:
+                    print(f"\n\033[1;33m⚙️  [Tool] Running {tool_name}...\033[0m", flush=True)
 
             result = tool_registry.execute(tool_name, raw_args, confirmed=confirmed)
-            if on_tool_result is not None:
+            if result.confirmation_required and not confirmed:
+                print(f"  \033[93m🛑 [Tool:CANCELLED]\033[0m {tool_name} denied by confirmation gate.", flush=True)
+            elif on_tool_result is not None:
                 on_tool_result(tool_name, result)
             else:
                 status_tag = "OK" if result.ok else ("CONFIRM_REQUIRED" if result.confirmation_required else "ERR")
@@ -635,14 +641,30 @@ def stream_chat_with_tools(
                     "elapsed_ms": result.elapsed_ms,
                     "timed_out": result.timed_out,
                     "confirmation_required": result.confirmation_required,
+                    "confirmed": result.confirmed,
                     "summary": result.summary,
                     "error": result.error,
                 }
             )
+            if result.confirmation_required and confirm_side_effect is not None and not confirmed:
+                tool_content = json.dumps(
+                    {
+                        "tool": tool_name,
+                        "ok": False,
+                        "cancelled_by_user": True,
+                        "summary": (
+                            f"User explicitly declined or cancelled '{tool_name}'. "
+                            "Briefly acknowledge cancellation and do not retry or ask again."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                tool_content = result.to_message_content()
             tool_msg: dict[str, Any] = {
                 "role": "tool",
                 "tool_name": tool_name,
-                "content": result.to_message_content(),
+                "content": tool_content,
             }
             if call_id:
                 tool_msg["tool_call_id"] = call_id

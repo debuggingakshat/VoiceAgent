@@ -359,6 +359,8 @@ class StreamingPipeline:
 
         # Run LLM streaming in a background thread so audio playback can run concurrently
         llm_exception: list[Exception] = []
+        confirm_gate_active = threading.Event()
+        monitor_paused_ack = threading.Event()
 
         def llm_worker() -> None:
             try:
@@ -408,6 +410,26 @@ class StreamingPipeline:
                         metrics,
                         chime_player=_play_tool_chime if tool_indicator else None,
                     )
+                    effective_confirm: Callable[[str, dict[str, Any]], bool] | None = None
+                    if confirm_side_effect is not None:
+                        confirm_fn = confirm_side_effect
+
+                        def _guarded_confirm(tool_name: str, tool_args: dict[str, Any]) -> bool:
+                            confirm_gate_active.set()
+                            monitor_paused_ack.clear()
+                            if self.play_audio and enable_barge_in and vad is not None:
+                                monitor_paused_ack.wait(timeout=0.25)
+                            try:
+                                return confirm_fn(tool_name, tool_args)
+                            finally:
+                                if self.audio_backend is not None and self.audio_backend.is_running():
+                                    self.audio_backend.clear_capture()
+                                if vad is not None:
+                                    vad.reset()
+                                confirm_gate_active.clear()
+
+                        effective_confirm = _guarded_confirm
+
                     reply, meta = stream_chat_with_tools(
                         llm_args,
                         chat_messages,
@@ -416,7 +438,7 @@ class StreamingPipeline:
                         on_token=on_token,
                         on_tool_start=on_tool_start_cb if tool_indicator else None,
                         on_tool_result=on_tool_result_cb if tool_indicator else None,
-                        confirm_side_effect=confirm_side_effect,
+                        confirm_side_effect=effective_confirm,
                         cancel_event=self.cancel_event,
                         verbose=is_verbose,
                     )
@@ -544,6 +566,14 @@ class StreamingPipeline:
                                     and not monitor_stop.is_set()
                                     and backend.is_running()
                                 ):
+                                    if confirm_gate_active.is_set():
+                                        sustained_frames = 0
+                                        interruption_data["audio_frames"].clear()
+                                        interruption_data["t_onset"] = None
+                                        monitor_paused_ack.set()
+                                        time.sleep(0.02)
+                                        continue
+
                                     # If playback physically starts on speakers, transition state
                                     if metrics["t_playback_onset"] is not None and is_pre_playback:
                                         # Playback started: clear residual buffer and reset VAD state for AEC
@@ -555,6 +585,12 @@ class StreamingPipeline:
 
                                     # Read echo-cancelled mic audio from CoreAudio hardware DSP (blocking for 512 samples)
                                     chunk_flat = backend.read_mic(FRAME_SIZE, blocking=True)
+                                    if confirm_gate_active.is_set():
+                                        sustained_frames = 0
+                                        interruption_data["audio_frames"].clear()
+                                        interruption_data["t_onset"] = None
+                                        monitor_paused_ack.set()
+                                        continue
                                     if monitor_stop.is_set() or not backend.is_running():
                                         break
                                     if self.cancel_event.is_set():
