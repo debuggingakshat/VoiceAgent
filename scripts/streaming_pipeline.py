@@ -11,6 +11,7 @@ This decouples perceptual latency (time to first audible word) from total LLM ge
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 import queue
 import sys
@@ -35,6 +36,7 @@ from chat_with_ollama import (
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_TIMEOUT_SECONDS,
     stream_chat,
+    stream_chat_with_tools,
 )
 from detect_speech import (
     DEFAULT_VAD_MODEL,
@@ -52,6 +54,51 @@ from text_chunker import TextChunker, truncate_sentence_to_duration
 
 DEFAULT_VOICE_MODEL = Path("models/piper/en_US-lessac-medium.onnx")
 DEFAULT_FALLBACK_RECOVERY_PHRASE = "I'm sorry, I had a brief delay processing that. Could you repeat your question?"
+
+
+def synthesize_tool_indicator_chime(sample_rate: int = 16000) -> np.ndarray:
+    """Synthesize a brief (~75 ms) soft click-free dual-tone chime for tool execution."""
+    note_samples = max(1, round(sample_rate * 0.0375))
+    t_note = np.arange(note_samples, dtype=np.float32) / float(sample_rate)
+    envelope = np.hanning(note_samples).astype(np.float32)
+    note_a = 0.08 * np.sin(2.0 * np.pi * 587.33 * t_note).astype(np.float32) * envelope
+    note_b = 0.08 * np.sin(2.0 * np.pi * 880.0 * t_note).astype(np.float32) * envelope
+    return np.concatenate([note_a, note_b]).astype(np.float32)
+
+
+def make_tool_indicator_callbacks(
+    metrics: dict[str, Any] | None = None,
+    *,
+    chime_player: Callable[[], None] | None = None,
+) -> tuple[Callable[[str, dict[str, Any], int], None], Callable[[str, Any], None]]:
+    """Build non-blocking terminal + audio indicator callbacks for streamed tool calls."""
+
+    def on_tool_start(tool_name: str, arguments: dict[str, Any], _step: int) -> None:
+        arg_preview = ", ".join(f"{k}={v!r}" for k, v in arguments.items())
+        if len(arg_preview) > 72:
+            arg_preview = arg_preview[:69] + "..."
+        print(
+            f"\n\033[1;33m⚙️  [Tool] Running {tool_name}({arg_preview})...\033[0m",
+            flush=True,
+        )
+        if chime_player is not None:
+            try:
+                chime_player()
+            except Exception:
+                pass
+        if metrics is not None:
+            metrics["tool_indicators_emitted"] = int(metrics.get("tool_indicators_emitted", 0)) + 1
+
+    def on_tool_result(tool_name: str, result: Any) -> None:
+        ok = bool(getattr(result, "ok", True))
+        elapsed_ms = float(getattr(result, "elapsed_ms", 0.0))
+        summary = " ".join(str(getattr(result, "summary", "")).split())
+        if len(summary) > 96:
+            summary = summary[:93] + "..."
+        mark = "\033[92m✓\033[0m" if ok else "\033[91m✗\033[0m"
+        print(f"  {mark} [Tool] {tool_name} ({elapsed_ms:.1f} ms): {summary}", flush=True)
+
+    return on_tool_start, on_tool_result
 
 
 class StreamingPipeline:
@@ -205,7 +252,7 @@ class StreamingPipeline:
     def execute_turn(
         self,
         llm_args: argparse.Namespace,
-        messages: list[dict[str, str]],
+        messages: Sequence[Mapping[str, Any]],
         vad: SileroVAD | None = None,
         enable_barge_in: bool = True,
         interruption_watermark_ms: float = 96.0,
@@ -220,6 +267,9 @@ class StreamingPipeline:
         direct_text: str | None = None,
         force_webrtc: bool = False,
         keep_backend_open: bool = False,
+        tool_registry: Any | None = None,
+        confirm_side_effect: Callable[[str, dict[str, Any]], bool] | None = None,
+        tool_indicator: bool = True,
     ) -> dict[str, Any]:
         """Execute one complete streaming turn with overlapped LLM, TTS, and playback."""
         self.reset()
@@ -263,6 +313,9 @@ class StreamingPipeline:
             "loop_type": None,
             "stream_stalled": False,
             "stall_error": None,
+            "tool_calls_executed": [],
+            "tool_steps": 0,
+            "tool_indicators_emitted": 0,
         }
 
         # Start background TTS synthesis worker
@@ -336,18 +389,52 @@ class StreamingPipeline:
                     return
 
                 is_verbose = getattr(llm_args, "verbose", True)
-                reply, meta = stream_chat(
-                    llm_args,
-                    messages,
-                    return_metadata=True,
-                    on_token=on_token,
-                    cancel_event=self.cancel_event,
-                    verbose=is_verbose,
-                )
+                chat_messages: list[dict[str, Any]] = [dict(m) for m in messages]
+                if tool_registry is not None:
+                    def _play_tool_chime() -> None:
+                        backend_ref = self.audio_backend
+                        if (
+                            tool_indicator
+                            and self.play_audio
+                            and backend_ref is not None
+                            and backend_ref.is_running()
+                            and not self.cancel_event.is_set()
+                            and metrics.get("t_playback_onset") is None
+                        ):
+                            chime = synthesize_tool_indicator_chime(self.sample_rate)
+                            backend_ref.write_speaker(chime, source_rate=self.sample_rate)
+
+                    on_tool_start_cb, on_tool_result_cb = make_tool_indicator_callbacks(
+                        metrics,
+                        chime_player=_play_tool_chime if tool_indicator else None,
+                    )
+                    reply, meta = stream_chat_with_tools(
+                        llm_args,
+                        chat_messages,
+                        tool_registry,
+                        return_metadata=True,
+                        on_token=on_token,
+                        on_tool_start=on_tool_start_cb if tool_indicator else None,
+                        on_tool_result=on_tool_result_cb if tool_indicator else None,
+                        confirm_side_effect=confirm_side_effect,
+                        cancel_event=self.cancel_event,
+                        verbose=is_verbose,
+                    )
+                else:
+                    reply, meta = stream_chat(
+                        llm_args,
+                        chat_messages,
+                        return_metadata=True,
+                        on_token=on_token,
+                        cancel_event=self.cancel_event,
+                        verbose=is_verbose,
+                    )
                 metrics["t_llm_stream_end"] = meta.get("t_stream_end", time.perf_counter())
                 metrics["t_llm_first_token"] = meta.get("t_first_token")
                 metrics["assistant_reply"] = reply
                 metrics["llm_meta"] = meta
+                metrics["tool_calls_executed"] = meta.get("tool_calls_executed", [])
+                metrics["tool_steps"] = int(meta.get("tool_steps", 0))
 
                 if not self.cancel_event.is_set():
                     # Flush any remaining text in the chunker buffer

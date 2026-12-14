@@ -31,6 +31,7 @@ from chat_with_ollama import (
     DEFAULT_MODEL as DEFAULT_OLLAMA_MODEL,
     DEFAULT_SYSTEM_PROMPT,
     stream_chat,
+    stream_chat_with_tools,
     warm_ollama_model,
 )
 from detect_speech import (
@@ -44,6 +45,7 @@ from detect_speech import (
     listen_and_endpoint,
 )
 from latency_logger import EventName, LatencyLogger
+from local_tools import ToolRegistry
 from conversational_resumption import ResumptionEngine
 from disfluency_repair import (
     MODE_HYBRID,
@@ -51,7 +53,11 @@ from disfluency_repair import (
     MODE_STEERING,
     DisfluencyParser,
 )
-from streaming_pipeline import StreamingPipeline
+from streaming_pipeline import (
+    StreamingPipeline,
+    make_tool_indicator_callbacks,
+    synthesize_tool_indicator_chime,
+)
 from streaming_stt import StreamingSTT
 from text_chunker import is_stall_phrase
 from turn_predictor import TurnPredictor
@@ -145,6 +151,11 @@ def print_turn_scorecard(
         cat = disfluency_meta.get("pivot_category", "")
         lat_us = float(disfluency_meta.get("latency_ms", 0.0)) * 1000.0
         print(f"│  • \033[1;95mCognitive NLP:\033[0m Disfluency Repaired ({cat}) | Pruned '{rep}' -> '{rpr}' ({lat_us:.1f}µs)")
+    tool_calls = meta.get("tool_calls_executed") or []
+    if tool_calls:
+        names = ", ".join(str(tc.get("tool") or tc.get("name") or "unknown") for tc in tool_calls)
+        tool_ms = sum(float(tc.get("elapsed_ms", 0.0)) for tc in tool_calls)
+        print(f"│  • \033[1;33mTools:\033[0m   {len(tool_calls)} call(s) ({names}) | exec: {tool_ms:.1f} ms")
     if output_tokens > 0:
         speed_str = f"{tok_per_sec:.1f} tok/s" if tok_per_sec > 0 else "N/A"
         print(f"│  • \033[1mTokens:\033[0m  {output_tokens} output tokens ({speed_str}) | LLM gen: {llm_total_ms:.1f} ms (load: {load_ms:.1f} ms)")
@@ -195,6 +206,7 @@ class VoiceAgentCoordinator:
         min_rms: float | None = None,
         wake_word: str | None = None,
         ptt: bool = False,
+        tool_registry: ToolRegistry | None = None,
         verbose: bool = False,
     ) -> None:
         norm_wake = normalize_wake_phrase(wake_word) if wake_word is not None else ""
@@ -233,6 +245,7 @@ class VoiceAgentCoordinator:
         self._ambient_calibrated = min_rms is not None
         self.wake_word: str | None = wake_word.strip() if wake_word is not None and norm_wake else None
         self.ptt = ptt
+        self.tool_registry: ToolRegistry | None = tool_registry
         self.verbose = verbose
         self.history: list[dict[str, str]] = []
         self.turn_counter = 0
@@ -777,6 +790,7 @@ class VoiceAgentCoordinator:
                         enable_lexical_backchannel=self.enable_lexical_backchannel,
                         force_webrtc=self.force_webrtc,
                         keep_backend_open=active_session_backend is not None,
+                        tool_registry=self.tool_registry,
                     )
                 except Exception as error:
                     print(f"[Streaming Error] Failed during turn execution: {error}")
@@ -810,6 +824,10 @@ class VoiceAgentCoordinator:
             collector.set_metadata("tts_audio_duration_sec", stream_metrics.get("audio_duration_sec"))
             collector.set_metadata("chunks_synthesized", stream_metrics.get("chunks_synthesized"))
             collector.set_metadata("chunks_played", stream_metrics.get("chunks_played"))
+            tool_calls_exec = llm_meta.get("tool_calls_executed") or stream_metrics.get("tool_calls_executed") or []
+            if tool_calls_exec:
+                collector.set_metadata("tool_calls_executed", tool_calls_exec)
+                collector.set_metadata("tool_steps", len(tool_calls_exec))
             spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
             if stream_metrics.get("interrupted"):
                 interrupt_lat = stream_metrics.get("interruption_latency_ms", 0.0)
@@ -921,11 +939,26 @@ class VoiceAgentCoordinator:
                 t_llm_start = time.perf_counter()
                 collector.record_event(EventName.LLM_REQUEST_START, t_llm_start)
                 try:
-                    llm_result = stream_chat(self.llm_args, messages, return_metadata=True)
-                    if isinstance(llm_result, tuple):
-                        assistant_reply, llm_meta = llm_result
+                    if self.tool_registry is not None:
+                        def _play_seq_chime() -> None:
+                            chime = synthesize_tool_indicator_chime(22050)
+                            sd.play(chime, samplerate=22050, blocking=False)
+
+                        on_start, on_res = make_tool_indicator_callbacks(chime_player=_play_seq_chime)
+                        assistant_reply, llm_meta = stream_chat_with_tools(
+                            self.llm_args,
+                            [dict(m) for m in messages],
+                            self.tool_registry,
+                            return_metadata=True,
+                            on_tool_start=on_start,
+                            on_tool_result=on_res,
+                        )
                     else:
-                        assistant_reply, llm_meta = llm_result, {}
+                        assistant_reply, llm_meta = stream_chat(
+                            self.llm_args,
+                            [dict(m) for m in messages],
+                            return_metadata=True,
+                        )
                     assistant_reply = assistant_reply.strip()
                 except Exception as error:
                     print(f"[LLM Error] Failed to generate response: {error}")
@@ -942,6 +975,9 @@ class VoiceAgentCoordinator:
                 collector.set_metadata("prompt_tokens", llm_meta.get("prompt_tokens"))
                 collector.set_metadata("output_tokens", llm_meta.get("output_tokens"))
                 collector.set_metadata("ollama_load_ms", llm_meta.get("load_duration_ms"))
+                if llm_meta.get("tool_calls_executed"):
+                    collector.set_metadata("tool_calls_executed", llm_meta.get("tool_calls_executed"))
+                    collector.set_metadata("tool_steps", len(llm_meta.get("tool_calls_executed", [])))
 
                 if not assistant_reply:
                     print("[LLM] Empty response returned; skipping synthesis.")

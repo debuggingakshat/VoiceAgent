@@ -46,10 +46,12 @@ def milliseconds(nanoseconds: int | float | None) -> str:
 
 
 def request_body(
-    args: argparse.Namespace, messages: list[dict[str, str]]
+    args: argparse.Namespace,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
 ) -> bytes:
     """Build one explicit, streamed Ollama chat request."""
-    payload = {
+    payload: dict[str, Any] = {
         "model": args.model,
         "messages": [{"role": "system", "content": args.system}, *messages],
         "think": False,
@@ -57,6 +59,8 @@ def request_body(
         "stream": True,
         "options": GENERATION_OPTIONS,
     }
+    if tools:
+        payload["tools"] = tools
     return json.dumps(payload).encode("utf-8")
 
 
@@ -295,53 +299,66 @@ def print_final_metrics(
 @overload
 def stream_chat(
     args: argparse.Namespace,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     return_metadata: Literal[False] = False,
     on_token: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     verbose: bool = True,
+    tools: list[dict[str, Any]] | None = None,
+    print_prefix: bool = True,
 ) -> str: ...
 
 
 @overload
 def stream_chat(
     args: argparse.Namespace,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     return_metadata: Literal[True],
     on_token: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     verbose: bool = True,
+    tools: list[dict[str, Any]] | None = None,
+    print_prefix: bool = True,
 ) -> tuple[str, dict[str, Any]]: ...
 
 
 def stream_chat(
     args: argparse.Namespace,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     return_metadata: bool = False,
     on_token: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     verbose: bool = True,
+    tools: list[dict[str, Any]] | None = None,
+    print_prefix: bool = True,
 ) -> str | tuple[str, dict[str, Any]]:
     """Print one assistant reply as chunks arrive and return its full text (and optional metadata)."""
     request = Request(
         args.endpoint,
-        data=request_body(args, messages),
+        data=request_body(args, messages, tools=tools),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     request_started = time.perf_counter()
     first_text_seconds: float | None = None
     text_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
     final_chunk: dict[str, Any] | None = None
     in_thinking_block = False
+    prefix_printed = False
 
-    if verbose:
-        print(f"Model: {args.model}")
-        print(f"Endpoint: {args.endpoint}")
-        print(f"Keep-alive: {args.keep_alive}")
-        print("Assistant: ", end="", flush=True)
-    else:
-        print("\033[1;92m🤖 Assistant:\033[0m ", end="", flush=True)
+    def _ensure_prefix() -> None:
+        nonlocal prefix_printed
+        if not print_prefix or prefix_printed:
+            return
+        prefix_printed = True
+        if verbose:
+            print(f"Model: {args.model}")
+            print(f"Endpoint: {args.endpoint}")
+            print(f"Keep-alive: {args.keep_alive}")
+            print("Assistant: ", end="", flush=True)
+        else:
+            print("\033[1;92m🤖 Assistant:\033[0m ", end="", flush=True)
 
     with urlopen(request, timeout=args.timeout) as response:
         # Per-chunk read timeout prevents stream deadlocks if Ollama pauses mid-generation
@@ -364,8 +381,15 @@ def stream_chat(
                 except json.JSONDecodeError as error:
                     raise RuntimeError("Ollama returned an invalid JSON stream.") from error
 
+                message_obj = chunk.get("message") or {}
+                chunk_calls = message_obj.get("tool_calls") or []
+                if isinstance(chunk_calls, list) and chunk_calls:
+                    for tc in chunk_calls:
+                        if isinstance(tc, dict):
+                            tool_calls.append(tc)
+
                 # Ignore dedicated Ollama thinking fields if present
-                content = chunk.get("message", {}).get("content", "")
+                content = message_obj.get("content", "") or ""
 
                 # Filter out inline <think> ... </think> reasoning blocks
                 if "<think>" in content:
@@ -379,6 +403,7 @@ def stream_chat(
                     continue
 
                 if content:
+                    _ensure_prefix()
                     if first_text_seconds is None and content.strip():
                         first_text_seconds = time.perf_counter() - request_started
                     text_parts.append(content)
@@ -388,10 +413,10 @@ def stream_chat(
 
                 if chunk.get("done") is True:
                     final_chunk = chunk
-        except Exception as stream_err:
+        except Exception:
             if cancel_event is not None and cancel_event.is_set():
                 pass
-            elif not text_parts:
+            elif not text_parts and not tool_calls:
                 raise
             else:
                 # Gracefully recover if Ollama stream drops mid-sentence
@@ -409,6 +434,7 @@ def stream_chat(
             "t_first_token": t_first_token,
             "t_stream_end": time.perf_counter(),
             "cancelled": True,
+            "tool_calls": tool_calls,
             "prompt_tokens": None,
             "output_tokens": len(text_parts),
             "total_duration_ms": total_seconds * 1000.0,
@@ -420,7 +446,7 @@ def stream_chat(
     if final_chunk is None:
         raise RuntimeError("Ollama ended the stream without a final done chunk.")
 
-    if verbose:
+    if verbose and not tool_calls:
         print_final_metrics(
             final_chunk,
             first_text_seconds=first_text_seconds,
@@ -437,6 +463,7 @@ def stream_chat(
         "t_stream_end": request_started + total_seconds,
         "ttft_ms": first_text_seconds * 1000.0 if first_text_seconds is not None else None,
         "total_ms": total_seconds * 1000.0,
+        "tool_calls": tool_calls,
         "prompt_tokens": final_chunk.get("prompt_eval_count", 0),
         "cached_prompt_tokens": final_chunk.get("prompt_eval_cached_count", 0),
         "output_tokens": final_chunk.get("eval_count", 0),
@@ -445,6 +472,207 @@ def stream_chat(
         "eval_duration_ms": (final_chunk.get("eval_duration") or 0) / 1_000_000.0,
     }
     return full_text, metadata
+
+
+@overload
+def stream_chat_with_tools(
+    args: argparse.Namespace,
+    messages: list[dict[str, Any]],
+    tool_registry: Any,
+    *,
+    return_metadata: Literal[False] = False,
+    on_token: Callable[[str], None] | None = None,
+    on_tool_start: Callable[[str, dict[str, Any], int], None] | None = None,
+    on_tool_result: Callable[[str, Any], None] | None = None,
+    confirm_side_effect: Callable[[str, dict[str, Any]], bool] | None = None,
+    cancel_event: threading.Event | None = None,
+    max_tool_steps: int = 4,
+    verbose: bool = True,
+) -> str: ...
+
+
+@overload
+def stream_chat_with_tools(
+    args: argparse.Namespace,
+    messages: list[dict[str, Any]],
+    tool_registry: Any,
+    *,
+    return_metadata: Literal[True],
+    on_token: Callable[[str], None] | None = None,
+    on_tool_start: Callable[[str, dict[str, Any], int], None] | None = None,
+    on_tool_result: Callable[[str, Any], None] | None = None,
+    confirm_side_effect: Callable[[str, dict[str, Any]], bool] | None = None,
+    cancel_event: threading.Event | None = None,
+    max_tool_steps: int = 4,
+    verbose: bool = True,
+) -> tuple[str, dict[str, Any]]: ...
+
+
+def stream_chat_with_tools(
+    args: argparse.Namespace,
+    messages: list[dict[str, Any]],
+    tool_registry: Any,
+    *,
+    return_metadata: bool = False,
+    on_token: Callable[[str], None] | None = None,
+    on_tool_start: Callable[[str, dict[str, Any], int], None] | None = None,
+    on_tool_result: Callable[[str, Any], None] | None = None,
+    confirm_side_effect: Callable[[str, dict[str, Any]], bool] | None = None,
+    cancel_event: threading.Event | None = None,
+    max_tool_steps: int = 4,
+    verbose: bool = True,
+) -> str | tuple[str, dict[str, Any]]:
+    """Run streaming Ollama chat supporting multi-step allowlisted tool calls and final TTS summary."""
+    tools_payload = tool_registry.ollama_tools() if tool_registry is not None else []
+    if not tools_payload:
+        if return_metadata:
+            return stream_chat(
+                args,
+                messages,
+                return_metadata=True,
+                on_token=on_token,
+                cancel_event=cancel_event,
+                verbose=verbose,
+            )
+        return stream_chat(
+            args,
+            messages,
+            return_metadata=False,
+            on_token=on_token,
+            cancel_event=cancel_event,
+            verbose=verbose,
+        )
+
+    working_messages: list[dict[str, Any]] = [dict(m) for m in messages]
+    tool_records: list[dict[str, Any]] = []
+    agg_prompt = 0
+    agg_cached = 0
+    agg_output = 0
+    agg_load_ms = 0.0
+    agg_prompt_eval_ms = 0.0
+    agg_eval_ms = 0.0
+    t_overall_start: float | None = None
+    last_meta: dict[str, Any] = {}
+    final_text = ""
+
+    for step in range(max_tool_steps + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        pass_tools = tools_payload if step < max_tool_steps else None
+        round_text, round_meta = stream_chat(
+            args,
+            working_messages,
+            return_metadata=True,
+            on_token=on_token,
+            cancel_event=cancel_event,
+            verbose=verbose,
+            tools=pass_tools,
+            print_prefix=True,
+        )
+        last_meta = round_meta
+        if t_overall_start is None:
+            t_overall_start = float(round_meta.get("t_request_start") or time.perf_counter())
+
+        agg_prompt += int(round_meta.get("prompt_tokens") or 0)
+        agg_cached += int(round_meta.get("cached_prompt_tokens") or 0)
+        agg_output += int(round_meta.get("output_tokens") or 0)
+        agg_load_ms += float(round_meta.get("load_duration_ms") or 0.0)
+        agg_prompt_eval_ms += float(round_meta.get("prompt_eval_duration_ms") or 0.0)
+        agg_eval_ms += float(round_meta.get("eval_duration_ms") or 0.0)
+
+        round_calls = round_meta.get("tool_calls") or []
+        if not round_calls:
+            final_text = round_text
+            break
+
+        # Assistant emitted tool call(s): append assistant turn and execute tools safely
+        working_messages.append(
+            {
+                "role": "assistant",
+                "content": round_text,
+                "tool_calls": round_calls,
+            }
+        )
+
+        for tc in round_calls:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            fn_obj = tc.get("function") or {}
+            tool_name = str(fn_obj.get("name") or "").strip()
+            raw_args = fn_obj.get("arguments")
+            call_id = tc.get("id")
+
+            # Pre-validate to extract risk tier & sanitized arguments before confirmation/indicator
+            confirmed = False
+            indicator_args: dict[str, Any] = {}
+            try:
+                spec, indicator_args = tool_registry.validate_call(tool_name, raw_args)
+                if not spec.risk_tier.requires_confirmation:
+                    confirmed = True
+                elif confirm_side_effect is not None:
+                    confirmed = confirm_side_effect(spec.name, indicator_args)
+            except Exception:
+                indicator_args = raw_args if isinstance(raw_args, dict) else {}
+
+            if on_tool_start is not None:
+                on_tool_start(tool_name, indicator_args, step)
+            else:
+                print(f"\n\033[1;33m⚙️  [Tool] Running {tool_name}...\033[0m", flush=True)
+
+            result = tool_registry.execute(tool_name, raw_args, confirmed=confirmed)
+            if on_tool_result is not None:
+                on_tool_result(tool_name, result)
+            else:
+                status_tag = "OK" if result.ok else ("CONFIRM_REQUIRED" if result.confirmation_required else "ERR")
+                detail = result.summary or result.error
+                print(f"\033[2m✓ [Tool:{status_tag}] {tool_name} ({result.elapsed_ms:.1f} ms): {detail}\033[0m")
+
+            tool_records.append(
+                {
+                    "tool": tool_name,
+                    "ok": result.ok,
+                    "risk_tier": result.risk_tier.value,
+                    "elapsed_ms": result.elapsed_ms,
+                    "timed_out": result.timed_out,
+                    "confirmation_required": result.confirmation_required,
+                    "summary": result.summary,
+                    "error": result.error,
+                }
+            )
+            tool_msg: dict[str, Any] = {
+                "role": "tool",
+                "tool_name": tool_name,
+                "content": result.to_message_content(),
+            }
+            if call_id:
+                tool_msg["tool_call_id"] = call_id
+            working_messages.append(tool_msg)
+
+        if step == max_tool_steps:
+            final_text = round_text
+
+    if not return_metadata:
+        return final_text
+
+    t_start = t_overall_start if t_overall_start is not None else time.perf_counter()
+    t_end = float(last_meta.get("t_stream_end") or time.perf_counter())
+    t_first = last_meta.get("t_first_token")
+    return final_text, {
+        "t_request_start": t_start,
+        "t_first_token": t_first,
+        "t_stream_end": t_end,
+        "ttft_ms": ((t_first - t_start) * 1000.0) if t_first is not None else None,
+        "total_ms": (t_end - t_start) * 1000.0,
+        "cancelled": bool(last_meta.get("cancelled", False)),
+        "tool_calls_executed": tool_records,
+        "tool_steps": len(tool_records),
+        "prompt_tokens": agg_prompt,
+        "cached_prompt_tokens": agg_cached,
+        "output_tokens": agg_output,
+        "load_duration_ms": agg_load_ms,
+        "prompt_eval_duration_ms": agg_prompt_eval_ms,
+        "eval_duration_ms": agg_eval_ms,
+    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -489,6 +717,11 @@ def parse_args() -> argparse.Namespace:
         "--test-warmup",
         action="store_true",
         help="verify Ollama health probe and KV cache pre-warm payload cleanly",
+    )
+    parser.add_argument(
+        "--test-tools",
+        action="store_true",
+        help="verify multi-step Ollama streaming tool_calls dispatch cleanly",
     )
     return parser.parse_args()
 
@@ -668,10 +901,118 @@ def run_warmup_self_tests() -> bool:
     return True
 
 
+def run_tool_loop_self_tests() -> bool:
+    """Verify Stage 25.2 streamed tool_calls detection, tool execution, and spoken summary loop."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from local_tools import RiskTier, ToolParamSpec, ToolRegistry, ToolSpec
+
+    print("\n--- Running Streaming Ollama Tool-Call Loop Self-Tests ---")
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="lookup_time",
+            description="Return local clock reading.",
+            risk_tier=RiskTier.READ_ONLY,
+            handler=lambda zone="local": {"time": "11:15 PM", "summary": f"It is 11:15 PM ({zone})."},
+            params=(
+                ToolParamSpec(
+                    name="zone",
+                    param_type="string",
+                    description="Timezone label",
+                    required=False,
+                    default="local",
+                ),
+            ),
+        )
+    )
+
+    seen_requests: list[dict[str, Any]] = []
+
+    class _MockToolServer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_requests.append(body)
+            round_idx = len(seen_requests)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            if round_idx == 1:
+                chunks = [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_time_1",
+                                    "function": {"index": 0, "name": "lookup_time", "arguments": {"zone": "IST"}},
+                                }
+                            ],
+                        },
+                        "done": True,
+                        "prompt_eval_count": 90,
+                        "eval_count": 12,
+                    }
+                ]
+            else:
+                chunks = [
+                    {"message": {"role": "assistant", "content": "It is "}, "done": False},
+                    {"message": {"role": "assistant", "content": "11:15 PM IST."}, "done": True, "prompt_eval_count": 120, "eval_count": 8},
+                ]
+            for c in chunks:
+                self.wfile.write((json.dumps(c) + "\n").encode("utf-8"))
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockToolServer)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        args = argparse.Namespace(
+            model=DEFAULT_MODEL,
+            system="You are concise.",
+            keep_alive="10m",
+            endpoint=f"http://127.0.0.1:{port}/api/chat",
+            timeout=10.0,
+            verbose=False,
+        )
+        starts: list[tuple[str, dict[str, Any], int]] = []
+        tokens: list[str] = []
+        reply, meta = stream_chat_with_tools(
+            args,
+            [{"role": "user", "content": "What time is it?"}],
+            registry,
+            return_metadata=True,
+            on_token=tokens.append,
+            on_tool_start=lambda n, a, s: starts.append((n, a, s)),
+            on_tool_result=lambda _n, _r: None,
+            verbose=False,
+        )
+        print()
+        assert len(seen_requests) == 2
+        assert seen_requests[0]["tools"][0]["function"]["name"] == "lookup_time"
+        tool_msgs = [m for m in seen_requests[1]["messages"] if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1 and "11:15 PM (IST)" in tool_msgs[0]["content"]
+        assert starts == [("lookup_time", {"zone": "IST"}, 0)]
+        assert reply == "It is 11:15 PM IST." and "".join(tokens) == "It is 11:15 PM IST."
+        assert meta["tool_steps"] == 1 and meta["tool_calls_executed"][0]["ok"] is True
+        print("  [Pass 1/1] Multi-step streamed tool_calls & follow-up summary verified cleanly.")
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=1.0)
+    return True
+
+
 def main() -> None:
     args = parse_args()
     if args.test_warmup:
         sys.exit(0 if run_warmup_self_tests() else 1)
+    if args.test_tools:
+        sys.exit(0 if run_tool_loop_self_tests() else 1)
     if args.timeout <= 0:
         raise SystemExit("Timeout must be greater than zero.")
     if args.max_history_turns <= 0:
