@@ -7,9 +7,9 @@
 [![Latency: Sub-Second](https://img.shields.io/badge/Turn--Latency-%3C%201000ms-brightgreen)](https://github.com/debuggingakshat/VoiceAgent)
 [![Inference: 100% Local](https://img.shields.io/badge/Inference-100%25%20Local%20(%240.00)-orange)](https://github.com/debuggingakshat/VoiceAgent)
 
-A high-performance, **100% local, zero-cost, full-duplex conversational voice agent and long-audio transcription utility** engineered from scratch for Apple Silicon (macOS).
+A high-performance, **100% local, zero-cost, full-duplex conversational voice agent, tool-calling assistant, and long-audio transcription utility** engineered from scratch for Apple Silicon (macOS).
 
-`VoiceAgent` delivers sub-second conversational turn-taking, headphone-free speaker playback via hardware Acoustic Echo Cancellation (AEC), click-free audio DSP, two-tier semantic backchannel discrimination (the *"Uh-huh"* vs *"Stop"* problem), Zero-LLM overlap resumption, sub-10µs cognitive disfluency self-correction, and an interactive arrow-key launcher that also transcribes 30-minute+ audio files cleanly at >40x real-time.
+`VoiceAgent` delivers sub-second conversational turn-taking, headphone-free speaker playback via hardware Acoustic Echo Cancellation (AEC), click-free audio DSP, two-tier semantic backchannel discrimination (the *"Uh-huh"* vs *"Stop"* problem), Zero-LLM overlap resumption, sub-10µs cognitive disfluency self-correction, confirmation-gated local macOS tool execution, and an interactive arrow-key launcher that also transcribes 30-minute+ audio files cleanly at >40x real-time.
 
 ---
 
@@ -47,9 +47,15 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
                  ▼ (Normal Turn)                 ▼ (Resume Intent: "Continue")
    ┌───────────────────────────┐   ┌───────────────────────────┐
    │    Ollama (Qwen 4B)       │   │  Zero-LLM Resumption Engine│
-   │ Streaming Token Interface │   │  3-Word Overlap Rewind    │
+   │ Streaming Tools & Chat    │   │  3-Word Overlap Rewind    │
    └─────────────┬─────────────┘   └─────────────┬─────────────┘
-                 │ (Earliest Sentence Chunk)     │ (TTFA: 27.8 ms)
+                 │ (Allowlisted Tool Gate)       │ (TTFA: 27.8 ms)
+                 ▼ (Optional: Read / Yes-No Confirm)
+   ┌───────────────────────────┐
+   │  Local Tool & Timer Engine│
+   │ 10 Read + 3 Gated Actions │
+   └─────────────┬─────────────┘
+                 │ (Spoken Summary Chunk)
                  └───────────────┬───────────────┘
                                  │
          ┌───────────────────────┴───────────────────────────────────────────────┐
@@ -109,7 +115,15 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 - **Startup ~300 ms Ambient Noise Calibration & RMS Gate**: Measures quiet-room baseline energy (`median + peak RMS` with startup outlier guard, clamped to `[0.002, 0.030]`) and enforces an adaptive `min_rms` energy floor alongside Silero VAD probabilities (`--ambient-calibration` / `--min-rms`) to reject HVAC hum and distant TV murmur without clipping close-talk speech.
 - **Optional Wake-Word & Push-to-Talk Gating**: Keeps continuous hands-free listening as the default while supporting `--wake-word PHRASE` (including single-breath queries like *"Hey agent, what time is it?"*) and `--ptt` (`Space`/`Enter` start and optional early-send in raw POSIX terminals).
 
-### 8. Long-Audio File Transcription Pipeline & Interactive Launcher
+### 8. Local Tool Calling, Background Timers & Confirmation-Gated Actions
+- **Zero-Shell Typed Registry ([scripts/local_tools.py](scripts/local_tools.py))**: Exports strict OpenAI/Ollama JSON schemas (`additionalProperties: false`, parameter type/bound/regex/enum checks, NUL/control-byte filtering, bool-as-int guard, and explicit `RiskTier.READ_ONLY` vs. `RiskTier.SIDE_EFFECT`), blocking unknown tools and isolating execution behind non-blocking worker timeouts (`5 s`). AST-verified with zero `eval`, `exec`, `os.system`, or `shell=True`.
+- **Streaming Tool Loop & Non-Blocking Indicators ([scripts/chat_with_ollama.py](scripts/chat_with_ollama.py), [scripts/streaming_pipeline.py](scripts/streaming_pipeline.py))**: Streams bounded multi-step `tool_calls` from `qwen3:4b-instruct`, emits a gentle 75 ms audio chime + terminal status indicator during tool runs, preserves whole tool-call traces across multi-turn conversation history (`97.7%` prompt KV cache hit rate across follow-up turns), and streams the final spoken summary directly into Piper TTS.
+- **13 Built-In macOS Utilities & Background Timers ([scripts/builtin_tools.py](scripts/builtin_tools.py))**:
+  - `READ_ONLY` (10): `get_current_datetime`, `get_battery_status` (`pmset -g batt`), `get_wifi_status` (`ipconfig`/`networksetup` with honest macOS `<redacted>` SSID privacy reporting), `get_disk_space`, `read_clipboard` (`pbpaste`, bounded preview), `search_workspace_notes` (symlink-escape/traversal-safe lookup), plus `TimerManager` countdowns and alarms (`set_timer`, `set_alarm`, `list_timers`, `cancel_timer`) that wake idle or wake-word listening cleanly with a click-free 480 ms chime and spoken expiry notice.
+  - `SIDE_EFFECT` (3): `open_macos_app` (strict desktop app allowlist via `/usr/bin/open -a`), `open_web_url` (`http://`/`https://`-validated `/usr/bin/open`), and `add_macos_reminder` (`osascript -e ... -- title notes` via `on run argv` without string interpolation).
+- **Spoken Yes/No Confirmation Gate ([scripts/run_agent.py](scripts/run_agent.py))**: Temporarily pauses the barge-in mic monitor while asking aloud (`"Should I open Safari? Say yes to confirm, or no to cancel."`), requires explicit `"Yes"`/`"Confirm"`, cancels cleanly on `"No"`/`"Cancel"`/`"Stop"`/`"Wait no"` or timeout (fail-closed), and pairs with disfluency normalization (e.g., *"Set a timer for 10 minutes... wait no, 15 minutes"* schedules a 15-minute timer).
+
+### 9. Long-Audio File Transcription Pipeline & Interactive Launcher
 - **Arrow-Key POSIX Launcher (`termios`/`tty`)**: Running `scripts/run_agent.py` opens a zero-dependency interactive menu (`Live Voice Agent`, `Audio File Transcription`, `Quit`), handles non-TTY environments safely without a blind Enter default, and loops cleanly back as `Transcribe Another Audio File` after finishing.
 - **Cross-Format Zero-Dependency Ingestion ([scripts/audio_ingest.py](scripts/audio_ingest.py))**: Normalizes multi-rate WAVs via SciPy polyphase resampling (`direct-pcm16-16k` pass-through when already 16 kHz mono PCM16) and compressed `.m4a`/`.mp3`/`.aac`/`.caf`/`.aiff`/`.flac` files via native macOS `/usr/bin/afconvert` (or `ffmpeg` fallback) with guaranteed temporary file cleanup.
 - **Pause-Aware Silero VAD Chunker ([scripts/audio_chunker.py](scripts/audio_chunker.py))**: Uses a zero-allocation `SileroVAD` ring buffer and vectorized RMS to scan **30 minutes (`56,250` frames) in ~4.0 s**, segmenting along natural silence valleys ($\ge 300\text{ ms}$) with a hard `28 s` Whisper ceiling while skipping dead silences.
@@ -226,9 +240,10 @@ uv run python scripts/run_agent.py
 # Bypass the menu and start Live Voice Agent directly
 uv run python scripts/run_agent.py --live
 
-# Live Voice Agent with wake-word gating or Push-to-Talk (Space / Enter)
+# Live Voice Agent with wake-word gating, Push-to-Talk, or tools disabled
 uv run python scripts/run_agent.py --live --wake-word "hey agent"
 uv run python scripts/run_agent.py --live --ptt
+uv run python scripts/run_agent.py --live --no-tools
 
 # Open the file picker / drag-and-drop prompt directly
 uv run python scripts/run_agent.py --transcribe
@@ -293,6 +308,7 @@ uv run python scripts/run_agent.py [OPTIONS]
 | `--min-rms` | `None` | Explicit minimum RMS energy floor gate alongside VAD (skips startup calibration). |
 | `--wake-word` | `None` | Optional wake phrase (e.g., `"hey agent"`) gating idle listening before LLM turns. |
 | `--ptt` | `False` | Enable `Space`/`Enter` Push-to-Talk activation instead of continuous idle listening. |
+| `--tools` / `--no-tools` | `True` | Enable allowlisted local utility tools, background timers, and confirmation-gated macOS actions. |
 | `--verbose`, `-v` | `False` | Display raw token metrics, chunk logs, and debug frames. |
 
 ---
@@ -334,6 +350,12 @@ uv run python scripts/run_agent.py --test-menu
 # Runaway LLM repetition detector & socket stall watchdog
 uv run python scripts/test_runaway_defense.py
 
+# Allowlisted local tool schemas, macOS utilities, confirmation gate & disfluency dispatch
+uv run python scripts/local_tools.py --test
+uv run python scripts/builtin_tools.py --test
+uv run python scripts/chat_with_ollama.py --test-tools
+uv run python scripts/test_local_tools.py
+
 # Audio file transcription pipeline, 30-min Silero scan (< 5s), opt-in export & PTY menu
 uv run python scripts/test_transcribe_file.py
 ```
@@ -360,9 +382,11 @@ VoiceAgent/
 │   ├── detect_speech.py                  # Silero VAD endpointing, ambient calibration & RMS energy gate
 │   ├── turn_predictor.py                 # Dynamic 288ms prosodic/syntactic turn predictor
 │   ├── transcribe_audio.py               # Whisper.cpp persistent server interface
-│   ├── chat_with_ollama.py               # Streaming Ollama client & startup KV cache pre-warm
+│   ├── chat_with_ollama.py               # Streaming Ollama client, tool-call loop & KV cache pre-warm
+│   ├── local_tools.py                    # Zero-shell allowlisted ToolRegistry & Ollama JSON schema contract
+│   ├── builtin_tools.py                  # Built-in macOS utility tools & background TimerManager
 │   ├── synthesize_speech.py              # Piper neural speech synthesis
-│   └── test_*.py                         # Comprehensive verification battery suites
+│   └── test_*.py                         # Security, disfluency, tool-call & audio verification suites
 ├── src/
 │   └── audio/
 │       ├── CMakeLists.txt                # Cross-platform CMake build for WebRTC AEC3 bridge
