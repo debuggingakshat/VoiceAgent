@@ -41,7 +41,8 @@ PREPOSITIONS: frozenset[str] = frozenset({
 CLAUSE_STARTERS: frozenset[str] = frozenset({
     "what", "whats", "where", "wheres", "when", "whens", "who", "whos", "why", "whys",
     "how", "hows", "tell", "explain", "show", "give", "can", "could", "would", "will",
-    "is", "are", "do", "does", "did", "set", "make", "book", "find", "search", "list"
+    "is", "are", "do", "does", "did", "set", "make", "book", "find", "search", "list",
+    "open", "close", "launch", "add", "read", "check", "cancel"
 })
 
 # Conversational pivot marker patterns categorized by linguistic intent
@@ -59,10 +60,11 @@ RE_INTENT_PIVOT = re.compile(
 RE_CORRECTION_PIVOT = re.compile(
     r"(?P<boundary>\.\.\.|[-–—,;.?!]|\s+)\s*"
     r"(?P<pivot>"
-    r"wait\s*,?\s*no|no\s*,?\s*wait|wait\s*,?\s*not|no\s*,?\s*actually|wait\s*,?\s*actually|actually\s+wait|"
-    r"hold\s+on\s*,?\s*no|hold\s+on\s*,?\s*wait|"
-    r"(?:(?:oh\s+)?sorry\s*,?\s*)?(?:i\s+meant?|what\s+i\s+meant\s+(?:to\s+say\s+)?was)|"
-    r"(?:actually\s*,?\s*)?(?:make\s+that|make\s+it)|"
+    r"wait[\s,.;?!—–-]+no|no[\s,.;?!—–-]+wait|wait[\s,.;?!—–-]+not|"
+    r"no[\s,.;?!—–-]+actually|wait[\s,.;?!—–-]+actually|actually[\s,.;?!—–-]+wait|"
+    r"hold\s+on[\s,.;?!—–-]+no|hold\s+on[\s,.;?!—–-]+wait|"
+    r"(?:(?:oh\s+)?sorry[\s,.;?!—–-]+)?(?:i\s+meant?|what\s+i\s+meant\s+(?:to\s+say\s+)?was)|"
+    r"(?:actually[\s,.;?!—–-]+)?(?:make\s+that|make\s+it)|"
     r"(?:(?<=\.\.\.)|(?<=[,;.?!–—\-]))\s*(?:actually|in\s+fact|better\s+yet|or\s+rather|rather)|"
     r"(?:(?<=\.\.\.)|(?<=[,;.?!–—\-]))\s*no\s*,\s*"
     r")(?:\s*[-–—,;.?!]\s*|\s+)",
@@ -320,9 +322,15 @@ class DisfluencyParser:
         first_post_word = (
             re.sub(r"[^\w]", "", words_post[0].lower()) if words_post else ""
         )
+        words_pre = pre_clean.split()
+        first_pre_word = (
+            re.sub(r"[^\w]", "", words_pre[0].lower()) if words_pre else ""
+        )
 
-        # Case A: Post is a full clause or question (e.g., "what's the weather in Tokyo?")
-        if len(words_post) >= 3 and first_post_word in CLAUSE_STARTERS:
+        # Case A: Post is a full clause, question, or parallel verb revision (e.g., "open Safari")
+        if first_post_word in CLAUSE_STARTERS and (
+            len(words_post) >= 3 or (len(words_post) >= 2 and first_post_word == first_pre_word)
+        ):
             normalized = post_content + continuation
             if normalized and normalized[0].islower():
                 normalized = normalized[0].upper() + normalized[1:]

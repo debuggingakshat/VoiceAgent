@@ -6,7 +6,7 @@ Connects: Microphone -> Silero VAD -> Whisper STT -> Ollama Qwen -> Piper TTS ->
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -31,6 +31,7 @@ from chat_with_ollama import (
     DEFAULT_ENDPOINT as DEFAULT_OLLAMA_ENDPOINT,
     DEFAULT_MODEL as DEFAULT_OLLAMA_MODEL,
     DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_TOOLS_SYSTEM_SUFFIX,
     stream_chat,
     stream_chat_with_tools,
     warm_ollama_model,
@@ -337,7 +338,7 @@ class VoiceAgentCoordinator:
             self.timer_manager = timer_manager
         self.confirmation_handler: Callable[[str, dict[str, Any]], bool] | None = confirmation_handler
         self.verbose = verbose
-        self.history: list[dict[str, str]] = []
+        self.history: list[dict[str, Any]] = []
         self.turn_counter = 0
         self.logger = LatencyLogger()
         self.streaming_stt = StreamingSTT() if stream_stt else None
@@ -345,9 +346,14 @@ class VoiceAgentCoordinator:
         self.carryover_audio_frames: list[np.ndarray] = []
 
         # LLM Arguments namespace
+        effective_system_prompt = (
+            DEFAULT_SYSTEM_PROMPT + DEFAULT_TOOLS_SYSTEM_SUFFIX
+            if self.tool_registry is not None
+            else DEFAULT_SYSTEM_PROMPT
+        )
         self.llm_args = argparse.Namespace(
             model=ollama_model,
-            system=DEFAULT_SYSTEM_PROMPT,
+            system=effective_system_prompt,
             keep_alive="10m",
             endpoint=ollama_endpoint,
             timeout=30.0,
@@ -379,9 +385,10 @@ class VoiceAgentCoordinator:
             print(f"  [4/4] Warming up Ollama LLM ({ollama_model})...", end=" ", flush=True)
             warm_res = warm_ollama_model(
                 model=ollama_model,
-                system_prompt=DEFAULT_SYSTEM_PROMPT,
+                system_prompt=effective_system_prompt,
                 endpoint=ollama_endpoint,
                 keep_alive="10m",
+                tools=self.tool_registry.ollama_tools() if self.tool_registry is not None else None,
                 autostart=True,
             )
             if warm_res.reachable:
@@ -714,6 +721,25 @@ class VoiceAgentCoordinator:
         self.resumption_engine.clear()
         print("\n[Coordinator] Conversation history and interruption envelopes cleared.")
 
+    def _append_history_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        *,
+        tool_exchange: Sequence[dict[str, Any]] = (),
+    ) -> None:
+        """Append a conversational turn (plus any tool-call trace) and trim whole turns."""
+        if self.max_history_turns <= 0:
+            self.history.clear()
+            return
+        self.history.append({"role": "user", "content": user_text})
+        for msg in tool_exchange:
+            self.history.append(dict(msg))
+        self.history.append({"role": "assistant", "content": assistant_text})
+        user_indices = [idx for idx, m in enumerate(self.history) if m.get("role") == "user"]
+        if len(user_indices) > self.max_history_turns:
+            self.history = self.history[user_indices[-self.max_history_turns] :]
+
     def run_turn(self) -> bool:
         """Execute one complete conversational turn sequentially. Returns False if exiting."""
         self.turn_counter += 1
@@ -952,11 +978,7 @@ class VoiceAgentCoordinator:
                     active_session_backend.clear_capture()
             collector.set_transcripts(transcript, ack_text)
             collector.finish(include_transcripts=False)
-            self.history.extend([
-                {"role": "user", "content": effective_transcript},
-                {"role": "assistant", "content": ack_text},
-            ])
-            self.history = self.history[-(self.max_history_turns * 2):]
+            self._append_history_turn(effective_transcript, ack_text)
             print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
             return True
 
@@ -1351,11 +1373,12 @@ class VoiceAgentCoordinator:
                 if (disfluency_meta and disfluency_meta.get("is_disfluent"))
                 else transcript
             )
-            self.history.extend([
-                {"role": "user", "content": history_user_text},
-                {"role": "assistant", "content": history_assistant_text},
-            ])
-            self.history = self.history[-(self.max_history_turns * 2):]
+            tool_exchange = llm_meta.get("history_messages") or ()
+            self._append_history_turn(
+                history_user_text,
+                history_assistant_text,
+                tool_exchange=tool_exchange if not is_resumption else (),
+            )
 
         # Timing validation: assert monotonic forward progression
         timestamps = record.timestamps_mono

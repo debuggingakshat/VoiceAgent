@@ -28,6 +28,12 @@ DEFAULT_SYSTEM_PROMPT = (
     "your own. Example: if the user says 'My favorite color is purple,' reply "
     "'Noted: your favorite color is purple,' never 'I like purple.'"
 )
+DEFAULT_TOOLS_SYSTEM_SUFFIX = (
+    " IMPORTANT: Whenever the user asks about the time, date, battery, Wi-Fi, disk space, "
+    "clipboard, workspace notes, timers, alarms, opening an app or URL, or adding/creating "
+    "a reminder, you MUST invoke the matching local tool before answering. Never say a timer "
+    "was set, an app was opened, or a reminder was added unless the tool executed in this turn."
+)
 DEFAULT_KEEP_ALIVE = "10m"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 GENERATION_OPTIONS = {
@@ -205,6 +211,7 @@ def warm_ollama_model(
     keep_alive: str = DEFAULT_KEEP_ALIVE,
     timeout_sec: float = 45.0,
     autostart: bool = True,
+    tools: list[dict[str, Any]] | None = None,
 ) -> OllamaWarmupStatus:
     """Pre-load Ollama model weights and populate the system-prompt KV cache."""
     t0 = time.perf_counter()
@@ -224,7 +231,7 @@ def warm_ollama_model(
             error=f"Ollama unreachable at {endpoint}",
         )
 
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -235,6 +242,8 @@ def warm_ollama_model(
         "stream": False,
         "options": {**GENERATION_OPTIONS, "num_predict": 1},
     }
+    if tools:
+        payload["tools"] = tools
     req = Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
@@ -688,6 +697,7 @@ def stream_chat_with_tools(
         "cancelled": bool(last_meta.get("cancelled", False)),
         "tool_calls_executed": tool_records,
         "tool_steps": len(tool_records),
+        "history_messages": working_messages[len(messages) :],
         "prompt_tokens": agg_prompt,
         "cached_prompt_tokens": agg_cached,
         "output_tokens": agg_output,
