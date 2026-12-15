@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -63,6 +63,21 @@ def format_timestamp_label(seconds: float) -> str:
     if hours > 0:
         return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
+
+
+def format_spoken_timestamp(seconds: float) -> str:
+    """Format seconds into natural spoken phrasing (e.g. `'14 minutes 20 seconds'`)."""
+    total_sec = max(0, round(seconds))
+    hours, rem = divmod(total_sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours} hour" + ("" if hours == 1 else "s"))
+    if minutes:
+        parts.append(f"{minutes} minute" + ("" if minutes == 1 else "s"))
+    if secs or not parts:
+        parts.append(f"{secs} second" + ("" if secs == 1 else "s"))
+    return " ".join(parts)
 
 
 def normalize_source_key(source_file: str | Path) -> str:
@@ -995,6 +1010,240 @@ class TranscriptRetriever:
         )
 
 
+_OVERVIEW_QUERY_TERMS = frozenset(
+    {"summarize", "summarise", "summary", "overview", "recap", "highlights", "topics"}
+)
+_INLINE_TS_RE = re.compile(
+    r"^\s*\[(?:(\d+):)?(\d{1,2}):(\d{2})(?:\s*-\s*(?:(\d+):)?(\d{1,2}):(\d{2}))?\]\s*(.*)$"
+)
+_TEXT_EXTENSIONS = frozenset({".txt", ".md", ".markdown", ".rst", ".srt", ".vtt"})
+
+
+def _parse_hms(h: str | None, m: str, s: str) -> float:
+    return float((int(h or 0) * 3600) + (int(m) * 60) + int(s))
+
+
+def index_transcription_result(
+    result: Any,
+    *,
+    store: TranscriptIndexStore | None = None,
+    db_path: Path = DEFAULT_INDEX_DB,
+    endpoint: str | None = None,
+) -> tuple[RecordingSummary, str | None]:
+    """Persist a completed or partial `FileTranscriptionResult` into SQLite + optional embeddings."""
+    target_store = store if store is not None else TranscriptIndexStore(db_path=db_path)
+    summary = target_store.index_recording(
+        result.source_path,
+        result.chunks,
+        total_duration_sec=getattr(result, "total_duration_sec", None),
+    )
+    used_model = embed_recording_if_available(
+        target_store,
+        summary.source_file,
+        endpoint=endpoint,
+    )
+    if used_model:
+        refreshed = [s for s in target_store.list_sources() if s.source_file == summary.source_file]
+        if refreshed:
+            summary = refreshed[0]
+    return summary, used_model
+
+
+def index_text_file(
+    text_path: Path,
+    *,
+    store: TranscriptIndexStore,
+    endpoint: str | None = None,
+    chunk_words: int = 120,
+) -> tuple[RecordingSummary, str | None]:
+    """Chunk and index a plain-text/markdown transcript file (parsing optional `[MM:SS]` markers)."""
+    raw = text_path.read_text(encoding="utf-8", errors="ignore")
+    blocks = [blk.strip() for blk in re.split(r"\n\s*\n", raw) if blk.strip()]
+    chunks: list[dict[str, Any]] = []
+    est_cursor = 0.0
+    next_idx = 0
+
+    for blk in blocks:
+        m = _INLINE_TS_RE.match(blk)
+        if m:
+            start_s = _parse_hms(m.group(1), m.group(2), m.group(3))
+            end_s = (
+                _parse_hms(m.group(4), m.group(5), m.group(6))
+                if m.group(5) is not None and m.group(6) is not None
+                else start_s + 15.0
+            )
+            body = " ".join(m.group(7).split())
+            if body:
+                chunks.append(
+                    {"chunk_index": next_idx, "start_sec": start_s, "end_sec": max(start_s, end_s), "text": body}
+                )
+                next_idx += 1
+                est_cursor = max(est_cursor, end_s)
+            continue
+
+        words = blk.split()
+        step = max(25, chunk_words)
+        for pos in range(0, len(words), step):
+            seg = " ".join(words[pos : pos + step])
+            dur = max(4.0, len(seg.split()) / 2.5)
+            chunks.append(
+                {
+                    "chunk_index": next_idx,
+                    "start_sec": round(est_cursor, 2),
+                    "end_sec": round(est_cursor + dur, 2),
+                    "text": seg,
+                }
+            )
+            next_idx += 1
+            est_cursor += dur
+
+    summary = store.index_recording(text_path, chunks, total_duration_sec=est_cursor)
+    used_model = embed_recording_if_available(store, summary.source_file, endpoint=endpoint)
+    return summary, used_model
+
+
+def prompt_and_index_transcript(
+    result: Any,
+    *,
+    store: TranscriptIndexStore | None = None,
+    db_path: Path = DEFAULT_INDEX_DB,
+    endpoint: str | None = None,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> RecordingSummary | None:
+    """Prompt `[y/N]` to index a transcribed recording into local SQLite for Voice Q&A."""
+    has_text = any(str(getattr(c, "text", "")).strip() for c in getattr(result, "chunks", []))
+    if not has_text:
+        return None
+    try:
+        raw = input_fn("Index transcript for Voice Q&A? [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        output_fn("")
+        return None
+    if raw.strip().lower() not in {"y", "yes"}:
+        output_fn("Skipped Voice Q&A indexing (zero index writes).")
+        return None
+    summary, embed_model = index_transcription_result(
+        result, store=store, db_path=db_path, endpoint=endpoint
+    )
+    mode = f"with {embed_model} vectors" if embed_model else "BM25 keyword index"
+    target_db = store.db_path if store is not None else db_path
+    output_fn(f"Indexed {summary.chunk_count} chunk(s) into {target_db} ({mode}).")
+    return summary
+
+
+def resolve_kb_target(
+    kb_path: str | Path | None = None,
+    *,
+    use_last: bool = False,
+    db_path: Path = DEFAULT_INDEX_DB,
+    endpoint: str | None = None,
+) -> tuple[TranscriptIndexStore, str | None, RecordingSummary]:
+    """Resolve `--kb PATH` or `--use-last-transcript` into an active store and source filter."""
+    if kb_path is None:
+        if not use_last:
+            raise ValueError("Provide kb_path or set use_last=True.")
+        store = TranscriptIndexStore(db_path=db_path)
+        latest = store.get_latest_source()
+        if latest is None:
+            raise FileNotFoundError(
+                f"No indexed transcript found in {db_path}. Transcribe a file first or pass --kb PATH."
+            )
+        return store, latest.source_file, latest
+
+    raw_str = str(kb_path).strip()
+    candidate = Path(raw_str)
+    if candidate.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+        custom_store = TranscriptIndexStore(db_path=candidate)
+        latest = custom_store.get_latest_source()
+        if latest is None:
+            raise FileNotFoundError(f"SQLite knowledge base is missing or empty: {candidate}")
+        return custom_store, None, latest
+
+    store = TranscriptIndexStore(db_path=db_path)
+    if store.exists():
+        norm_key = normalize_source_key(raw_str)
+        sources = store.list_sources()
+        for src in sources:
+            if src.source_file == norm_key or Path(src.source_file).name == candidate.name:
+                return store, src.source_file, src
+
+    if candidate.is_file():
+        if candidate.suffix.lower() in _TEXT_EXTENSIONS:
+            summary, _ = index_text_file(candidate, store=store, endpoint=endpoint)
+            return store, summary.source_file, summary
+        raise ValueError(
+            f"'{candidate}' is not an indexed transcript DB or text transcript. "
+            "Transcribe audio first (`--transcribe`) and opt in to indexing."
+        )
+
+    raise FileNotFoundError(
+        f"Knowledge base source not found: '{kb_path}' (checked {db_path} and local path)."
+    )
+
+
+def build_rag_turn_prompt(
+    query: str,
+    report: RetrievalReport,
+    *,
+    retriever: TranscriptRetriever | None = None,
+    source_file: str | Path | None = None,
+    top_k: int = 4,
+) -> tuple[str, list[SearchHit]]:
+    """Build grounded Voice Q&A prompt instructing Qwen to cite spoken timestamps accurately."""
+    used_hits: list[SearchHit] = list(report.hits)
+    if not used_hits and retriever is not None:
+        q_words = set(re.findall(r"[a-z0-9]+", query.lower()))
+        if q_words & _OVERVIEW_QUERY_TERMS:
+            all_chunks = retriever.store.get_chunks(source_file, include_embeddings=False)
+            if all_chunks:
+                k = max(1, min(top_k, len(all_chunks)))
+                indices = (
+                    [round(i * (len(all_chunks) - 1) / (k - 1)) for i in range(k)]
+                    if k > 1
+                    else [0]
+                )
+                used_hits = [
+                    SearchHit(
+                        chunk=all_chunks[idx],
+                        score=0.5,
+                        lexical_score=0.0,
+                        vector_score=0.0,
+                        used_vector=False,
+                    )
+                    for idx in indices
+                ]
+
+    if not used_hits:
+        prompt = (
+            "An indexed recording is loaded, and 0 transcript excerpts matched this query. "
+            "If the user is asking about what was said in the recording, state concisely that it "
+            "was not found in the recording without guessing or fabricating timestamps. "
+            "If the user is giving a device command (timer, alarm, battery, Wi-Fi, disk, time, "
+            "clipboard, or app), call your matching local tool.\n\n"
+            f"User request: {query}"
+        )
+        return prompt, []
+
+    excerpt_lines = [
+        f"- Around {format_spoken_timestamp(hit.chunk.start_sec)} "
+        f"({Path(hit.chunk.source_file).name}): {hit.chunk.text}"
+        for hit in used_hits
+    ]
+    excerpt_block = "\n".join(excerpt_lines)
+    prompt = (
+        "Answer strictly from the indexed recording excerpts below. "
+        "Mention the spoken timestamp naturally (for example: \"Around 14 minutes 20 seconds...\") "
+        "using 1-2 plain spoken sentences without markdown or brackets. "
+        "If the excerpts do not contain the answer to a recording question, say so directly. "
+        "If the user instead gave a device command (timer, alarm, battery, Wi-Fi, disk, time, "
+        "clipboard, or opening an app), call the matching local tool.\n\n"
+        f"Recording excerpts:\n{excerpt_block}\n\n"
+        f"User request: {query}"
+    )
+    return prompt, used_hits
+
+
 def run_self_tests() -> bool:
     """Verify Stage 26.1 SQLite schema, float32 vector packing, inspectability & cleanup."""
     print("=" * 72)
@@ -1011,7 +1260,7 @@ def run_self_tests() -> bool:
         assert store.get_chunks() == []
         assert store.get_latest_source() is None
         assert not db_file.exists(), "Read operations created .index.db unexpectedly!"
-        print("  [Pass 1/9] Zero unrequested disk writes before indexing verified.")
+        print("  [Pass 1/10] Zero unrequested disk writes before indexing verified.")
 
         # Test 2: Index chunks from dict & attribute objects (including skipping blank text)
         vec0 = np.array([0.6, 0.8, 0.0, 0.0], dtype=np.float32)
@@ -1031,7 +1280,7 @@ def run_self_tests() -> bool:
         assert summary.embedded_chunk_count == 2
         assert summary.embedding_dim == 4
         assert not Path(f"{db_file}-wal").exists(), "Unexpected WAL sidecar created."
-        print("  [Pass 2/9] Indexed chunks cleanly into single portable SQLite file (blank chunks skipped).")
+        print("  [Pass 2/10] Indexed chunks cleanly into single portable SQLite file (blank chunks skipped).")
 
         # Test 3: Inspect raw UTF-8 text directly in SQLite + load exact float32 vectors back
         conn = sqlite3.connect(str(db_file))
@@ -1047,7 +1296,7 @@ def run_self_tests() -> bool:
         assert len(chunks) == 2 and chunks[1].timestamp_range == "[14:20 - 14:38]"
         assert mat.shape == (2, 4) and mat.dtype == np.float32
         assert np.allclose(mat[0], vec0, atol=1e-6) and np.allclose(mat[1], vec1, atol=1e-6)
-        print("  [Pass 3/9] Raw SQLite text inspection & lossless float32 BLOB vector round-trip passed.")
+        print("  [Pass 3/10] Raw SQLite text inspection & lossless float32 BLOB vector round-trip passed.")
 
         # Test 4: Text-only indexing + deferred batch embedding updates + re-index idempotency
         store.index_recording(
@@ -1074,7 +1323,7 @@ def run_self_tests() -> bool:
             replace=True,
         )
         assert len(store.get_chunks("recordings/standup_02.wav")) == 1
-        print("  [Pass 4/9] Text-only store, batch vector attachment & idempotent replacement verified.")
+        print("  [Pass 4/10] Text-only store, batch vector attachment & idempotent replacement verified.")
 
         # Test 5: Invalid vectors / duplicate indices rejected cleanly
         for bad_vec in ([], [float("nan"), 1.0], np.zeros((2, 2), dtype=np.float32)):
@@ -1083,7 +1332,7 @@ def run_self_tests() -> bool:
                 raise AssertionError(f"Expected ValueError for bad vector {bad_vec!r}")
             except ValueError:
                 pass
-        print("  [Pass 5/9] Corrupt/non-1D/NaN embedding guardrails verified cleanly.")
+        print("  [Pass 5/10] Corrupt/non-1D/NaN embedding guardrails verified cleanly.")
 
         # Test 6: Cascade delete & trivial full index deletion + human-readable report
         report = store.inspect_summary("recordings/lecture_01.m4a")
@@ -1094,7 +1343,7 @@ def run_self_tests() -> bool:
         assert len(store.list_sources()) == 1
         assert store.delete_index_file() is True
         assert not store.exists() and store.delete_index_file() is False
-        print("  [Pass 6/9] Cascade source removal & trivial single-file DB deletion verified.")
+        print("  [Pass 6/10] Cascade source removal & trivial single-file DB deletion verified.")
 
         # Test 7: Offline BM25 keyword & phrase retrieval accuracy + 120-chunk < 20 ms latency
         bm25_store = TranscriptIndexStore(db_path=Path(tmp_dir) / "bm25.db")
@@ -1125,7 +1374,7 @@ def run_self_tests() -> bool:
         assert not res_bm25.vector_used
         assert res_bm25.latency_ms < 20.0, f"BM25 latency {res_bm25.latency_ms:.2f}ms >= 20ms"
         print(
-            f"  [Pass 7/9] Offline BM25 ranked chunk #57 ([14:15 - 14:29]) #1 across 120 chunks in "
+            f"  [Pass 7/10] Offline BM25 ranked chunk #57 ([14:15 - 14:29]) #1 across 120 chunks in "
             f"{res_bm25.latency_ms:.2f} ms (< 20 ms)."
         )
 
@@ -1201,7 +1450,7 @@ def run_self_tests() -> bool:
             assert sem_report.hits[0].vector_score > 0.99
             assert "[02:00 - 02:15]" in format_grounded_excerpts(sem_report.hits)
             print(
-                f"  [Pass 8/9] Ollama /api/embed L2-normalization & semantic vector+BM25 ranking verified "
+                f"  [Pass 8/10] Ollama /api/embed L2-normalization & semantic vector+BM25 ranking verified "
                 f"(cos={sem_report.hits[0].vector_score:.3f}, {sem_report.latency_ms:.2f} ms)."
             )
         finally:
@@ -1215,10 +1464,41 @@ def run_self_tests() -> bool:
         except ValueError:
             pass
         assert detect_embedding_model(endpoint="http://127.0.0.1:19998") is None
-        print("  [Pass 9/9] Loopback security guard & graceful offline embed fallback verified.")
+        print("  [Pass 9/10] Loopback security guard & graceful offline embed fallback verified.")
+
+        # Test 10: Spoken timestamps, text/result KB resolution & grounded RAG turn prompts
+        assert format_spoken_timestamp(860.0) == "14 minutes 20 seconds"
+        assert format_spoken_timestamp(60.0) == "1 minute"
+        assert format_spoken_timestamp(3665.0) == "1 hour 1 minute 5 seconds"
+
+        txt_kb = Path(tmp_dir) / "notes_transcript.txt"
+        txt_kb.write_text(
+            "[14:20 - 14:38] CoreAudio VPIO cancelled 57 decibels of speaker echo.\n\n"
+            "Summary section discussing balanced latency metrics across runs.\n",
+            encoding="utf-8",
+        )
+        custom_db = Path(tmp_dir) / "kb_store.db"
+        kb_store, kb_src, kb_summary = resolve_kb_target(txt_kb, db_path=custom_db)
+        assert kb_src is not None and kb_summary.chunk_count == 2
+        kb_ret = TranscriptRetriever(kb_store)
+        hit_rep = kb_ret.search("speaker echo", source_file=kb_src, use_ollama_embed=False)
+        rag_prompt, rag_hits = build_rag_turn_prompt("How much speaker echo was cancelled?", hit_rep)
+        assert len(rag_hits) == 1
+        assert "Around 14 minutes 20 seconds" in rag_prompt and "57 decibels" in rag_prompt
+
+        empty_rep = kb_ret.search("quantum teleportation", source_file=kb_src, use_ollama_embed=False)
+        miss_prompt, miss_hits = build_rag_turn_prompt("What did they say about quantum teleportation?", empty_rep)
+        assert miss_hits == [] and "0 transcript excerpts matched" in miss_prompt
+
+        sum_prompt, sum_hits = build_rag_turn_prompt("Summarize this recording", empty_rep, retriever=kb_ret, source_file=kb_src, top_k=2)
+        assert len(sum_hits) == 2 and "Recording excerpts:" in sum_prompt
+
+        latest_store, latest_src, latest_sum = resolve_kb_target(None, use_last=True, db_path=custom_db)
+        assert latest_src == kb_src and latest_sum.chunk_count == 2 and latest_store.exists()
+        print("  [Pass 10/10] Spoken timestamp formatting, KB resolution & grounded RAG prompts passed.")
 
     print("=" * 72)
-    print("  >>> ALL 9 STAGE 26.1-26.2 INDEX & HYBRID SEARCH TESTS PASSED! <<<")
+    print("  >>> ALL 10 STAGE 26.1-26.3 INDEX, SEARCH & GROUNDING TESTS PASSED! <<<")
     print("=" * 72)
     return True
 

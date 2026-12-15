@@ -81,6 +81,15 @@ from transcribe_file import (
     run_file_transcription_session,
 )
 from audio_ingest import AudioIngestionError
+from transcript_rag import (
+    DEFAULT_INDEX_DB,
+    RecordingSummary,
+    TranscriptIndexStore,
+    TranscriptRetriever,
+    build_rag_turn_prompt,
+    prompt_and_index_transcript,
+    resolve_kb_target,
+)
 
 
 def strip_interruption_markers(text: str) -> str:
@@ -185,6 +194,7 @@ def print_turn_scorecard(
     llm_meta: dict[str, Any] | None = None,
     is_zero_llm: bool = False,
     disfluency_meta: dict[str, Any] | None = None,
+    rag_meta: dict[str, Any] | None = None,
 ) -> None:
     """Print high-contrast, beautiful latency scorecard box for the turn."""
     vad_badge = "\033[1;96m⚡ [FAST 288ms PATH]\033[0m" if is_fast_turn else "\033[33m🛡️  [SAFE 800ms BUFFER]\033[0m"
@@ -234,6 +244,13 @@ def print_turn_scorecard(
         names = ", ".join(str(tc.get("tool") or tc.get("name") or "unknown") for tc in tool_calls)
         tool_ms = sum(float(tc.get("elapsed_ms", 0.0)) for tc in tool_calls)
         print(f"│  • \033[1;33mTools:\033[0m   {len(tool_calls)} call(s) ({names}) | exec: {tool_ms:.1f} ms")
+    if rag_meta:
+        rag_hits = int(rag_meta.get("hits", 0))
+        rag_ms = float(rag_meta.get("latency_ms", 0.0))
+        rag_mode = str(rag_meta.get("mode", "bm25"))
+        cites = ", ".join(rag_meta.get("citations") or [])
+        cite_str = f" {cites}" if cites else ""
+        print(f"│  • \033[1;34mVoice RAG:\033[0m {rag_hits} excerpt(s){cite_str} ({rag_mode}, {rag_ms:.2f} ms)")
     if output_tokens > 0:
         speed_str = f"{tok_per_sec:.1f} tok/s" if tok_per_sec > 0 else "N/A"
         print(f"│  • \033[1mTokens:\033[0m  {output_tokens} output tokens ({speed_str}) | LLM gen: {llm_total_ms:.1f} ms (load: {load_ms:.1f} ms)")
@@ -288,6 +305,10 @@ class VoiceAgentCoordinator:
         tool_registry: ToolRegistry | None = None,
         timer_manager: TimerManager | None = None,
         confirmation_handler: Callable[[str, dict[str, Any]], bool] | None = None,
+        kb_path: str | Path | None = None,
+        use_last_transcript: bool = False,
+        rag_store: TranscriptIndexStore | None = None,
+        rag_top_k: int = 4,
         verbose: bool = False,
     ) -> None:
         norm_wake = normalize_wake_phrase(wake_word) if wake_word is not None else ""
@@ -337,6 +358,21 @@ class VoiceAgentCoordinator:
             self.tool_registry = None
             self.timer_manager = timer_manager
         self.confirmation_handler: Callable[[str, dict[str, Any]], bool] | None = confirmation_handler
+        self.rag_retriever: TranscriptRetriever | None = None
+        self.rag_source: str | None = None
+        self.rag_summary: RecordingSummary | None = None
+        self.rag_top_k: int = max(1, rag_top_k)
+        if kb_path is not None or use_last_transcript:
+            target_db = rag_store.db_path if rag_store is not None else DEFAULT_INDEX_DB
+            resolved_store, resolved_src, resolved_sum = resolve_kb_target(
+                kb_path,
+                use_last=use_last_transcript,
+                db_path=target_db,
+                endpoint=ollama_endpoint,
+            )
+            self.rag_retriever = TranscriptRetriever(resolved_store, endpoint=ollama_endpoint)
+            self.rag_source = resolved_src
+            self.rag_summary = resolved_sum
         self.verbose = verbose
         self.history: list[dict[str, Any]] = []
         self.turn_counter = 0
@@ -435,6 +471,10 @@ class VoiceAgentCoordinator:
             mode_parts.append("Push-to-Talk (Space/Enter)")
         if self.tool_registry is not None:
             mode_parts.append(f"Local Tools ({len(self.tool_registry.names())}, Confirmation-Gated)")
+        if self.rag_summary is not None:
+            mode_parts.append(
+                f"Voice RAG ({Path(self.rag_summary.source_file).name}, {self.rag_summary.chunk_count} chunks)"
+            )
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
         print(f"\033[1;32mMode:\033[0m {mode_str}")
         print(
@@ -996,6 +1036,7 @@ class VoiceAgentCoordinator:
         clean_reply: str = ""
         assistant_reply: str = ""
         llm_meta: dict[str, Any] = {}
+        rag_meta: dict[str, Any] | None = None
 
         if is_resumption:
             envelope = self.resumption_engine.active_envelope
@@ -1057,7 +1098,29 @@ class VoiceAgentCoordinator:
 
             if self.verbose:
                 print("[State: GENERATING] Requesting response from local Qwen...")
-            messages = [*self.history, {"role": "user", "content": effective_transcript}]
+            llm_user_message = effective_transcript
+            if self.rag_retriever is not None:
+                rag_report = self.rag_retriever.search(
+                    effective_transcript,
+                    source_file=self.rag_source,
+                    top_k=self.rag_top_k,
+                )
+                llm_user_message, used_hits = build_rag_turn_prompt(
+                    effective_transcript,
+                    rag_report,
+                    retriever=self.rag_retriever,
+                    source_file=self.rag_source,
+                    top_k=self.rag_top_k,
+                )
+                rag_meta = {
+                    "hits": len(used_hits),
+                    "latency_ms": round(rag_report.latency_ms, 3),
+                    "mode": "hybrid" if rag_report.vector_used else "bm25",
+                    "citations": [h.chunk.timestamp_range for h in used_hits],
+                    "chunks_searched": rag_report.total_chunks_searched,
+                }
+                collector.set_metadata("rag", rag_meta)
+            messages = [*self.history, {"role": "user", "content": llm_user_message}]
 
             if self.stream_tts:
                 if self.verbose:
@@ -1228,6 +1291,7 @@ class VoiceAgentCoordinator:
                 llm_meta=llm_meta,
                 is_zero_llm=is_resumption,
                 disfluency_meta=disfluency_meta,
+                rag_meta=rag_meta,
             )
 
         else:
@@ -1351,6 +1415,7 @@ class VoiceAgentCoordinator:
                 llm_meta=llm_meta,
                 is_zero_llm=is_resumption,
                 disfluency_meta=disfluency_meta,
+                rag_meta=rag_meta,
             )
 
         # Determine actual spoken reply to record in telemetry and dialogue history
@@ -1806,8 +1871,14 @@ def interactive_menu_select(
     )
 
 
-def _create_coordinator_from_args(args: argparse.Namespace) -> VoiceAgentCoordinator:
+def _create_coordinator_from_args(
+    args: argparse.Namespace,
+    *,
+    active_kb_source: str | None = None,
+) -> VoiceAgentCoordinator:
     """Instantiate Live VoiceAgentCoordinator from parsed CLI arguments."""
+    kb_target = active_kb_source if active_kb_source is not None else getattr(args, "kb", None)
+    use_last = False if kb_target is not None else bool(getattr(args, "use_last_transcript", False))
     return VoiceAgentCoordinator(
         silence_threshold_ms=args.silence_ms,
         pre_roll_ms=args.pre_roll_ms,
@@ -1837,6 +1908,8 @@ def _create_coordinator_from_args(args: argparse.Namespace) -> VoiceAgentCoordin
         wake_word=getattr(args, "wake_word", None),
         ptt=getattr(args, "ptt", False),
         enable_tools=getattr(args, "tools", True),
+        kb_path=kb_target,
+        use_last_transcript=use_last,
         verbose=args.verbose,
     )
 
@@ -2467,7 +2540,20 @@ def main() -> None:
         "--no-save-prompt",
         action="store_true",
         default=False,
-        help="when using --transcribe, skip the [y/N] file save prompt after printing",
+        help="when using --transcribe, skip the [y/N] save and Voice Q&A indexing prompts",
+    )
+    parser.add_argument(
+        "--kb",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="ground Live Voice Agent in an indexed recording, transcript .txt, or SQLite .index.db",
+    )
+    parser.add_argument(
+        "--use-last-transcript",
+        action="store_true",
+        default=False,
+        help="ground Live Voice Agent in the most recently indexed transcript from transcripts/.index.db",
     )
     parser.add_argument(
         "--test-menu",
@@ -2486,21 +2572,38 @@ def main() -> None:
         parser.error("--wake-word must be a non-empty phrase.")
     if args.wake_word is not None and args.ptt:
         parser.error("Cannot combine --wake-word and --ptt.")
+    if args.kb is not None and args.use_last_transcript:
+        parser.error("Cannot combine --kb and --use-last-transcript.")
+
+    session_kb_source: str | None = None
 
     def _run_live() -> None:
-        agent = _create_coordinator_from_args(args)
+        try:
+            agent = _create_coordinator_from_args(args, active_kb_source=session_kb_source)
+        except (FileNotFoundError, ValueError) as err:
+            print(f"Voice RAG Error: {err}", file=sys.stderr)
+            sys.exit(1)
         try:
             agent.loop()
         finally:
             agent.close()
 
-    def _run_transcribe_once(explicit_path: str | None = None, skip_save: bool = False) -> bool:
+    def _run_transcribe_once(
+        explicit_path: str | None = None,
+        skip_save: bool = False,
+        offer_rag_index: bool = True,
+    ) -> bool:
+        nonlocal session_kb_source
         result, _ = run_file_transcription_session(
             audio_path=explicit_path,
             chunk_timeout_sec=DEFAULT_CHUNK_TIMEOUT_SEC,
             no_speech_threshold=DEFAULT_LONG_NO_SPEECH_THRESHOLD,
             no_save_prompt=skip_save,
         )
+        if result is not None and offer_rag_index and not skip_save:
+            indexed = prompt_and_index_transcript(result, endpoint=DEFAULT_OLLAMA_ENDPOINT)
+            if indexed is not None:
+                session_kb_source = indexed.source_file
         return result is not None
 
     if args.live:
