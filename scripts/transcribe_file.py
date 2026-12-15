@@ -9,8 +9,8 @@ progressive `[MM:SS / MM:SS]` terminal output, and clean `Ctrl+C` partial captur
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 import shlex
@@ -36,7 +36,14 @@ from audio_chunker import (
     plan_wav_chunks,
 )
 from audio_ingest import AudioIngestionError, TARGET_SAMPLE_RATE, open_normalized_audio
+from chat_with_ollama import (
+    DEFAULT_ENDPOINT as DEFAULT_OLLAMA_ENDPOINT,
+    DEFAULT_MODEL as DEFAULT_OLLAMA_MODEL,
+    ensure_ollama_running,
+    stream_chat,
+)
 from detect_speech import DEFAULT_VAD_MODEL, SileroVAD
+from disfluency_repair import DisfluencyParser
 from transcribe_audio import (
     WhisperServerManager,
     audio_array_to_pcm16_wav_bytes,
@@ -51,6 +58,11 @@ DEFAULT_CHUNK_TIMEOUT_SEC = 30.0
 DEFAULT_LONG_NO_SPEECH_THRESHOLD = 0.70
 DEFAULT_PARAGRAPH_PAUSE_SEC = 2.5
 DEFAULT_TRANSCRIPTS_DIR = Path("transcripts")
+SUPPORTED_EXPORT_FORMATS = ("txt", "srt", "vtt")
+DEFAULT_SUMMARY_SYSTEM_PROMPT = (
+    "You summarize local audio transcripts accurately. Output a concise overview sentence "
+    "followed by 3 to 5 factual bullet points using plain UTF-8 text based strictly on the transcript."
+)
 
 _CANCEL_COMMANDS = frozenset({"back", "cancel", "quit", "exit", "q"})
 _SHELL_ESCAPE_RE = re.compile(r"\\([ \t'\"()\[\]{}&;<>|*?$`!#~])")
@@ -145,6 +157,143 @@ def assemble_plain_text(
 ) -> str:
     """Reassemble clean plain text with automatic double-newline paragraph breaks."""
     return "\n\n".join(assemble_paragraphs(chunks, paragraph_pause_sec=paragraph_pause_sec))
+
+
+def format_subtitle_timestamp(seconds: float, *, use_comma: bool) -> str:
+    """Format non-negative seconds as `HH:MM:SS,mmm` (SRT) or `HH:MM:SS.mmm` (VTT)."""
+    total_ms = max(0, round(seconds * 1000.0))
+    hours, rem_ms = divmod(total_ms, 3_600_000)
+    minutes, rem_ms = divmod(rem_ms, 60_000)
+    secs, ms = divmod(rem_ms, 1000)
+    sep = "," if use_comma else "."
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{ms:03d}"
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    """Format seconds cleanly as SubRip timestamp `HH:MM:SS,mmm`."""
+    return format_subtitle_timestamp(seconds, use_comma=True)
+
+
+def format_vtt_timestamp(seconds: float) -> str:
+    """Format seconds cleanly as WebVTT timestamp `HH:MM:SS.mmm`."""
+    return format_subtitle_timestamp(seconds, use_comma=False)
+
+
+def _build_subtitle_cues(chunks: Sequence[TranscribedChunk], *, use_comma: bool) -> list[tuple[str, str, str]]:
+    """Build non-overlapping monotonic `(start_ts, end_ts, clean_text)` subtitle cues."""
+    cues: list[tuple[str, str, str]] = []
+    prev_end_ms = 0
+    for chunk in chunks:
+        cleaned = _clean_chunk_spacing(chunk.text)
+        if not cleaned:
+            continue
+        raw_start_ms = max(0, round(chunk.start_sec * 1000.0))
+        raw_end_ms = max(raw_start_ms + 200, round(chunk.end_sec * 1000.0))
+        start_ms = max(raw_start_ms, prev_end_ms)
+        end_ms = max(start_ms + 200, raw_end_ms)
+        prev_end_ms = end_ms
+        cues.append(
+            (
+                format_subtitle_timestamp(start_ms / 1000.0, use_comma=use_comma),
+                format_subtitle_timestamp(end_ms / 1000.0, use_comma=use_comma),
+                cleaned,
+            )
+        )
+    return cues
+
+
+def assemble_srt(chunks: Sequence[TranscribedChunk]) -> str:
+    """Format timestamped chunks into standard UTF-8 SubRip (`.srt`) subtitle blocks."""
+    blocks = [
+        f"{idx}\n{start_ts} --> {end_ts}\n{text}"
+        for idx, (start_ts, end_ts, text) in enumerate(
+            _build_subtitle_cues(chunks, use_comma=True), start=1
+        )
+    ]
+    return "\n\n".join(blocks)
+
+
+def assemble_vtt(chunks: Sequence[TranscribedChunk]) -> str:
+    """Format timestamped chunks into standard UTF-8 WebVTT (`.vtt`) subtitle text."""
+    cues = _build_subtitle_cues(chunks, use_comma=False)
+    if not cues:
+        return "WEBVTT"
+    blocks = [f"{start_ts} --> {end_ts}\n{text}" for start_ts, end_ts, text in cues]
+    return "WEBVTT\n\n" + "\n\n".join(blocks)
+
+
+def clean_chunk_disfluencies(
+    chunks: Sequence[TranscribedChunk],
+    *,
+    parser: DisfluencyParser | None = None,
+) -> tuple[list[TranscribedChunk], int]:
+    """Repair conversational self-corrections per chunk while preserving chunk timestamps."""
+    dp = parser if parser is not None else DisfluencyParser()
+    cleaned: list[TranscribedChunk] = []
+    repaired_count = 0
+    for ch in chunks:
+        raw_text = _clean_chunk_spacing(ch.text)
+        if not raw_text:
+            cleaned.append(ch)
+            continue
+        parsed = dp.parse(raw_text)
+        if parsed.is_disfluent:
+            repaired_count += 1
+            norm = _clean_chunk_spacing(parsed.normalized_text)
+            cleaned.append(replace(ch, text=norm, was_filtered=(not norm)))
+        else:
+            cleaned.append(ch)
+    return cleaned, repaired_count
+
+
+def summarize_transcript_ollama(
+    text: str,
+    *,
+    model: str = DEFAULT_OLLAMA_MODEL,
+    endpoint: str = DEFAULT_OLLAMA_ENDPOINT,
+    timeout_sec: float = 45.0,
+    autostart: bool = True,
+    summarize_fn: Callable[[argparse.Namespace, list[dict[str, Any]]], str] | None = None,
+) -> str:
+    """Summarize assembled transcript text via local Ollama Qwen, failing soft when unreachable."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+
+    if len(cleaned) > 12000:
+        clipped = cleaned[:8000].rstrip() + "\n...\n" + cleaned[-3500:].lstrip()
+    else:
+        clipped = cleaned
+
+    llm_args = argparse.Namespace(
+        model=model,
+        system=DEFAULT_SUMMARY_SYSTEM_PROMPT,
+        keep_alive="10m",
+        endpoint=endpoint,
+        timeout=timeout_sec,
+        verbose=False,
+    )
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": f"Summarize this transcript:\n\n{clipped}"}
+    ]
+
+    if summarize_fn is not None:
+        return summarize_fn(llm_args, messages).strip()
+
+    reachable, _ = ensure_ollama_running(endpoint=endpoint, timeout_sec=5.0, autostart=autostart)
+    if not reachable:
+        return "[Summary unavailable: local Ollama server is unreachable.]"
+    try:
+        reply = stream_chat(
+            llm_args,
+            messages,
+            return_metadata=False,
+            verbose=False,
+            print_prefix=False,
+        )
+        return reply.strip()
+    except Exception as err:
+        return f"[Summary failed: {err}]"
 
 
 @dataclass(frozen=True)
@@ -575,16 +724,47 @@ def format_telemetry_summary(result: FileTranscriptionResult) -> str:
     return "\n".join(lines)
 
 
+def format_transcription_output(
+    result: FileTranscriptionResult,
+    *,
+    output_format: str = "txt",
+) -> str:
+    """Render transcription chunks into `.txt`, `.srt`, or `.vtt` payload string."""
+    fmt = output_format.strip().lower()
+    if fmt == "txt":
+        return result.plain_text
+    if fmt == "srt":
+        return assemble_srt(result.chunks)
+    if fmt == "vtt":
+        return assemble_vtt(result.chunks)
+    raise ValueError(f"Unsupported transcript format {output_format!r}; expected txt, srt, or vtt.")
+
+
 def present_transcription_result(
     result: FileTranscriptionResult,
     output_fn: Callable[[str], None] = print,
+    *,
+    output_format: str = "txt",
+    summary_text: str | None = None,
+    disfluencies_repaired: int = 0,
 ) -> str:
-    """Print assembled plain-text paragraphs and runtime telemetry without writing to disk."""
-    assembled = result.plain_text
+    """Print assembled text or `.srt`/`.vtt` subtitles and telemetry without writing to disk."""
+    fmt = output_format.strip().lower()
+    if fmt not in SUPPORTED_EXPORT_FORMATS:
+        raise ValueError(f"Unsupported transcript format {output_format!r}; expected txt, srt, or vtt.")
+    assembled = format_transcription_output(result, output_format=fmt)
+    title_suffix = f" [{fmt.upper()}]" if fmt != "txt" else ""
     output_fn("\n" + "=" * 72)
-    output_fn(f" Transcript: {result.source_path.name}")
+    output_fn(f" Transcript{title_suffix}: {result.source_path.name}")
     output_fn("=" * 72)
     output_fn(assembled if assembled else "(no spoken speech detected)")
+    if disfluencies_repaired > 0:
+        output_fn("-" * 72)
+        output_fn(f"Disfluency cleaning: repaired {disfluencies_repaired} self-correction(s)")
+    if summary_text:
+        output_fn("-" * 72)
+        output_fn("Summary (local Qwen):")
+        output_fn(summary_text)
     output_fn("-" * 72)
     output_fn(format_telemetry_summary(result))
     output_fn("=" * 72)
@@ -594,15 +774,19 @@ def present_transcription_result(
 def build_default_transcript_path(
     source_path: Path,
     transcripts_dir: Path = DEFAULT_TRANSCRIPTS_DIR,
+    output_format: str = "txt",
 ) -> Path:
-    """Build default Git-ignored output path `transcripts/<name>_transcript.txt`."""
+    """Build default Git-ignored output path `transcripts/<name>_transcript.<ext>`."""
+    fmt = output_format.strip().lower()
+    if fmt not in SUPPORTED_EXPORT_FORMATS:
+        raise ValueError(f"Unsupported transcript format {output_format!r}; expected txt, srt, or vtt.")
     raw_stem = source_path.stem or "audio"
     safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("_") or "audio"
-    return transcripts_dir / f"{safe_stem}_transcript.txt"
+    return transcripts_dir / f"{safe_stem}_transcript.{fmt}"
 
 
 def save_transcript_txt(text: str, destination: Path) -> Path:
-    """Write assembled plain-text transcript as UTF-8 `.txt` to `destination`."""
+    """Write assembled plain-text or subtitle transcript as UTF-8 to `destination`."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     payload = text.rstrip() + "\n" if text.strip() else ""
     destination.write_text(payload, encoding="utf-8")
@@ -614,17 +798,25 @@ def prompt_and_save_transcript(
     transcripts_dir: Path = DEFAULT_TRANSCRIPTS_DIR,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
+    *,
+    output_format: str = "txt",
+    summary_text: str | None = None,
 ) -> Path | None:
     """Never auto-save; prompt explicitly `[y/N]` and save only when user opts in."""
-    assembled = result.plain_text
+    fmt = output_format.strip().lower()
+    assembled = format_transcription_output(result, output_format=fmt)
     if not assembled:
         output_fn("No spoken text to save.")
         return None
 
-    default_path = build_default_transcript_path(result.source_path, transcripts_dir=transcripts_dir)
+    default_path = build_default_transcript_path(
+        result.source_path,
+        transcripts_dir=transcripts_dir,
+        output_format=fmt,
+    )
     output_fn(f"Destination if saved: {default_path}")
     try:
-        raw_reply = input_fn("Save transcript to .txt file? [y/N]: ")
+        raw_reply = input_fn(f"Save transcript to .{fmt} file? [y/N]: ")
     except (EOFError, KeyboardInterrupt):
         output_fn("")
         output_fn("Save cancelled; transcript kept in terminal only.")
@@ -632,7 +824,15 @@ def prompt_and_save_transcript(
 
     reply = raw_reply.strip().lower()
     if reply in {"y", "yes"}:
-        saved = save_transcript_txt(assembled, default_path)
+        if fmt == "txt" and summary_text:
+            body = f"{assembled}\n\n--- Summary ---\n{summary_text}"
+            saved = save_transcript_txt(body, default_path)
+        else:
+            saved = save_transcript_txt(assembled, default_path)
+            if summary_text:
+                sum_path = default_path.with_name(f"{default_path.stem}_summary.txt")
+                save_transcript_txt(summary_text, sum_path)
+                output_fn(f"Saved summary to: {sum_path}")
         output_fn(f"Saved transcript to: {saved}")
         return saved
 
@@ -818,12 +1018,20 @@ def run_file_transcription_session(
     no_speech_threshold: float = DEFAULT_LONG_NO_SPEECH_THRESHOLD,
     no_save_prompt: bool = False,
     allow_cli_fallback: bool = True,
+    output_format: str = "txt",
+    clean_disfluencies: bool = False,
+    summarize: bool = False,
+    summarize_fn: Callable[[argparse.Namespace, list[dict[str, Any]]], str] | None = None,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
     picker_fn: Callable[[], Path | None] | None = None,
     transcripts_dir: Path = DEFAULT_TRANSCRIPTS_DIR,
 ) -> tuple[FileTranscriptionResult | None, Path | None]:
     """Run one interactive or non-interactive file transcription session end-to-end."""
+    fmt = output_format.strip().lower()
+    if fmt not in SUPPORTED_EXPORT_FORMATS:
+        raise ValueError(f"Unsupported transcript format {output_format!r}; expected txt, srt, or vtt.")
+
     if audio_path is not None and str(audio_path).strip():
         target_path = parse_audio_path_input(str(audio_path))
         if not target_path.is_file():
@@ -845,7 +1053,27 @@ def run_file_transcription_session(
         no_speech_threshold=no_speech_threshold,
         allow_cli_fallback=allow_cli_fallback,
     )
-    present_transcription_result(result, output_fn=output_fn)
+
+    repaired_count = 0
+    if clean_disfluencies and result.chunks:
+        cleaned_chunks, repaired_count = clean_chunk_disfluencies(result.chunks)
+        result = replace(result, chunks=cleaned_chunks)
+
+    summary_text: str | None = None
+    if summarize and result.plain_text.strip():
+        output_fn("Generating transcript summary with local Qwen...")
+        summary_text = summarize_transcript_ollama(
+            result.plain_text,
+            summarize_fn=summarize_fn,
+        )
+
+    present_transcription_result(
+        result,
+        output_fn=output_fn,
+        output_format=fmt,
+        summary_text=summary_text,
+        disfluencies_repaired=repaired_count,
+    )
     saved_path: Path | None = None
     if not no_save_prompt:
         saved_path = prompt_and_save_transcript(
@@ -853,6 +1081,8 @@ def run_file_transcription_session(
             transcripts_dir=transcripts_dir,
             input_fn=input_fn,
             output_fn=output_fn,
+            output_format=fmt,
+            summary_text=summary_text,
         )
     return result, saved_path
 
@@ -1234,10 +1464,50 @@ def run_self_tests() -> bool:
         assert cli_proc.returncode == 0, f"CLI --transcribe failed:\n{cli_proc.stderr}\n{cli_proc.stdout}"
         assert "transcription works reliably" in cli_proc.stdout.lower(), f"Missing text:\n{cli_proc.stdout}"
         assert "Word count:" in cli_proc.stdout
-        print("  [Pass 10/10] Non-interactive `--transcribe PATH` CLI execution verified.")
+        print("  [Pass 10/12] Non-interactive `--transcribe PATH` CLI execution verified.")
+
+        # Test 11: Stage 26.4 SRT / VTT subtitle cue formatting + overlap/overflow guards + opt-in save
+        assert format_srt_timestamp(5.9999) == "00:00:06,000"
+        assert format_vtt_timestamp(3661.25) == "01:01:01.250"
+        sub_chunks = [
+            TranscribedChunk(0, 0.5, 4.2, 3.7, 0.0, "  First cue with spaces. ", 0.05, 40.0, "whisper-server"),
+            TranscribedChunk(1, 4.0, 8.75, 4.75, 0.0, "Overlapping onset cue clamped cleanly.", 0.05, 40.0, "whisper-server"),
+        ]
+        sub_res = replace(res, chunks=sub_chunks)
+        srt_text = assemble_srt(sub_chunks)
+        vtt_text = assemble_vtt(sub_chunks)
+        assert "1\n00:00:00,500 --> 00:00:04,200\nFirst cue with spaces." in srt_text
+        assert "2\n00:00:04,200 --> 00:00:08,750\nOverlapping onset cue clamped cleanly." in srt_text
+        assert vtt_text.startswith("WEBVTT\n\n00:00:00.500 --> 00:00:04.200")
+        assert "00:00:04.200 --> 00:00:08.750" in vtt_text
+        with tempfile.TemporaryDirectory(prefix="stage26_4_sub_") as sub_td:
+            sub_dir = Path(sub_td) / "transcripts"
+            assert prompt_and_save_transcript(sub_res, transcripts_dir=sub_dir, input_fn=lambda _p: "n", output_fn=lambda _s: None, output_format="srt") is None
+            assert not sub_dir.exists()
+            srt_saved = prompt_and_save_transcript(sub_res, transcripts_dir=sub_dir, input_fn=lambda _p: "y", output_fn=lambda _s: None, output_format="srt")
+            vtt_saved = prompt_and_save_transcript(sub_res, transcripts_dir=sub_dir, input_fn=lambda _p: "y", output_fn=lambda _s: None, output_format="vtt")
+            assert srt_saved is not None and srt_saved.suffix == ".srt" and srt_saved.read_text(encoding="utf-8").strip() == srt_text
+            assert vtt_saved is not None and vtt_saved.suffix == ".vtt" and vtt_saved.read_text(encoding="utf-8").strip() == vtt_text
+        print("  [Pass 11/12] Valid .srt / .vtt subtitle formatting, overlap clamp & opt-in export verified.")
+
+        # Test 12: Stage 26.4 DisfluencyParser chunk cleaning & opt-in summarization
+        dirty_chunks = [
+            TranscribedChunk(0, 1.0, 5.0, 4.0, 0.0, "Set meeting in Paris, wait no, Tokyo.", 0.04, 50.0, "whisper-server"),
+            TranscribedChunk(1, 6.0, 10.0, 4.0, 1.0, "Budget is finalized.", 0.03, 50.0, "whisper-server"),
+        ]
+        cleaned_list, repaired_n = clean_chunk_disfluencies(dirty_chunks)
+        assert repaired_n == 1
+        assert cleaned_list[0].text == "Set meeting in Tokyo."
+        assert cleaned_list[0].start_sec == 1.0 and cleaned_list[0].end_sec == 5.0
+        sum_out = summarize_transcript_ollama(
+            "Set meeting in Tokyo. Budget is finalized.",
+            summarize_fn=lambda _args, _msgs: "Overview: Tokyo meeting confirmed and budget finalized.",
+        )
+        assert "Tokyo meeting confirmed" in sum_out
+        print("  [Pass 12/12] Chunk DisfluencyParser cleanup & opt-in summarization verified.")
 
     print("=" * 72)
-    print("  >>> ALL 10 STAGE 23.3 - 23.5 FILE TRANSCRIPTION & UX TESTS PASSED! <<<")
+    print("  >>> ALL 12 STAGE 23.3 - 26.4 FILE TRANSCRIPTION & SUBTITLE TESTS PASSED! <<<")
     print("=" * 72)
     return True
 
@@ -1253,10 +1523,29 @@ def main() -> None:
         metavar="PATH",
         help="transcribe PATH directly (or launch file picker/prompt when omitted)",
     )
+    parser.add_argument(
+        "--format",
+        type=str,
+        choices=list(SUPPORTED_EXPORT_FORMATS),
+        default="txt",
+        help="output formatting for terminal display and opt-in export (default: txt)",
+    )
+    parser.add_argument(
+        "--clean-disfluencies",
+        action="store_true",
+        default=False,
+        help="apply deterministic DisfluencyParser self-correction cleanup across chunks",
+    )
+    parser.add_argument(
+        "--summarize",
+        action="store_true",
+        default=False,
+        help="generate an opt-in concise summary using local Ollama Qwen",
+    )
     parser.add_argument("--timeout", type=float, default=DEFAULT_CHUNK_TIMEOUT_SEC, help="per-chunk HTTP timeout (sec)")
     parser.add_argument("--no-speech-threshold", type=float, default=DEFAULT_LONG_NO_SPEECH_THRESHOLD, help="calibrated no_speech_prob cutoff")
     parser.add_argument("--no-save-prompt", action="store_true", help="skip interactive [y/N] file save prompt after printing")
-    parser.add_argument("--test", action="store_true", help="run Stage 23.3 - 23.5 self-tests")
+    parser.add_argument("--test", action="store_true", help="run Stage 23.3 - 26.4 self-tests")
     args = parser.parse_args()
 
     if args.test:
@@ -1272,6 +1561,9 @@ def main() -> None:
             chunk_timeout_sec=args.timeout,
             no_speech_threshold=args.no_speech_threshold,
             no_save_prompt=args.no_save_prompt,
+            output_format=args.format,
+            clean_disfluencies=args.clean_disfluencies,
+            summarize=args.summarize,
         )
     except AudioIngestionError as err:
         print(f"Error: {err}", file=sys.stderr)

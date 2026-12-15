@@ -2543,6 +2543,24 @@ def main() -> None:
         help="when using --transcribe, skip the [y/N] save and Voice Q&A indexing prompts",
     )
     parser.add_argument(
+        "--format",
+        choices=["txt", "srt", "vtt"],
+        default="txt",
+        help="transcript display/export format when using --transcribe (default: txt)",
+    )
+    parser.add_argument(
+        "--clean-disfluencies",
+        action="store_true",
+        default=False,
+        help="apply deterministic speech disfluency repair to transcribed file chunks",
+    )
+    parser.add_argument(
+        "--summarize",
+        action="store_true",
+        default=False,
+        help="generate an opt-in local Qwen summary alongside the file transcript",
+    )
+    parser.add_argument(
         "--kb",
         type=str,
         default=None,
@@ -2599,6 +2617,9 @@ def main() -> None:
             chunk_timeout_sec=DEFAULT_CHUNK_TIMEOUT_SEC,
             no_speech_threshold=DEFAULT_LONG_NO_SPEECH_THRESHOLD,
             no_save_prompt=skip_save,
+            output_format=getattr(args, "format", "txt"),
+            clean_disfluencies=getattr(args, "clean_disfluencies", False),
+            summarize=getattr(args, "summarize", False),
         )
         if result is not None and offer_rag_index and not skip_save:
             indexed = prompt_and_index_transcript(result, endpoint=DEFAULT_OLLAMA_ENDPOINT)
