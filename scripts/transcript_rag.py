@@ -1,28 +1,30 @@
-"""Local Chunk Index & Metadata Store for Voice RAG (Stage 26.1).
+"""Local Chunk Index, Embeddings & Hybrid Search for Voice RAG (Stages 26.1–26.2).
 
 Persists chunked recording transcripts (`source_file`, `chunk_index`, `start_sec`,
 `end_sec`, `text`, and optional `float32` embedding vectors) in a portable,
-inspectable single-file SQLite database inside Git-ignored `transcripts/.index.db`.
-
-Design goals:
-- Zero unrequested disk writes: read/query operations never create `.index.db`.
-- Inspectable & trivially deletable: raw UTF-8 chunk text lives directly in SQLite
-  with `journal_mode=DELETE` so deleting `transcripts/.index.db` removes all state cleanly.
-- Fast vectorized load: optional 1-D embeddings are packed as little-endian IEEE-754
-  `float32` blobs for sub-millisecond `np.frombuffer` decoding in Stage 26.2 search.
+inspectable single-file SQLite database inside Git-ignored `transcripts/.index.db`,
+and provides fast (< 20 ms) hybrid NumPy cosine + Okapi BM25 lexical retrieval
+with automatic Ollama `/api/embed` integration when an embedding model is pulled.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+import json
+import math
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import tempfile
+import time
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -33,6 +35,24 @@ import numpy as np
 
 DEFAULT_INDEX_DB = Path("transcripts/.index.db")
 SCHEMA_VERSION = "1"
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+DEFAULT_EMBED_CANDIDATES: tuple[str, ...] = (
+    "nomic-embed-text",
+    "all-minilm",
+    "mxbai-embed-large",
+    "bge-m3",
+    "snowflake-arctic-embed",
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does",
+        "for", "from", "had", "has", "have", "how", "i", "in", "is", "it",
+        "my", "of", "on", "or", "our", "say", "said", "she", "he", "that",
+        "the", "their", "them", "they", "this", "to", "was", "we", "were",
+        "what", "when", "where", "which", "who", "why", "with", "you", "your",
+    }
+)
 
 
 def format_timestamp_label(seconds: float) -> str:
@@ -543,6 +563,438 @@ class TranscriptIndexStore:
         return "\n".join(lines)
 
 
+def _normalize_ollama_root(endpoint_or_base: str | None) -> str:
+    """Validate loopback Ollama base URL and strip any trailing `/api/...` path."""
+    raw = (endpoint_or_base or DEFAULT_OLLAMA_BASE_URL).strip()
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower()
+    if parts.scheme not in ("http", "https") or host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refusing non-loopback Ollama endpoint {raw!r}; only localhost/127.0.0.1/::1 allowed."
+        )
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def normalize_l2_vectors(vectors: np.ndarray) -> np.ndarray:
+    """L2-normalize a 1-D `(D,)` or 2-D `(N, D)` finite float32 array cleanly."""
+    arr = np.asarray(vectors, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    if arr.ndim == 1:
+        norm = float(np.linalg.norm(arr))
+        return (arr / norm).astype(np.float32) if norm > 1e-12 else np.zeros_like(arr)
+    if arr.ndim == 2:
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        safe = np.where(norms > 1e-12, norms, 1.0)
+        out = arr / safe
+        out = np.where(norms > 1e-12, out, 0.0)
+        return out.astype(np.float32, copy=False)
+    raise ValueError(f"Expected 1-D or 2-D vector array, got shape {arr.shape}.")
+
+
+def list_installed_ollama_models(
+    endpoint: str | None = None,
+    *,
+    timeout_sec: float = 1.5,
+) -> list[str]:
+    """Query local Ollama `/api/tags` cleanly, returning installed model names or `[]` offline."""
+    root = _normalize_ollama_root(endpoint)
+    req = Request(f"{root}/api/tags", method="GET")
+    try:
+        with urlopen(req, timeout=timeout_sec) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        models = payload.get("models") or []
+        return [str(m.get("name")) for m in models if isinstance(m, Mapping) and m.get("name")]
+    except Exception:
+        return []
+
+
+def _match_model_name(installed: Sequence[str], target: str) -> str | None:
+    target_l = target.strip().lower()
+    if not target_l:
+        return None
+    for name in installed:
+        if name.lower() == target_l:
+            return name
+    for name in installed:
+        if name.lower().split(":", 1)[0] == target_l.split(":", 1)[0]:
+            return name
+    return None
+
+
+def detect_embedding_model(
+    preferred_model: str | None = None,
+    *,
+    endpoint: str | None = None,
+    timeout_sec: float = 1.5,
+) -> str | None:
+    """Return an installed local embedding model name, or `None` when none is pulled."""
+    installed = list_installed_ollama_models(endpoint, timeout_sec=timeout_sec)
+    if not installed:
+        return None
+    if preferred_model:
+        hit = _match_model_name(installed, preferred_model)
+        if hit is not None:
+            return hit
+    for candidate in DEFAULT_EMBED_CANDIDATES:
+        hit = _match_model_name(installed, candidate)
+        if hit is not None:
+            return hit
+    return None
+
+
+def embed_texts_ollama(
+    texts: Sequence[str],
+    *,
+    model: str,
+    endpoint: str | None = None,
+    timeout_sec: float = 20.0,
+    batch_size: int = 32,
+) -> np.ndarray:
+    """Generate unit-normalized float32 embeddings via local Ollama `POST /api/embed`."""
+    if not texts:
+        return np.zeros((0, 0), dtype=np.float32)
+    root = _normalize_ollama_root(endpoint)
+    embed_url = f"{root}/api/embed"
+    batches: list[np.ndarray] = []
+
+    for start in range(0, len(texts), max(1, batch_size)):
+        batch_texts = list(texts[start : start + max(1, batch_size)])
+        body = json.dumps(
+            {"model": model, "input": batch_texts, "keep_alive": "10m"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = Request(
+            embed_url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=timeout_sec) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        raw_embs = payload.get("embeddings")
+        if not isinstance(raw_embs, list) or len(raw_embs) != len(batch_texts):
+            raise RuntimeError(
+                f"Ollama /api/embed returned unexpected payload keys: {list(payload.keys())}"
+            )
+        mat = np.asarray(raw_embs, dtype=np.float32)
+        if mat.ndim != 2 or mat.shape[0] != len(batch_texts) or mat.shape[1] == 0:
+            raise RuntimeError(f"Invalid /api/embed matrix shape: {mat.shape}")
+        if not bool(np.all(np.isfinite(mat))):
+            raise RuntimeError("Ollama /api/embed returned non-finite float values.")
+        batches.append(normalize_l2_vectors(mat))
+
+    return np.vstack(batches).astype(np.float32, copy=False)
+
+
+def embed_recording_if_available(
+    store: TranscriptIndexStore,
+    source_file: str | Path,
+    *,
+    preferred_model: str | None = None,
+    endpoint: str | None = None,
+    timeout_sec: float = 20.0,
+) -> str | None:
+    """Embed stored chunks for `source_file` using local Ollama if an embed model is available."""
+    model = detect_embedding_model(preferred_model=preferred_model, endpoint=endpoint)
+    if model is None:
+        return None
+    chunks = store.get_chunks(source_file, include_embeddings=False)
+    if not chunks:
+        return None
+    try:
+        mat = embed_texts_ollama(
+            [c.text for c in chunks],
+            model=model,
+            endpoint=endpoint,
+            timeout_sec=timeout_sec,
+        )
+        mapping: dict[int, np.ndarray] = {
+            chunk.chunk_index: mat[idx] for idx, chunk in enumerate(chunks)
+        }
+        store.update_embeddings(source_file, mapping, embedding_model=model)
+        return model
+    except Exception:
+        return None
+
+
+def _tokenize_for_bm25(text: str) -> list[str]:
+    """Tokenize text cleanly for domain-friendly lexical retrieval."""
+    raw = re.findall(r"[a-z0-9]+", text.lower())
+    if not raw:
+        return []
+    content = [tok for tok in raw if tok not in _STOPWORDS and (len(tok) > 1 or tok.isdigit())]
+    return content if content else raw
+
+
+def _score_bm25_and_phrase(
+    query_tokens: Sequence[str],
+    query_phrase: str,
+    docs_tokens: Sequence[Sequence[str]],
+    docs_lower: Sequence[str],
+    *,
+    doc_freq: Mapping[str, int] | None = None,
+    avg_len: float | None = None,
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> np.ndarray:
+    """Compute normalized `[0, 1]` Okapi BM25 scores plus exact phrase match bonus."""
+    n_docs = len(docs_tokens)
+    scores = np.zeros(n_docs, dtype=np.float32)
+    if n_docs == 0 or not query_tokens:
+        return scores
+
+    if doc_freq is None:
+        df_counter: Counter[str] = Counter()
+        for toks in docs_tokens:
+            for term in set(toks):
+                df_counter[term] += 1
+        effective_df: Mapping[str, int] = df_counter
+    else:
+        effective_df = doc_freq
+
+    effective_avg_len = (
+        avg_len
+        if avg_len is not None and avg_len > 0.0
+        else max(1.0, sum(len(toks) for toks in docs_tokens) / float(n_docs))
+    )
+
+    unique_q = list(dict.fromkeys(query_tokens))
+    idfs = {
+        term: math.log(((n_docs - effective_df.get(term, 0) + 0.5) / (effective_df.get(term, 0) + 0.5)) + 1.0)
+        for term in unique_q
+    }
+
+    for doc_idx, toks in enumerate(docs_tokens):
+        if not toks:
+            continue
+        tf = Counter(toks)
+        dl = len(toks)
+        norm_factor = k1 * (1.0 - b + b * (dl / effective_avg_len))
+        doc_score = 0.0
+        for term in unique_q:
+            freq = tf.get(term, 0)
+            if freq == 0:
+                continue
+            doc_score += idfs[term] * ((freq * (k1 + 1.0)) / (freq + norm_factor))
+        if doc_score > 0.0 and query_phrase and len(unique_q) >= 2 and query_phrase in docs_lower[doc_idx]:
+            doc_score *= 1.15
+        scores[doc_idx] = doc_score
+
+    max_val = float(scores.max()) if n_docs > 0 else 0.0
+    if max_val > 1e-12:
+        scores = (scores / max_val).astype(np.float32)
+    return scores
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """Ranked transcript excerpt returned by hybrid BM25 + cosine retrieval."""
+
+    chunk: IndexedChunk
+    score: float
+    lexical_score: float
+    vector_score: float
+    used_vector: bool
+
+
+@dataclass(frozen=True)
+class RetrievalReport:
+    """Complete search output including hits, latency, and retrieval backend telemetry."""
+
+    query: str
+    hits: list[SearchHit]
+    latency_ms: float
+    vector_used: bool
+    embedding_model: str
+    total_chunks_searched: int
+
+
+def format_grounded_excerpts(hits: Sequence[SearchHit]) -> str:
+    """Format top search hits into concise timestamped context lines for Qwen Voice Q&A."""
+    lines: list[str] = []
+    for hit in hits:
+        src_name = Path(hit.chunk.source_file).name
+        lines.append(f"{hit.chunk.timestamp_range} ({src_name}): {hit.chunk.text}")
+    return "\n".join(lines)
+
+
+class TranscriptRetriever:
+    """Cached < 20 ms hybrid vector cosine + BM25 lexical retriever over `TranscriptIndexStore`."""
+
+    def __init__(
+        self,
+        store: TranscriptIndexStore,
+        *,
+        endpoint: str | None = None,
+        vector_weight: float = 0.60,
+    ) -> None:
+        self.store = store
+        self.endpoint = endpoint
+        self.vector_weight = float(min(1.0, max(0.0, vector_weight)))
+        self._cache_key: tuple[str | None, int, int] | None = None
+        self._cached_chunks: list[IndexedChunk] = []
+        self._cached_matrix: np.ndarray = np.zeros((0, 0), dtype=np.float32)
+        self._cached_tokens: list[list[str]] = []
+        self._cached_lower: list[str] = []
+        self._cached_df: dict[str, int] = {}
+        self._cached_avg_len: float = 1.0
+        self._cached_embed_model: str = ""
+
+    def invalidate_cache(self) -> None:
+        """Force reload of chunks and BM25 structures on next query."""
+        self._cache_key = None
+
+    def _ensure_loaded(self, source_key: str | None) -> None:
+        if not self.store.exists():
+            self._cache_key = None
+            self._cached_chunks = []
+            self._cached_matrix = np.zeros((0, 0), dtype=np.float32)
+            self._cached_tokens = []
+            self._cached_lower = []
+            self._cached_df = {}
+            self._cached_avg_len = 1.0
+            self._cached_embed_model = ""
+            return
+
+        stat = self.store.db_path.stat()
+        key = (source_key, stat.st_mtime_ns, stat.st_size)
+        if self._cache_key == key:
+            return
+
+        chunks, raw_matrix = self.store.load_embedding_matrix(source_key)
+        norm_matrix = (
+            normalize_l2_vectors(raw_matrix)
+            if raw_matrix.size > 0 and raw_matrix.ndim == 2
+            else np.zeros((0, 0), dtype=np.float32)
+        )
+        docs_tokens = [_tokenize_for_bm25(ch.text) for ch in chunks]
+        docs_lower = [" ".join(ch.text.lower().split()) for ch in chunks]
+        df_counter: Counter[str] = Counter()
+        for toks in docs_tokens:
+            for term in set(toks):
+                df_counter[term] += 1
+        avg_len = max(1.0, sum(len(toks) for toks in docs_tokens) / float(len(docs_tokens))) if chunks else 1.0
+
+        embed_model = ""
+        if chunks and norm_matrix.shape[0] == len(chunks) and norm_matrix.shape[1] > 0:
+            sources = self.store.list_sources()
+            if source_key is not None:
+                for s in sources:
+                    if s.source_file == source_key:
+                        embed_model = s.embedding_model
+                        break
+            else:
+                models = {s.embedding_model for s in sources if s.embedding_model}
+                embed_model = next(iter(models)) if len(models) == 1 else ""
+
+        self._cache_key = key
+        self._cached_chunks = chunks
+        self._cached_matrix = norm_matrix
+        self._cached_tokens = docs_tokens
+        self._cached_lower = docs_lower
+        self._cached_df = dict(df_counter)
+        self._cached_avg_len = avg_len
+        self._cached_embed_model = embed_model
+
+    def search(
+        self,
+        query: str,
+        *,
+        source_file: str | Path | None = None,
+        top_k: int = 4,
+        min_score: float = 0.01,
+        query_embedding: Sequence[float] | np.ndarray | None = None,
+        use_ollama_embed: bool = True,
+    ) -> RetrievalReport:
+        """Search indexed chunks using hybrid NumPy cosine + BM25 scoring."""
+        t0 = time.perf_counter()
+        source_key = normalize_source_key(source_file) if source_file is not None else None
+        self._ensure_loaded(source_key)
+
+        chunks = self._cached_chunks
+        if not chunks:
+            return RetrievalReport(
+                query=query,
+                hits=[],
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                vector_used=False,
+                embedding_model="",
+                total_chunks_searched=0,
+            )
+
+        q_tokens = _tokenize_for_bm25(query)
+        q_phrase = " ".join(query.lower().split())
+        lexical_scores = _score_bm25_and_phrase(
+            q_tokens,
+            q_phrase,
+            self._cached_tokens,
+            self._cached_lower,
+            doc_freq=self._cached_df,
+            avg_len=self._cached_avg_len,
+        )
+
+        vec_scores = np.zeros(len(chunks), dtype=np.float32)
+        vector_used = False
+        mat = self._cached_matrix
+        if mat.ndim == 2 and mat.shape[0] == len(chunks) and mat.shape[1] > 0:
+            q_unit: np.ndarray | None = None
+            if query_embedding is not None:
+                cand = normalize_l2_vectors(np.asarray(query_embedding, dtype=np.float32))
+                if cand.ndim == 1 and cand.size == mat.shape[1] and bool(np.all(np.isfinite(cand))):
+                    q_unit = cand
+            elif use_ollama_embed and self._cached_embed_model:
+                try:
+                    q_mat = embed_texts_ollama(
+                        [query],
+                        model=self._cached_embed_model,
+                        endpoint=self.endpoint,
+                        timeout_sec=3.0,
+                    )
+                    if q_mat.shape == (1, mat.shape[1]):
+                        q_unit = q_mat[0]
+                except Exception:
+                    q_unit = None
+
+            if q_unit is not None:
+                raw_cos = mat @ q_unit
+                vec_scores = np.clip(raw_cos, 0.0, 1.0).astype(np.float32)
+                vector_used = True
+
+        if vector_used:
+            combined = (self.vector_weight * vec_scores + (1.0 - self.vector_weight) * lexical_scores).astype(
+                np.float32
+            )
+        else:
+            combined = lexical_scores
+
+        limit = max(1, top_k)
+        ranked_indices = np.argsort(-combined, kind="stable")[:limit]
+        hits: list[SearchHit] = []
+        for idx in ranked_indices:
+            sc = float(combined[idx])
+            if sc < min_score:
+                continue
+            hits.append(
+                SearchHit(
+                    chunk=chunks[idx],
+                    score=round(sc, 4),
+                    lexical_score=round(float(lexical_scores[idx]), 4),
+                    vector_score=round(float(vec_scores[idx]), 4),
+                    used_vector=vector_used,
+                )
+            )
+
+        return RetrievalReport(
+            query=query,
+            hits=hits,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            vector_used=vector_used,
+            embedding_model=self._cached_embed_model if vector_used else "",
+            total_chunks_searched=len(chunks),
+        )
+
+
 def run_self_tests() -> bool:
     """Verify Stage 26.1 SQLite schema, float32 vector packing, inspectability & cleanup."""
     print("=" * 72)
@@ -559,7 +1011,7 @@ def run_self_tests() -> bool:
         assert store.get_chunks() == []
         assert store.get_latest_source() is None
         assert not db_file.exists(), "Read operations created .index.db unexpectedly!"
-        print("  [Pass 1/6] Zero unrequested disk writes before indexing verified.")
+        print("  [Pass 1/9] Zero unrequested disk writes before indexing verified.")
 
         # Test 2: Index chunks from dict & attribute objects (including skipping blank text)
         vec0 = np.array([0.6, 0.8, 0.0, 0.0], dtype=np.float32)
@@ -579,7 +1031,7 @@ def run_self_tests() -> bool:
         assert summary.embedded_chunk_count == 2
         assert summary.embedding_dim == 4
         assert not Path(f"{db_file}-wal").exists(), "Unexpected WAL sidecar created."
-        print("  [Pass 2/6] Indexed chunks cleanly into single portable SQLite file (blank chunks skipped).")
+        print("  [Pass 2/9] Indexed chunks cleanly into single portable SQLite file (blank chunks skipped).")
 
         # Test 3: Inspect raw UTF-8 text directly in SQLite + load exact float32 vectors back
         conn = sqlite3.connect(str(db_file))
@@ -595,7 +1047,7 @@ def run_self_tests() -> bool:
         assert len(chunks) == 2 and chunks[1].timestamp_range == "[14:20 - 14:38]"
         assert mat.shape == (2, 4) and mat.dtype == np.float32
         assert np.allclose(mat[0], vec0, atol=1e-6) and np.allclose(mat[1], vec1, atol=1e-6)
-        print("  [Pass 3/6] Raw SQLite text inspection & lossless float32 BLOB vector round-trip passed.")
+        print("  [Pass 3/9] Raw SQLite text inspection & lossless float32 BLOB vector round-trip passed.")
 
         # Test 4: Text-only indexing + deferred batch embedding updates + re-index idempotency
         store.index_recording(
@@ -622,7 +1074,7 @@ def run_self_tests() -> bool:
             replace=True,
         )
         assert len(store.get_chunks("recordings/standup_02.wav")) == 1
-        print("  [Pass 4/6] Text-only store, batch vector attachment & idempotent replacement verified.")
+        print("  [Pass 4/9] Text-only store, batch vector attachment & idempotent replacement verified.")
 
         # Test 5: Invalid vectors / duplicate indices rejected cleanly
         for bad_vec in ([], [float("nan"), 1.0], np.zeros((2, 2), dtype=np.float32)):
@@ -631,7 +1083,7 @@ def run_self_tests() -> bool:
                 raise AssertionError(f"Expected ValueError for bad vector {bad_vec!r}")
             except ValueError:
                 pass
-        print("  [Pass 5/6] Corrupt/non-1D/NaN embedding guardrails verified cleanly.")
+        print("  [Pass 5/9] Corrupt/non-1D/NaN embedding guardrails verified cleanly.")
 
         # Test 6: Cascade delete & trivial full index deletion + human-readable report
         report = store.inspect_summary("recordings/lecture_01.m4a")
@@ -642,16 +1094,137 @@ def run_self_tests() -> bool:
         assert len(store.list_sources()) == 1
         assert store.delete_index_file() is True
         assert not store.exists() and store.delete_index_file() is False
-        print("  [Pass 6/6] Cascade source removal & trivial single-file DB deletion verified.")
+        print("  [Pass 6/9] Cascade source removal & trivial single-file DB deletion verified.")
+
+        # Test 7: Offline BM25 keyword & phrase retrieval accuracy + 120-chunk < 20 ms latency
+        bm25_store = TranscriptIndexStore(db_path=Path(tmp_dir) / "bm25.db")
+        bench_chunks = [
+            {
+                "chunk_index": i,
+                "start_sec": float(i * 15),
+                "end_sec": float(i * 15 + 14),
+                "text": (
+                    "We configured Apple CoreAudio VPIO hardware echo cancellation on the laptop speakers."
+                    if i == 57
+                    else f"General lecture notes segment number {i} discussing distributed systems queues."
+                ),
+            }
+            for i in range(120)
+        ]
+        bm25_store.index_recording("recordings/full_30min.m4a", bench_chunks, total_duration_sec=1800.0)
+        retriever = TranscriptRetriever(bm25_store)
+        _ = retriever.search("warm cache query", source_file="recordings/full_30min.m4a", use_ollama_embed=False)
+        res_bm25 = retriever.search(
+            "What did we configure for Apple CoreAudio VPIO?",
+            source_file="recordings/full_30min.m4a",
+            top_k=3,
+            use_ollama_embed=False,
+        )
+        assert res_bm25.hits and res_bm25.hits[0].chunk.chunk_index == 57
+        assert res_bm25.hits[0].chunk.timestamp_range == "[14:15 - 14:29]"
+        assert not res_bm25.vector_used
+        assert res_bm25.latency_ms < 20.0, f"BM25 latency {res_bm25.latency_ms:.2f}ms >= 20ms"
+        print(
+            f"  [Pass 7/9] Offline BM25 ranked chunk #57 ([14:15 - 14:29]) #1 across 120 chunks in "
+            f"{res_bm25.latency_ms:.2f} ms (< 20 ms)."
+        )
+
+        # Test 8: Mock Ollama /api/tags & /api/embed server -> normalized vectors + semantic cosine search
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        class _MockEmbedHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/api/tags":
+                    body = json.dumps({"models": [{"name": "nomic-embed-text:latest"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self) -> None:
+                if self.path == "/api/embed":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                    inputs = req_obj["input"]
+                    embs = []
+                    for text_item in inputs:
+                        low = text_item.lower()
+                        if "microphone" in low or "acoustic" in low or "echo" in low:
+                            embs.append([3.0, 4.0, 0.0, 0.0])  # unit -> [0.6, 0.8, 0, 0]
+                        elif "budget" in low or "quarter" in low:
+                            embs.append([0.0, 0.0, 5.0, 0.0])  # unit -> [0, 0, 1, 0]
+                        else:
+                            embs.append([0.0, 0.0, 0.0, 2.0])  # unit -> [0, 0, 0, 1]
+                    body = json.dumps({"model": req_obj["model"], "embeddings": embs}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockEmbedHandler)
+        srv_port = srv.server_port
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            mock_ep = f"http://127.0.0.1:{srv_port}"
+            vec_store = TranscriptIndexStore(db_path=Path(tmp_dir) / "vec.db")
+            vec_store.index_recording(
+                "recordings/sync.m4a",
+                [
+                    {"chunk_index": 0, "start_sec": 10.0, "end_sec": 24.0, "text": "Quarterly budget projections."},
+                    {"chunk_index": 1, "start_sec": 120.0, "end_sec": 135.0, "text": "Hardware acoustic echo cancellation discussion."},
+                ],
+                total_duration_sec=150.0,
+            )
+            used_model = embed_recording_if_available(vec_store, "recordings/sync.m4a", endpoint=mock_ep)
+            assert used_model == "nomic-embed-text:latest"
+            _, norm_mat = vec_store.load_embedding_matrix("recordings/sync.m4a")
+            assert np.allclose(np.linalg.norm(norm_mat, axis=1), 1.0, atol=1e-5)
+
+            vec_retriever = TranscriptRetriever(vec_store, endpoint=mock_ep)
+            # Pure synonym query ("microphone problem" shares zero words with chunk #1!)
+            sem_report = vec_retriever.search("microphone problem", source_file="recordings/sync.m4a", top_k=2)
+            assert sem_report.vector_used and sem_report.embedding_model == "nomic-embed-text:latest"
+            assert sem_report.hits and sem_report.hits[0].chunk.chunk_index == 1
+            assert sem_report.hits[0].vector_score > 0.99
+            assert "[02:00 - 02:15]" in format_grounded_excerpts(sem_report.hits)
+            print(
+                f"  [Pass 8/9] Ollama /api/embed L2-normalization & semantic vector+BM25 ranking verified "
+                f"(cos={sem_report.hits[0].vector_score:.3f}, {sem_report.latency_ms:.2f} ms)."
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Test 9: Loopback URL safety guard + graceful offline soft-fallback
+        try:
+            _normalize_ollama_root("https://evil.example.com/api/embed")
+            raise AssertionError("Non-loopback endpoint should be rejected")
+        except ValueError:
+            pass
+        assert detect_embedding_model(endpoint="http://127.0.0.1:19998") is None
+        print("  [Pass 9/9] Loopback security guard & graceful offline embed fallback verified.")
 
     print("=" * 72)
-    print("  >>> ALL 6 STAGE 26.1 LOCAL CHUNK INDEX STORE TESTS PASSED! <<<")
+    print("  >>> ALL 9 STAGE 26.1-26.2 INDEX & HYBRID SEARCH TESTS PASSED! <<<")
     print("=" * 72)
     return True
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Manage local SQLite transcript chunk index (Stage 26.1).")
+    parser = argparse.ArgumentParser(description="Manage & search local SQLite transcript chunk index.")
     parser.add_argument(
         "--db",
         type=Path,
@@ -660,9 +1233,12 @@ def main() -> None:
     )
     parser.add_argument("--list", action="store_true", help="list indexed recordings without modifying disk")
     parser.add_argument("--inspect", metavar="SOURCE", help="print stored chunks for SOURCE")
+    parser.add_argument("--search", metavar="QUERY", help="run hybrid local search across indexed chunks")
+    parser.add_argument("--source", metavar="SOURCE", default=None, help="optional source filter for --search")
+    parser.add_argument("--top-k", type=int, default=4, help="number of excerpts to display for --search")
     parser.add_argument("--delete", metavar="SOURCE", help="delete indexed chunks for SOURCE")
     parser.add_argument("--clear", action="store_true", help="remove the index database file completely")
-    parser.add_argument("--test", action="store_true", help="run automated Stage 26.1 SQLite index tests")
+    parser.add_argument("--test", action="store_true", help="run automated Stage 26 SQLite + hybrid search tests")
     args = parser.parse_args()
 
     if args.test:
@@ -676,6 +1252,13 @@ def main() -> None:
     if args.delete:
         count = store.delete_source(args.delete)
         print(f"Deleted {count} chunk(s) for {args.delete}." if count else f"Source not found: {args.delete}")
+        return
+    if args.search:
+        retriever = TranscriptRetriever(store)
+        report = retriever.search(args.search, source_file=args.source, top_k=args.top_k)
+        mode = f"hybrid:{report.embedding_model}" if report.vector_used else "bm25-only"
+        print(f"Search ({mode}, {report.latency_ms:.2f} ms, {report.total_chunks_searched} chunks):")
+        print(format_grounded_excerpts(report.hits) if report.hits else "No matching excerpts found.")
         return
     if args.inspect:
         print(store.inspect_summary(args.inspect))
