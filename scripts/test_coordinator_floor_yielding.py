@@ -41,6 +41,13 @@ def test_1_coordinator_initialization() -> bool:
         anchor_word_count=3,
     )
 
+    agent_defaults = VoiceAgentCoordinator(stream_tts=True)
+    assert agent_defaults.barge_in_watermark_ms == 650.0, (
+        f"Default barge_in_watermark_ms should be 650.0, got {agent_defaults.barge_in_watermark_ms}"
+    )
+    assert agent_defaults.interruption_prob_threshold == 0.62, (
+        f"Default interruption_prob_threshold should be 0.62, got {agent_defaults.interruption_prob_threshold}"
+    )
     assert agent.enable_ducking is True, "enable_ducking should be True"
     assert agent.ducking_gain == 0.25, f"ducking_gain should be 0.25, got {agent.ducking_gain}"
     assert agent.barge_in_watermark_ms == 350.0, f"barge_in_watermark_ms should be 350.0, got {agent.barge_in_watermark_ms}"

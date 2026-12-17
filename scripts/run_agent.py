@@ -370,7 +370,7 @@ class VoiceAgentCoordinator:
         listen_timeout_sec: float = 20.0,
         enable_barge_in: bool = True,
         interruption_watermark_ms: float = 96.0,
-        interruption_prob_threshold: float = 0.55,
+        interruption_prob_threshold: float = 0.62,
         enable_ducking: bool = True,
         ducking_gain: float = 0.25,
         ducking_ramp_ms: float = 50.0,
@@ -2657,8 +2657,8 @@ def main() -> None:
     parser.add_argument(
         "--interruption-threshold",
         type=float,
-        default=0.55,
-        help="Silero VAD speech probability threshold for barge-in interruption (default: 0.55)",
+        default=0.62,
+        help="Silero VAD speech probability threshold for barge-in interruption (default: 0.62)",
     )
     parser.add_argument(
         "--ducking",
