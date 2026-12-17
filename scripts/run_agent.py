@@ -174,6 +174,90 @@ def parse_confirmation_intent(transcript: str) -> Literal["confirm", "cancel", "
     return "unclear"
 
 
+_SESSION_NEGATION_RE = re.compile(
+    r"\b(?:don't|dont|do\s+not|didn't|didnt|did\s+not|won't|wont|will\s+not|"
+    r"cannot|can't|cant|not|never|avoid|without|no\s+(?:exit|quit|goodbye|bye))\b"
+)
+_SESSION_QUESTION_RE = re.compile(
+    r"\b(?:what|why|how|when|where|who|which|explain|define|describe|meaning|means|write)\b"
+)
+_SESSION_TOPIC_PHRASE_RE = re.compile(
+    r"\b(?:exit\s+(?:code|status|ramp|sign|interview|wound|door|strategy)|"
+    r"emergency\s+exit|quit\s+(?:smoking|job|jobs))\b"
+)
+_SESSION_FILLER_WORDS = frozenset(
+    {
+        "ok", "okay", "alright", "all", "right", "done", "well", "so",
+        "um", "uh", "ah", "please", "thank", "thanks", "you", "now",
+        "hey", "assistant", "agent", "session", "i", "im", "i'm",
+        "we", "we're", "are", "just", "lets", "let's", "for", "good",
+        "can", "will", "time", "to", "gotta", "got",
+    }
+)
+_SESSION_EXIT_CORES = frozenset(
+    {
+        "exit",
+        "quit",
+        "goodbye",
+        "bye",
+        "bye bye",
+        "good bye",
+        "shut down",
+        "shutdown",
+        "stop listening",
+        "end session",
+        "end conversation",
+        "close session",
+        "see you",
+        "see you later",
+        "see ya",
+    }
+)
+_SESSION_RESET_CORES = frozenset(
+    {
+        "reset",
+        "reset conversation",
+        "clear conversation",
+        "reset history",
+        "clear history",
+        "start over",
+        "new conversation",
+    }
+)
+
+
+def classify_session_control_command(transcript: str) -> Literal["exit", "reset", "none"]:
+    """Classify conversational session exit/reset commands while rejecting negations and questions."""
+    norm = " ".join(re.findall(r"[a-z0-9']+", transcript.lower())).strip()
+    if not norm:
+        return "none"
+
+    if (
+        _SESSION_NEGATION_RE.search(norm)
+        or _SESSION_QUESTION_RE.search(norm)
+        or _SESSION_TOPIC_PHRASE_RE.search(norm)
+    ):
+        return "none"
+
+    words = norm.split()
+    core = " ".join(w for w in words if w not in _SESSION_FILLER_WORDS)
+    if core in _SESSION_EXIT_CORES:
+        return "exit"
+    if core in _SESSION_RESET_CORES:
+        return "reset"
+
+    clauses = [c.strip() for c in re.split(r"[.!?,;—]+", transcript) if c.strip()]
+    if clauses:
+        last_words = re.findall(r"[a-z0-9']+", clauses[-1].lower())
+        last_core = " ".join(w for w in last_words if w not in _SESSION_FILLER_WORDS)
+        if last_core in _SESSION_EXIT_CORES:
+            return "exit"
+        if last_core in _SESSION_RESET_CORES and last_core != "reset":
+            return "reset"
+
+    return "none"
+
+
 def print_turn_scorecard(
     turn_id: str,
     vad_delay_ms: float,
@@ -967,27 +1051,14 @@ class VoiceAgentCoordinator:
                         transcript, mode=MODE_HYBRID
                     )
 
-        # Check for user voice commands (strip punctuation and normalize)
-        norm_transcript = re.sub(r"[^\w\s]", "", effective_transcript.lower()).strip()
-        words = norm_transcript.split()
-
-        is_exit = (
-            norm_transcript in ("exit", "quit", "goodbye", "bye", "bye bye")
-            or (len(words) <= 3 and any(w in ("exit", "quit", "goodbye", "bye") for w in words))
-            or norm_transcript.endswith(" goodbye")
-            or norm_transcript.endswith(" bye")
-        )
-        if is_exit:
+        control_intent = classify_session_control_command(effective_transcript)
+        if control_intent == "exit":
             print("\n[Coordinator] Exit command detected. Shutting down gracefully.")
             collector.set_transcripts(transcript, "Goodbye.")
             collector.finish(include_transcripts=False)
             return False
 
-        is_reset = (
-            "reset conversation" in norm_transcript
-            or norm_transcript in ("reset", "clear history", "reset history")
-        )
-        if is_reset:
+        if control_intent == "reset":
             self.reset_history()
             collector.set_transcripts(transcript, "Conversation history reset.")
             collector.finish(include_transcripts=False)
@@ -1972,7 +2043,7 @@ def run_menu_self_tests() -> bool:
     ]
     init_render = render_menu_lines(init_items, active_index=0, ansi_highlight=True)
     assert "Live Voice Agent" in init_render[3] and "❯ 1." in init_render[3]
-    print("  [Pass 1/11] Startup menu highlights Live Voice Agent first.")
+    print("  [Pass 1/12] Startup menu highlights Live Voice Agent first.")
 
     # Test 2: Non-TTY fallback rejects blind empty Enter and honors explicit choices
     fallback_inputs = iter(["", "9", "abc", "2"])
@@ -1987,7 +2058,7 @@ def run_menu_self_tests() -> bool:
         input_fn=lambda _p: "q",
         output_fn=lambda _s: None,
     ) == LAUNCHER_ACTION_QUIT
-    print("  [Pass 2/11] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
+    print("  [Pass 2/12] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
 
     # Test 3: Real POSIX PTY termios arrow-key escape sequences & state restoration
     def _run_pty_sequence(seq: bytes) -> tuple[str, str, Any, Any]:
@@ -2059,7 +2130,7 @@ def run_menu_self_tests() -> bool:
 
     sel_ctrlc, _out4, b_ctrlc, a_ctrlc = _run_pty_sequence(b"\x03")
     assert sel_ctrlc == LAUNCHER_ACTION_QUIT and (b_ctrlc[3] & lflag_mask) == (a_ctrlc[3] & lflag_mask)
-    print("  [Pass 3/11] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
+    print("  [Pass 3/12] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
 
     # Test 4: Launcher loop transitions (Transcription -> 'Transcribe Another Audio File' -> Quit)
     seen_labels: list[list[str]] = []
@@ -2087,7 +2158,7 @@ def run_menu_self_tests() -> bool:
     assert seen_labels[0][1] == "Audio File Transcription"
     assert seen_labels[1][1] == "Transcribe Another Audio File"
     assert seen_labels[2][1] == "Transcribe Another Audio File"
-    print("  [Pass 4/11] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
+    print("  [Pass 4/12] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
 
     # Test 5: Direct `run_agent.py --transcribe PATH` bypass CLI verification
     with tempfile.TemporaryDirectory(prefix="stage23_6_cli_") as td:
@@ -2109,7 +2180,7 @@ def run_menu_self_tests() -> bool:
         assert proc.returncode == 0, f"run_agent.py --transcribe failed:\n{proc.stderr}\n{proc.stdout}"
         assert "file transcription" in proc.stdout.lower(), f"Missing transcript:\n{proc.stdout}"
         assert "VoiceAgent Launcher" not in proc.stdout
-    print("  [Pass 5/11] `run_agent.py --transcribe PATH` bypass verified.")
+    print("  [Pass 5/12] `run_agent.py --transcribe PATH` bypass verified.")
 
     # Test 6: Conflict check for --live + --transcribe
     bad_proc = subprocess.run(
@@ -2120,7 +2191,7 @@ def run_menu_self_tests() -> bool:
         timeout=15,
     )
     assert bad_proc.returncode != 0
-    print("  [Pass 6/11] Conflicting `--live --transcribe` cleanly rejected.")
+    print("  [Pass 6/12] Conflicting `--live --transcribe` cleanly rejected.")
 
     # Test 7: Startup Ollama [4/4] pre-warm fails soft without crashing Coordinator initialization
     coord_soft = VoiceAgentCoordinator(
@@ -2128,13 +2199,13 @@ def run_menu_self_tests() -> bool:
         warm_llm=True,
     )
     assert coord_soft is not None
-    print("  [Pass 7/11] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
+    print("  [Pass 7/12] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
 
     # Test 8: Interruption markers are stripped cleanly before LLM history and Piper TTS
     assert strip_interruption_markers("I'll start dancing with— [interrupted]") == "I'll start dancing with"
     assert strip_interruption_markers("[interrupted before speaking]") == ""
     assert sanitize_text_for_tts("I can't explain that— [interrupted]") == "I can't explain that"
-    print("  [Pass 8/11] Interruption tag sanitization for LLM history & TTS verified.")
+    print("  [Pass 8/12] Interruption tag sanitization for LLM history & TTS verified.")
 
     # Test 9: Stage 24.1 Session-persistent AudioBackend lifecycle across turns & Ctrl+C teardown
     class _SpyAudioBackend(AudioBackend):
@@ -2251,7 +2322,7 @@ def run_menu_self_tests() -> bool:
     coord_int.loop()
     assert coord_int.ambient_profile is not None and coord_int.min_rms is not None
     assert spy_interrupt.close_calls == 1 and spy_interrupt.closed, "Ctrl+C did not release session AudioBackend!"
-    print("  [Pass 9/11] Session-persistent AudioBackend lifecycle & continuous capture routing verified.")
+    print("  [Pass 9/12] Session-persistent AudioBackend lifecycle & continuous capture routing verified.")
 
     # Test 10: Stage 24.4 Wake-Word Phrase Matching, Inline Extraction & Idle Dispatch
     assert parse_wake_word_utterance("Hey, agent!", "hey agent") == (True, "")
@@ -2284,7 +2355,7 @@ def run_menu_self_tests() -> bool:
         timeout=15,
     )
     assert bad_mode_proc.returncode != 0
-    print("  [Pass 10/11] Wake-word detection, inline command extraction & --ptt conflict guard verified.")
+    print("  [Pass 10/12] Wake-word detection, inline command extraction & --ptt conflict guard verified.")
 
     # Test 11: Stage 24.4 Push-to-Talk Space/Enter Trigger (Fallback & Real PTY) + stop_event
     fb_ptt = iter(["invalid", " ", "", "q"])
@@ -2336,10 +2407,42 @@ def run_menu_self_tests() -> bool:
         stop_event=ptt_stop_evt,
     )
     assert ptt_cap is not None and 0 < len(ptt_cap[0]) < 35 * FRAME_SIZE
-    print("  [Pass 11/11] Push-to-Talk Space/Enter triggers, PTY termios restoration & early stop verified.")
+    print("  [Pass 11/12] Push-to-Talk Space/Enter triggers, PTY termios restoration & early stop verified.")
+
+    # Test 12: Negation-Safe Voice Session Exit & Reset Command Classification
+    for cmd_phrase in (
+        "Exit.",
+        "Ok ok, done, exit.",
+        "Alright, thank you, goodbye!",
+        "No more questions, bye.",
+        "Please shut down now.",
+        "Stop listening.",
+        "Okay I'm done, quit.",
+    ):
+        assert classify_session_control_command(cmd_phrase) == "exit", f"Expected exit for {cmd_phrase!r}"
+
+    for reset_phrase in (
+        "Reset conversation.",
+        "Okay please clear history now.",
+        "Reset.",
+    ):
+        assert classify_session_control_command(reset_phrase) == "reset", f"Expected reset for {reset_phrase!r}"
+
+    for non_cmd in (
+        "Don't exit yet.",
+        "Do not quit now.",
+        "Wait, never exit.",
+        "What does exit code 1 mean?",
+        "Explain the exit ramp sign.",
+        "Write an exit interview email.",
+        "How do I reset my router?",
+        "Okay, we're done with Mars.",
+    ):
+        assert classify_session_control_command(non_cmd) == "none", f"False control hit on {non_cmd!r}"
+    print("  [Pass 12/12] Negation-safe voice exit & reset command classifier verified.")
 
     print("=" * 72)
-    print("  >>> ALL 11 STAGE 23.6 / 24 LAUNCHER & ACTIVATION TESTS PASSED! <<<")
+    print("  >>> ALL 12 STAGE 23.6 / 24 LAUNCHER & ACTIVATION TESTS PASSED! <<<")
     print("=" * 72)
     return True
 
