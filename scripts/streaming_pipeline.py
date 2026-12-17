@@ -262,7 +262,7 @@ class StreamingPipeline:
         ducking_gain: float = 0.25,
         ducking_ramp_ms: float = 50.0,
         unducking_ramp_ms: float = 100.0,
-        barge_in_watermark_ms: float = 350.0,
+        barge_in_watermark_ms: float = 650.0,
         enable_lexical_backchannel: bool = True,
         direct_text: str | None = None,
         force_webrtc: bool = False,
@@ -525,6 +525,7 @@ class StreamingPipeline:
         played_chunks: list[dict[str, Any]] = []
         barge_in_thread: threading.Thread | None = None
         classification_threads: list[threading.Thread] = []
+        state_lock = threading.Lock()
         interruption_data: dict[str, Any] = {
             "detected": False,
             "pre_playback_collision": False,
@@ -532,6 +533,7 @@ class StreamingPipeline:
             "t_abort": None,
             "sustained_ms": 0.0,
             "audio_frames": [],
+            "pending_lexical_frames": [],
             "ducked": False,
             "t_ducked": None,
             "evaluation_duration_ms": 0.0,
@@ -555,11 +557,83 @@ class StreamingPipeline:
                         barge_in_ms = barge_in_watermark_ms if interruption_watermark_ms == 96.0 else interruption_watermark_ms
                         barge_in_frames = max(2, round(barge_in_ms / 32.0))
                         eval_onset_frames = 1
+                        peek_frames = max(3, round(320.0 / 32.0))  # 10 frames = 320 ms progressive STT peek
+
+                        def _spawn_classifier(audio_data: np.ndarray, frame_count: int, *, is_peek: bool) -> None:
+                            def _worker() -> None:
+                                try:
+                                    if is_impulsive_transient(audio_data, sample_rate=VAD_SAMPLE_RATE)[0]:
+                                        if not is_peek:
+                                            self.unduck_playback()
+                                        return
+                                    detector = self.backchannel_detector
+                                    if detector is None:
+                                        if not is_peek:
+                                            self.unduck_playback()
+                                        return
+
+                                    res = detector.classify_audio(audio_data, sample_rate=16000)
+                                    if self.cancel_event.is_set():
+                                        return
+
+                                    if res.is_backchannel:
+                                        if not is_peek:
+                                            with state_lock:
+                                                if interruption_data["detected"]:
+                                                    return
+                                                interruption_data["backchannel_detected"] = True
+                                                interruption_data["backchannel_transcript"] = res.transcript
+                                                interruption_data["backchannel_intent"] = res.intent
+                                                interruption_data["pending_lexical_frames"] = []
+                                            self.unduck_playback()
+                                        return
+
+                                    if res.intent == "silence_artifact" or res.word_count == 0:
+                                        if not is_peek:
+                                            with state_lock:
+                                                if interruption_data["detected"]:
+                                                    return
+                                                interruption_data["false_trigger_suppressed"] = True
+                                                interruption_data["pending_lexical_frames"] = []
+                                            self.unduck_playback()
+                                        return
+
+                                    # Only abort early mid-utterance when peek explicitly recognizes an abort command
+                                    # or >= 2 non-continuer words, preventing truncation on half-spoken "uh-huh".
+                                    if is_peek and res.intent != "abort_command" and res.word_count < 2:
+                                        return
+
+                                    should_cancel = False
+                                    with state_lock:
+                                        if not interruption_data["detected"] and not self.cancel_event.is_set():
+                                            interruption_data["detected"] = True
+                                            interruption_data["pre_playback_collision"] = False
+                                            interruption_data["t_abort"] = time.perf_counter()
+                                            live_frames = max(frame_count, len(interruption_data["audio_frames"]))
+                                            interruption_data["sustained_ms"] = live_frames * 32.0
+                                            interruption_data["interruption_type"] = "lexical_barge_in"
+                                            interruption_data["interruption_transcript"] = res.transcript
+                                            self.playback_state = "ABORTED"
+                                            should_cancel = True
+                                    if should_cancel:
+                                        self.cancel(fade_ms=12.0)
+                                except Exception:
+                                    if not is_peek:
+                                        self.unduck_playback()
+
+                            t_worker = threading.Thread(
+                                target=_worker,
+                                daemon=True,
+                                name="Backchannel-Peek" if is_peek else "Backchannel-Classifier",
+                            )
+                            classification_threads.append(t_worker)
+                            t_worker.start()
 
                         def monitor_mic() -> None:
                             try:
                                 sustained_frames = 0
                                 is_pre_playback = True
+                                peek_dispatched = False
 
                                 while (
                                     not self.cancel_event.is_set()
@@ -568,8 +642,10 @@ class StreamingPipeline:
                                 ):
                                     if confirm_gate_active.is_set():
                                         sustained_frames = 0
-                                        interruption_data["audio_frames"].clear()
-                                        interruption_data["t_onset"] = None
+                                        peek_dispatched = False
+                                        with state_lock:
+                                            interruption_data["audio_frames"].clear()
+                                            interruption_data["t_onset"] = None
                                         monitor_paused_ack.set()
                                         time.sleep(0.02)
                                         continue
@@ -580,6 +656,7 @@ class StreamingPipeline:
                                         backend.clear_capture()
                                         vad.reset()
                                         sustained_frames = 0
+                                        peek_dispatched = False
                                         is_pre_playback = False
                                         self.playback_state = "PLAYING"
 
@@ -587,15 +664,18 @@ class StreamingPipeline:
                                     chunk_flat = backend.read_mic(FRAME_SIZE, blocking=True)
                                     if confirm_gate_active.is_set():
                                         sustained_frames = 0
-                                        interruption_data["audio_frames"].clear()
-                                        interruption_data["t_onset"] = None
+                                        peek_dispatched = False
+                                        with state_lock:
+                                            interruption_data["audio_frames"].clear()
+                                            interruption_data["t_onset"] = None
                                         monitor_paused_ack.set()
                                         continue
                                     if monitor_stop.is_set() or not backend.is_running():
                                         break
                                     if self.cancel_event.is_set():
-                                        if interruption_data.get("detected") and len(chunk_flat) == FRAME_SIZE:
-                                            interruption_data["audio_frames"].append(chunk_flat)
+                                        with state_lock:
+                                            if interruption_data.get("detected") and len(chunk_flat) == FRAME_SIZE:
+                                                interruption_data["audio_frames"].append(chunk_flat)
                                         break
 
                                     prob = vad.step(chunk_flat)
@@ -607,19 +687,21 @@ class StreamingPipeline:
                                             prob = 0.0
 
                                     if prob >= interruption_prob_threshold:
-                                        if sustained_frames == 0:
-                                            interruption_data["t_onset"] = time.perf_counter()
-                                        sustained_frames += 1
-                                        interruption_data["audio_frames"].append(chunk_flat)
+                                        with state_lock:
+                                            if sustained_frames == 0:
+                                                interruption_data["t_onset"] = time.perf_counter()
+                                            sustained_frames += 1
+                                            interruption_data["audio_frames"].append(chunk_flat)
 
                                         if is_pre_playback:
                                             # Case A: Turn collision before audio began playing on speakers
                                             if sustained_frames >= pre_playback_frames:
-                                                interruption_data["detected"] = True
-                                                interruption_data["pre_playback_collision"] = True
-                                                interruption_data["t_abort"] = time.perf_counter()
-                                                interruption_data["sustained_ms"] = sustained_frames * 32.0
-                                                interruption_data["interruption_type"] = "pre_playback_collision"
+                                                with state_lock:
+                                                    interruption_data["detected"] = True
+                                                    interruption_data["pre_playback_collision"] = True
+                                                    interruption_data["t_abort"] = time.perf_counter()
+                                                    interruption_data["sustained_ms"] = sustained_frames * 32.0
+                                                    interruption_data["interruption_type"] = "pre_playback_collision"
                                                 self.cancel()
                                                 break
                                         else:
@@ -630,92 +712,74 @@ class StreamingPipeline:
                                                 interruption_data["ducked"] = True
                                                 interruption_data["t_ducked"] = time.perf_counter()
 
+                                            # Progressive ~320ms Micro-STT peek while voice is ongoing (avoids 350ms false aborts
+                                            # on natural human continuers while keeping real abort imperatives fast)
+                                            if (
+                                                enable_lexical_backchannel
+                                                and self.backchannel_detector is not None
+                                                and enable_ducking
+                                                and not peek_dispatched
+                                                and barge_in_frames > (peek_frames + 1)
+                                                and sustained_frames == peek_frames
+                                            ):
+                                                peek_dispatched = True
+                                                with state_lock:
+                                                    peek_audio = np.concatenate(interruption_data["audio_frames"])
+                                                _spawn_classifier(peek_audio, sustained_frames, is_peek=True)
+
                                             # Tier 2: Sustained Speech beyond Watermark -> Full Barge-In Abort
                                             target_watermark_frames = barge_in_frames if enable_ducking else pre_playback_frames
                                             if sustained_frames >= target_watermark_frames:
-                                                interruption_data["detected"] = True
-                                                interruption_data["pre_playback_collision"] = False
-                                                interruption_data["t_abort"] = time.perf_counter()
-                                                interruption_data["sustained_ms"] = sustained_frames * 32.0
-                                                interruption_data["interruption_type"] = "acoustic_sustained_barge_in"
-                                                self.playback_state = "ABORTED"
-                                                self.cancel(fade_ms=12.0)
+                                                should_sustained = False
+                                                with state_lock:
+                                                    if not interruption_data["detected"] and not self.cancel_event.is_set():
+                                                        interruption_data["detected"] = True
+                                                        interruption_data["pre_playback_collision"] = False
+                                                        interruption_data["t_abort"] = time.perf_counter()
+                                                        interruption_data["sustained_ms"] = sustained_frames * 32.0
+                                                        interruption_data["interruption_type"] = "acoustic_sustained_barge_in"
+                                                        self.playback_state = "ABORTED"
+                                                        should_sustained = True
+                                                if should_sustained:
+                                                    self.cancel(fade_ms=12.0)
                                                 break
                                     else:
                                         # Speech ceased (prob < interruption_prob_threshold)
                                         if sustained_frames > 0:
                                             if self.ducking_active and not is_pre_playback:
-                                                # User vocalized briefly (<= 300ms) without sustaining barge-in:
+                                                # User vocalized briefly without sustaining barge-in:
                                                 t_eval_start = interruption_data.get("t_ducked") or time.perf_counter()
                                                 interruption_data["evaluation_duration_ms"] = (time.perf_counter() - t_eval_start) * 1000.0
                                                 interruption_data["backchannel_candidate"] = True
-                                                interruption_data["backchannel_audio_frames"] = list(interruption_data["audio_frames"])
+                                                with state_lock:
+                                                    captured = list(interruption_data["audio_frames"])
+                                                    interruption_data["backchannel_audio_frames"] = list(captured)
+                                                    interruption_data["pending_lexical_frames"] = list(captured)
+                                                    interruption_data["audio_frames"].clear()
+                                                    interruption_data["t_onset"] = None
+                                                n_frames = sustained_frames
+                                                sustained_frames = 0
+                                                peek_dispatched = False
 
                                                 # Substage 20.2: Micro-STT Burst Capture & Lexical Continuer Classification
                                                 min_classify_frames = max(3, int(interruption_watermark_ms / 32.0))
                                                 if (
                                                     enable_lexical_backchannel
                                                     and self.backchannel_detector is not None
-                                                    and len(interruption_data["audio_frames"]) >= min_classify_frames
+                                                    and len(captured) >= min_classify_frames
                                                 ):
-                                                    burst_audio = np.concatenate(interruption_data["audio_frames"])
-                                                    n_frames = sustained_frames
-                                                    interruption_data["audio_frames"].clear()
-                                                    sustained_frames = 0
-
-                                                    def classify_burst(audio_data: np.ndarray, frame_count: int) -> None:
-                                                        try:
-                                                            if is_impulsive_transient(audio_data, sample_rate=VAD_SAMPLE_RATE)[0]:
-                                                                self.unduck_playback()
-                                                                return
-
-                                                            res = self.backchannel_detector.classify_audio(audio_data, sample_rate=16000)
-                                                            if self.cancel_event.is_set():
-                                                                return
-                                                            if res.is_backchannel:
-                                                                # Legitimate listener continuer ("uh-huh", "yeah", "mhm"):
-                                                                # Restore playback volume smoothly to 100% and keep speaking!
-                                                                interruption_data["backchannel_detected"] = True
-                                                                interruption_data["backchannel_transcript"] = res.transcript
-                                                                interruption_data["backchannel_intent"] = res.intent
-                                                                self.unduck_playback()
-                                                            elif res.intent == "silence_artifact" or res.word_count == 0:
-                                                                # No spoken words detected (silence / AEC residual / false VAD blip):
-                                                                # Recover playback smoothly instead of cancelling!
-                                                                interruption_data["false_trigger_suppressed"] = True
-                                                                self.unduck_playback()
-                                                            else:
-                                                                # Brief turn-seizing speech / abort command ("wait", "stop", "no"):
-                                                                # Immediately execute click-free fade-out abort and yield floor!
-                                                                interruption_data["detected"] = True
-                                                                interruption_data["pre_playback_collision"] = False
-                                                                interruption_data["t_abort"] = time.perf_counter()
-                                                                interruption_data["sustained_ms"] = frame_count * 32.0
-                                                                interruption_data["interruption_type"] = "lexical_barge_in"
-                                                                interruption_data["interruption_transcript"] = res.transcript
-                                                                self.playback_state = "ABORTED"
-                                                                self.cancel(fade_ms=12.0)
-                                                        except Exception:
-                                                            self.unduck_playback()
-
-                                                    classification_thread = threading.Thread(
-                                                        target=classify_burst,
-                                                        args=(burst_audio, n_frames),
-                                                        daemon=True,
-                                                        name="Backchannel-Classifier",
-                                                    )
-                                                    classification_threads.append(classification_thread)
-                                                    classification_thread.start()
+                                                    burst_audio = np.concatenate(captured)
+                                                    _spawn_classifier(burst_audio, n_frames, is_peek=False)
                                                 else:
-                                                    interruption_data["audio_frames"].clear()
-                                                    interruption_data["t_onset"] = None
-                                                    sustained_frames = 0
                                                     self.unduck_playback()
 
                                             sustained_frames = max(0, sustained_frames - 2)
+                                            if sustained_frames == 0:
+                                                peek_dispatched = False
                                             if sustained_frames == 0 and not self.ducking_active:
-                                                interruption_data["audio_frames"].clear()
-                                                interruption_data["t_onset"] = None
+                                                with state_lock:
+                                                    interruption_data["audio_frames"].clear()
+                                                    interruption_data["t_onset"] = None
                             except Exception:
                                 pass
 
@@ -854,7 +918,7 @@ class StreamingPipeline:
             if interruption_data["t_onset"] and interruption_data["t_abort"]:
                 metrics["interruption_latency_ms"] = (interruption_data["t_abort"] - interruption_data["t_onset"]) * 1000.0
             if interruption_data.get("interruption_type") == "lexical_barge_in":
-                carryover_frames = list(interruption_data.get("backchannel_audio_frames") or []) + list(
+                carryover_frames = list(interruption_data.get("pending_lexical_frames") or []) + list(
                     interruption_data["audio_frames"]
                 )
             else:
@@ -941,7 +1005,7 @@ class StreamingPipeline:
         ducking_gain: float = 0.25,
         ducking_ramp_ms: float = 50.0,
         unducking_ramp_ms: float = 100.0,
-        barge_in_watermark_ms: float = 350.0,
+        barge_in_watermark_ms: float = 650.0,
         enable_lexical_backchannel: bool = True,
         force_webrtc: bool = False,
         keep_backend_open: bool = False,

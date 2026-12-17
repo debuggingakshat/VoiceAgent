@@ -29,7 +29,7 @@ from scipy.signal import resample_poly
 
 from audio_backend import AudioBackend
 from backchannel_detector import BackchannelDetector
-from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL
+from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from conversational_resumption import InterruptionEnvelope, ResumptionEngine
 from detect_speech import DEFAULT_VAD_MODEL, SileroVAD
 from streaming_pipeline import StreamingPipeline
@@ -368,10 +368,105 @@ def test_4_silence_artifact_does_not_abort() -> bool:
     return True
 
 
+def test_5_natural_continuer_above_350ms_survives() -> bool:
+    """Scenario 5: Natural 12-13 frame (~400 ms) human continuer must NOT trigger false abort under 650 ms ceiling."""
+    print("\n--- Test 5: Natural 416 ms Human Continuer Survival (650 ms Ceiling + Progressive Peek) ---")
+    vad = SileroVAD(DEFAULT_VAD_MODEL)
+    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    detector = BackchannelDetector()
+
+    # Build a 13-frame (416 ms) sustained "yeah" burst mimicking real Silero VAD hangover (>350 ms)
+    raw_yeah = synthesize_speech_frames(voice, "yeah", vad=vad)
+    slow_continuer = (raw_yeah * 3)[:13]
+    assert len(slow_continuer) == 13
+    mock_backend = MockFloorAudioBackend(speech_frames=slow_continuer, speech_delay_sec=0.15)
+    pipeline = StreamingPipeline(
+        piper_voice=voice,
+        play_audio=True,
+        enable_phrase_streaming=True,
+        backchannel_detector=detector,
+    )
+    llm_args = argparse.Namespace(
+        model=DEFAULT_MODEL,
+        system="You are a helpful assistant.",
+        keep_alive="10m",
+        endpoint=DEFAULT_ENDPOINT,
+        timeout=10.0,
+        verbose=False,
+    )
+    metrics = pipeline.execute_turn(
+        llm_args=llm_args,
+        messages=[{"role": "user", "content": "Explain gravity in two brief sentences."}],
+        vad=vad,
+        enable_barge_in=True,
+        enable_ducking=True,
+        enable_lexical_backchannel=True,
+        barge_in_watermark_ms=650.0,
+        audio_backend=mock_backend,
+    )
+
+    assert metrics.get("ducked") is True
+    assert metrics.get("backchannel_detected") is True, f"Expected continuer detection on 416 ms burst: {metrics}"
+    assert metrics.get("interrupted") is False, f"416 ms continuer falsely interrupted playback: {metrics}"
+    assert metrics.get("playback_state") == "COMPLETED"
+    print("  [PASS] Natural 416 ms continuer unducked cleanly without spawning a false turn!")
+    return True
+
+
+def test_6_progressive_peek_early_abort() -> bool:
+    """Scenario 6: Continuous 704 ms abort command is caught early by 320 ms progressive micro-STT peek."""
+    print("\n--- Test 6: Early Abort via 320 ms Progressive Micro-STT Peek ---")
+    vad = SileroVAD(DEFAULT_VAD_MODEL)
+    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    detector = BackchannelDetector()
+
+    # Build a 22-frame (704 ms) continuous abort sequence starting with "Wait, stop!"
+    abort_long = (synthesize_speech_frames(voice, "Wait stop, tell me something else instead.", vad=vad) * 2)[:22]
+    assert len(abort_long) == 22
+    mock_backend = MockFloorAudioBackend(speech_frames=abort_long, speech_delay_sec=0.15)
+    pipeline = StreamingPipeline(
+        piper_voice=voice,
+        play_audio=True,
+        enable_phrase_streaming=True,
+        backchannel_detector=detector,
+    )
+    llm_args = argparse.Namespace(
+        model=DEFAULT_MODEL,
+        system="You are a helpful assistant.",
+        keep_alive="10m",
+        endpoint=DEFAULT_ENDPOINT,
+        timeout=10.0,
+        verbose=False,
+    )
+    metrics = pipeline.execute_turn(
+        llm_args=llm_args,
+        messages=[{"role": "user", "content": "Explain general relativity in three long paragraphs."}],
+        vad=vad,
+        enable_barge_in=True,
+        enable_ducking=True,
+        enable_lexical_backchannel=True,
+        barge_in_watermark_ms=650.0,
+        audio_backend=mock_backend,
+    )
+
+    int_type = metrics.get("interruption_type")
+    sustained_ms = float(metrics.get("interruption_sustained_ms") or 0.0)
+    print(f"  • Interruption type: '{int_type}' (transcript={metrics.get('interruption_transcript')!r}, sustained={sustained_ms:.1f} ms)")
+    assert metrics.get("interrupted") is True
+    assert metrics.get("playback_state") == "ABORTED"
+    assert int_type == "lexical_barge_in", f"Expected progressive peek lexical_barge_in, got {int_type}"
+    assert sustained_ms < 640.0, f"Progressive peek did not beat 650ms ceiling: {sustained_ms:.1f}ms"
+    print("  [PASS] Progressive 320 ms micro-STT peek aborted cleanly ahead of 650 ms ceiling!")
+    return True
+
+
 def main() -> None:
     print("=" * 70)
     print(" Stage 20.5: Adversarial Floor-Management & Resumption Battery")
     print("=" * 70)
+
+    warm = warm_ollama_model(model=DEFAULT_MODEL, endpoint=DEFAULT_ENDPOINT, autostart=True, timeout_sec=30.0)
+    assert warm.reachable, f"Local Ollama server unreachable: {warm.error}"
 
     t_start = time.perf_counter()
 
@@ -388,9 +483,15 @@ def main() -> None:
     # Scenario 4: Silence/AEC-Residual Artifact Guard (Must NEVER false-abort)
     assert test_4_silence_artifact_does_not_abort()
 
+    # Scenario 5: Natural 416 ms Human Continuer Survival (650 ms Ceiling)
+    assert test_5_natural_continuer_above_350ms_survives()
+
+    # Scenario 6: Progressive 320 ms Micro-STT Peek Early Abort
+    assert test_6_progressive_peek_early_abort()
+
     total_sec = time.perf_counter() - t_start
     print("\n" + "=" * 70)
-    print(f"  >>> ALL 4 ADVERSARIAL FLOOR-MANAGEMENT TESTS PASSED in {total_sec:.2f}s! <<<")
+    print(f"  >>> ALL 6 ADVERSARIAL FLOOR-MANAGEMENT TESTS PASSED in {total_sec:.2f}s! <<<")
     print("=" * 70)
 
 

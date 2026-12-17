@@ -373,7 +373,7 @@ class VoiceAgentCoordinator:
         ducking_gain: float = 0.25,
         ducking_ramp_ms: float = 50.0,
         unducking_ramp_ms: float = 100.0,
-        barge_in_watermark_ms: float = 350.0,
+        barge_in_watermark_ms: float = 650.0,
         enable_lexical_backchannel: bool = True,
         anchor_word_count: int = 3,
         disfluency_mode: str = "normalize",
@@ -2548,8 +2548,8 @@ def main() -> None:
     parser.add_argument(
         "--barge-in-watermark-ms",
         type=float,
-        default=350.0,
-        help="minimum sustained speech duration in milliseconds to upgrade ducked state to barge-in abort (default: 350 ms)",
+        default=650.0,
+        help="maximum sustained speech ceiling (ms) before acoustic barge-in abort (default: 650 ms, paired with 320 ms progressive micro-STT peek)",
     )
     parser.add_argument(
         "--lexical-backchannel",
