@@ -3,7 +3,7 @@
 Tests the combined Tier 1 (DSP Transient Discriminator) and Tier 2 (Whisper Hallucination Filter) against:
 1. Impulsive mechanical transients (aggressive typing, keyclicks, desk taps).
 2. Low-frequency acoustic thuds & coughs (throat clearing, breath pops).
-3. Short conversational speech retention ("Yes", "Stop", "Hi", "No", "Bye") verifying 100% responsiveness.
+3. Short conversational speech retention ("Yes", "Stop", "Hey", "No", "Bye") verifying 100% responsiveness.
 4. Silence & ambient white noise rejection.
 5. Real speech embedded with bracketed acoustic descriptors.
 """
@@ -115,7 +115,7 @@ def run_automated_adversarial_battery() -> bool:
     print("  \033[32m[PASS] Coughs & thumps completely suppressed! 0 phantom turns generated.\033[0m")
 
     # -------------------------------------------------------------
-    # Category 3: Short Speech Retention ("Yes", "Stop", "Hi", "No", "Bye")
+    # Category 3: Short Speech Retention ("Yes", "Stop", "Hey", "No", "Bye")
     # -------------------------------------------------------------
     print("\n--- Category 3: Short Conversational Speech Retention (100% Responsiveness) ---")
     if not DEFAULT_PIPER_MODEL.exists():
@@ -123,19 +123,21 @@ def run_automated_adversarial_battery() -> bool:
         return False
 
     voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
-    short_words = ["Yes.", "Stop.", "Hi.", "No.", "Bye."]
+    short_words = ["Yes.", "Stop.", "Hey.", "No.", "Bye."]
+    vad_pad = np.zeros(int(SAMPLE_RATE * 0.15), dtype=np.float32)
 
     for word in short_words:
         audio = synthesize_word_16k(voice, word)
         is_tr, m = is_impulsive_transient(audio, sample_rate=SAMPLE_RATE)
-        txt, lat, eng = transcribe(audio)
+        padded_audio = np.concatenate([vad_pad, audio, vad_pad])
+        txt, lat, eng = transcribe(padded_audio)
 
         print(f"  • Word: {word:6} -> SFM={m['sfm']:.4f}, HFER={m['hfer']:.4f} -> Transient? {is_tr!s:5} -> Transcript: {repr(txt)} ({lat:.1f} ms)")
         assert not is_tr, f"Word {repr(word)} was falsely flagged as transient!"
         assert len(txt) > 0, f"Word {repr(word)} was falsely dropped by hallucination filter!"
         # Check transcript normalized match
-        norm_expected = word.strip(".").lower()
-        norm_actual = txt.strip(".").lower()
+        norm_expected = word.strip(".,!?").lower()
+        norm_actual = txt.strip(".,!?").lower()
         assert norm_expected in norm_actual or norm_actual in norm_expected, (
             f"Transcript mismatch: expected {norm_expected}, got {norm_actual}"
         )

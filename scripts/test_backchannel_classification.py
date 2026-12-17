@@ -26,7 +26,7 @@ from scipy.signal import resample_poly
 
 from audio_backend import AudioBackend
 from backchannel_detector import BackchannelDetector
-from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL
+from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from detect_speech import DEFAULT_VAD_MODEL, SileroVAD
 from streaming_pipeline import StreamingPipeline
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
@@ -271,6 +271,9 @@ def main() -> None:
     print("=" * 70)
     print(" Stage 20.2: Micro-STT Burst Capture & Lexical Continuer Classification")
     print("=" * 70)
+
+    warm = warm_ollama_model(model=DEFAULT_MODEL, endpoint=DEFAULT_ENDPOINT, autostart=True, timeout_sec=30.0)
+    assert warm.reachable, f"Local Ollama server unreachable: {warm.error}"
 
     t_start = time.perf_counter()
     p1 = test_1_lexical_taxonomy_matrix()

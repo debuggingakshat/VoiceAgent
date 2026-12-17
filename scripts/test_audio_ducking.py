@@ -24,7 +24,7 @@ from scipy.signal import resample_poly
 
 from audio_backend import AudioBackend
 from audio_dsp import apply_gain_ramp, apply_audio_ducking, measure_step_discontinuity
-from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL
+from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SileroVAD
 from streaming_pipeline import StreamingPipeline
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
@@ -320,6 +320,9 @@ def main() -> None:
     print("=" * 70)
     print(" Stage 20.1: Dynamic Audio Ducking & Two-Tier Interruption Battery")
     print("=" * 70)
+
+    warm = warm_ollama_model(model=DEFAULT_MODEL, endpoint=DEFAULT_ENDPOINT, autostart=True, timeout_sec=30.0)
+    assert warm.reachable, f"Local Ollama server unreachable: {warm.error}"
 
     t_start = time.perf_counter()
     p1 = test_1_dsp_ducking_mechanics()

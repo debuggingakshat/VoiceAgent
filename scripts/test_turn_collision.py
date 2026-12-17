@@ -28,7 +28,7 @@ import numpy as np
 from scipy.signal import resample_poly
 
 from audio_backend import AudioBackend, get_audio_backend
-from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL
+from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from detect_speech import (
     DEFAULT_VAD_MODEL,
     FRAME_SIZE,
@@ -155,10 +155,15 @@ def test_1_pre_playback_collision() -> bool:
     # Synthesize realistic user speech for the collision ("Wait, stop!")
     speech_16k = synthesize_audio_16k(voice, "Wait, stop!")
 
-    # Chunk into 512-sample frames
-    speech_chunks: list[np.ndarray] = []
-    for i in range(0, len(speech_16k) - FRAME_SIZE, FRAME_SIZE):
-        speech_chunks.append(speech_16k[i : i + FRAME_SIZE])
+    # Chunk into 512-sample frames and keep active speech frames so leading Piper silence
+    # cannot shift pre-playback collision past first TTS synthesis onset.
+    vad.reset()
+    raw_chunks = [
+        speech_16k[i : i + FRAME_SIZE]
+        for i in range(0, len(speech_16k) - FRAME_SIZE + 1, FRAME_SIZE)
+    ]
+    speech_chunks = [c for c in raw_chunks if vad.step(c) >= 0.50] or raw_chunks
+    vad.reset()
 
     # Inject speech chunks via mock backend starting 30ms after pipeline starts (during TTFT)
     mock_backend = MockCollisionBackend(speech_chunks, speech_delay_sec=0.03)
@@ -390,6 +395,9 @@ def main() -> None:
     print("=" * 70)
     print(" Stage 18.3C: Turn Collision & Speech-Start Race Conditions Battery")
     print("=" * 70)
+
+    warm = warm_ollama_model(model=DEFAULT_MODEL, endpoint=DEFAULT_ENDPOINT, autostart=True, timeout_sec=30.0)
+    assert warm.reachable, f"Local Ollama server unreachable: {warm.error}"
 
     t_start = time.perf_counter()
     p1 = test_1_pre_playback_collision()
