@@ -183,7 +183,16 @@ def test_2_micro_stt_burst_audio_classification() -> bool:
     median_lat = float(np.median(latencies))
     print(f"  • Micro-STT burst classification latency: min={min(latencies):.1f} ms, median={median_lat:.1f} ms, max={max(latencies):.1f} ms")
     assert median_lat < 250.0, f"Median Micro-STT latency too high! Got {median_lat:.1f} ms"
-    print("  [PASS] Audio micro-STT burst classification verified in sub-150ms!")
+
+    # Also verify truncated active-frame burst (0 external silence) preserves opening abort word via 150ms internal padding
+    vad = SileroVAD(DEFAULT_VAD_MODEL)
+    clipped_wait = np.concatenate(synthesize_speech_frames(voice, "Wait, hold on!", vad=vad)[:10])
+    clipped_res = detector.classify_audio(clipped_wait, sample_rate=16000)
+    print(f"  • Clipped 320 ms burst 'Wait, hold on!': Whisper -> '{clipped_res.transcript}' ({clipped_res.intent})")
+    assert not clipped_res.is_backchannel and clipped_res.intent == "abort_command", (
+        f"Expected clipped 'Wait, hold on!' to remain abort_command, got {clipped_res}"
+    )
+    print("  [PASS] Audio micro-STT burst classification & 150ms padding verified cleanly!")
     return True
 
 

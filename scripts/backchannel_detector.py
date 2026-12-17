@@ -22,6 +22,9 @@ import numpy as np
 from transcribe_audio import transcribe
 
 
+DEFAULT_MICRO_BURST_PAD_MS = 150.0
+
+
 # Sociolinguistic listener continuers (Aizuchi / nodding tokens)
 DEFAULT_BACKCHANNEL_CONTINUERS: frozenset[str] = frozenset({
     "yes",
@@ -98,9 +101,11 @@ class BackchannelDetector:
         self,
         continuers: set[str] | frozenset[str] | None = None,
         abort_commands: set[str] | frozenset[str] | None = None,
+        pad_ms: float = DEFAULT_MICRO_BURST_PAD_MS,
     ) -> None:
         self.continuers = frozenset(continuers) if continuers is not None else DEFAULT_BACKCHANNEL_CONTINUERS
         self.abort_commands = frozenset(abort_commands) if abort_commands is not None else DEFAULT_ABORT_COMMANDS
+        self.pad_ms = max(0.0, float(pad_ms))
 
     @staticmethod
     def normalize_text(text: str) -> str:
@@ -177,8 +182,9 @@ class BackchannelDetector:
         audio: np.ndarray,
         sample_rate: int = 16000,
     ) -> ClassificationResult:
-        """Transcribe micro-audio burst with local Whisper and classify lexical intent."""
-        if len(audio) == 0:
+        """Transcribe micro-audio burst with pre/post silence padding and classify lexical intent."""
+        pcm = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if pcm.size == 0:
             return ClassificationResult(
                 is_backchannel=False,
                 intent="empty_audio",
@@ -188,15 +194,21 @@ class BackchannelDetector:
                 word_count=0,
             )
 
-        # Ensure audio is 16,000 Hz mono for Whisper
-        if sample_rate != 16000 and len(audio) > 0:
+        # Ensure audio is 16,000 Hz mono float32 for Whisper
+        if sample_rate != 16000:
             from math import gcd
             from scipy.signal import resample_poly
             g = gcd(16000, sample_rate)
-            audio = resample_poly(audio, 16000 // g, sample_rate // g).astype(np.float32)
+            pcm = resample_poly(pcm, 16000 // g, sample_rate // g).astype(np.float32)
+
+        # Give Whisper clean silent onset/offset windows so abrupt unpadded bursts don't clip initial phones
+        pad_samples = round(16000.0 * (self.pad_ms / 1000.0))
+        if pad_samples > 0:
+            sil = np.zeros(pad_samples, dtype=np.float32)
+            pcm = np.concatenate((sil, pcm, sil))
 
         t0 = time.perf_counter()
-        transcript, _, _ = transcribe(audio)
+        transcript, _, _ = transcribe(pcm)
         stt_latency_ms = (time.perf_counter() - t0) * 1000.0
 
         return self.classify_text(transcript, latency_ms=stt_latency_ms)
