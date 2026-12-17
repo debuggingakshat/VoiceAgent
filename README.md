@@ -98,8 +98,8 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 
 ### 4. Two-Tier Semantic Backchannel vs. Barge-In Discrimination
 - Solves the *"Uh-huh"* problem:
-  - **Tier 1 (Continuer / Aizuchi)**: When the user nods along (*"yeah"*, *"uh-huh"*, *"right"*, *"gotcha"*), audio ducks to 25%, a micro-STT burst classifies the token as a continuer, and volume smoothly unducks to 100% with **0 dropped syllables**.
-  - **Tier 2 (True Barge-In)**: Abort commands (*"wait"*, *"stop"*, *"hold on"*) or sustained speech ($> 350\text{ ms}$) trigger immediate playback termination in **$< 350\text{ ms}$**, yielding the floor and preserving spoken context.
+  - **Tier 1 (Continuer / Aizuchi)**: When the user nods along with subconscious agreements (*"yeah"*, *"uh-huh"*, *"right"*, *"hmm"*, *"gotcha"*, *"makes sense"*), audio ducks smoothly to 25% (`0.62` Silero threshold trims soft breathy tails), a `150 ms`-padded micro-STT burst classifies the token as a continuer, volume restores to 100% with **0 dropped syllables**, and a `carryover` guard keeps late acknowledgments from spawning phantom turns.
+  - **Tier 2 (True Barge-In)**: Abort commands (*"wait"*, *"stop"*, *"hold on"*) are caught early by a `320 ms` progressive micro-STT peek (or cleanly capped at the `650 ms` sustained ceiling), triggering immediate click-free termination, yielding the floor, and preserving spoken context.
 
 ### 5. Zero-LLM Conversational Resumption & Overlap Rewind
 - When interrupted accidentally, saying *"continue"*, *"go on"*, or *"what were you saying?"* triggers an instant fast-path:
@@ -322,7 +322,8 @@ uv run python scripts/run_agent.py [OPTIONS]
 | `--barge-in` / `--no-barge-in` | `True` | Live full-duplex interruption listening during playback. |
 | `--ducking` / `--no-ducking` | `True` | Dynamic raised-cosine audio ducking on speech onset. |
 | `--ducking-gain` | `0.25` | Playback volume multiplier while ducked (0.25 = 25% gain). |
-| `--barge-in-watermark-ms` | `350.0` | Minimum speech duration to confirm full barge-in abort. |
+| `--interruption-threshold` | `0.62` | Silero VAD probability threshold for barge-in detection during playback. |
+| `--barge-in-watermark-ms` | `650.0` | Maximum sustained speech ceiling (ms) before acoustic barge-in abort (paired with `320 ms` progressive peek). |
 | `--lexical-backchannel` | `True` | Micro-STT burst classification for continuers vs aborts. |
 | `--anchor-word-count` | `3` | Words to rewind during conversational overlap resumption. |
 | `--disfluency-mode` | `normalize` | Resolution mode: `normalize` (Mode A), `steering` (Mode B), `hybrid`, or `off`. |

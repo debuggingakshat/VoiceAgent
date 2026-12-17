@@ -125,23 +125,27 @@ def test_1_lexical_taxonomy_matrix() -> bool:
     print("\n--- Test 1: Lexical Continuer vs. Abort Command Taxonomy Matrix ---")
     detector = BackchannelDetector()
 
-    # Positive Continuers (Passive Listener Nodding)
+    # Positive Continuers (Passive Listener Nodding & Subconscious Agreements)
     continuers = [
-        "yeah", "yep", "yup", "uh-huh", "uh huh", "mhm", "mm-hmm", "mmhmm",
-        "right", "okay", "ok", "sure", "gotcha", "cool", "aye", "i see",
-        "makes sense", "okay yeah"
+        "yeah", "yea", "ya", "yep", "yup", "uh-huh", "uh huh", "mhm", "mm-hmm", "mmhmm",
+        "mm", "hmm", "hmmm", "hm", "aha", "oh", "right", "okay", "ok", "sure", "gotcha",
+        "cool", "aye", "i see", "makes sense", "that makes sense", "okay yeah", "all right",
+        "agreed", "understood", "exactly", "definitely", "absolutely", "totally",
+        "fair enough", "sounds good", "got it", "that's right", "good point",
+        "of course", "interesting", "for sure",
     ]
     for text in continuers:
         res = detector.classify_text(text)
         assert res.is_backchannel, f"Expected continuer for '{text}', got: {res}"
         assert res.intent == "backchannel_continuer"
 
-    # Negative Commands (Turn-Stealing / Abort Imperatives)
+    # Negative Commands (Turn-Stealing / Abort Imperatives / Substantive Queries)
     aborts = [
         "wait", "stop", "no", "hold", "pause", "shut", "quiet", "cancel",
         "what", "hang on", "one sec", "excuse me", "wait stop", "no wait",
         "yeah, but actually", "what did you say?", "hold on a second",
-        "I have a quick question"
+        "exactly what is that?", "fair enough, wait a second", "good, tell me about Mars",
+        "I have a quick question",
     ]
     for text in aborts:
         res = detector.classify_text(text)
