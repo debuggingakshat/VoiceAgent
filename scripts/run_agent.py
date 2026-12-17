@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -74,6 +75,7 @@ from synthesize_speech import (
     synthesize_and_play,
 )
 from audio_backend import AudioBackend, active_audio_session, get_audio_backend
+from backchannel_detector import BackchannelDetector
 from transcribe_audio import transcribe
 from transcribe_file import (
     DEFAULT_CHUNK_TIMEOUT_SEC,
@@ -420,6 +422,7 @@ class VoiceAgentCoordinator:
         self.enable_lexical_backchannel = enable_lexical_backchannel
         self.anchor_word_count = anchor_word_count
         self.resumption_engine = ResumptionEngine(anchor_word_count=anchor_word_count)
+        self.backchannel_detector = BackchannelDetector()
         self.disfluency_mode = disfluency_mode
         self.disfluency_parser = DisfluencyParser() if disfluency_mode != "off" else None
         self.force_webrtc = force_webrtc
@@ -888,6 +891,7 @@ class VoiceAgentCoordinator:
             print("[State: LISTENING] Speak into your microphone...")
 
         initial_frames = list(self.carryover_audio_frames) if self.carryover_audio_frames else None
+        is_carryover = initial_frames is not None
         self.carryover_audio_frames.clear()
         turn_audio_out = Path(f"recordings/processed/turn_{self.turn_counter}_user.wav")
         inline_wake_transcript: tuple[str, float, str] | None = None
@@ -1061,6 +1065,20 @@ class VoiceAgentCoordinator:
         if control_intent == "reset":
             self.reset_history()
             collector.set_transcripts(transcript, "Conversation history reset.")
+            collector.finish(include_transcripts=False)
+            return True
+
+        if (
+            is_carryover
+            and self.enable_lexical_backchannel
+            and self.backchannel_detector.classify_text(effective_transcript).is_backchannel
+        ):
+            print(
+                f"\n\033[2m[Carryover Guard] Ignored late continuer (\"{effective_transcript}\") "
+                "— returning to listening without spawning a new turn.\033[0m\n"
+            )
+            collector.set_metadata("carryover_continuer_filtered", True)
+            collector.set_transcripts(transcript, "")
             collector.finish(include_transcripts=False)
             return True
 
@@ -2043,7 +2061,7 @@ def run_menu_self_tests() -> bool:
     ]
     init_render = render_menu_lines(init_items, active_index=0, ansi_highlight=True)
     assert "Live Voice Agent" in init_render[3] and "❯ 1." in init_render[3]
-    print("  [Pass 1/12] Startup menu highlights Live Voice Agent first.")
+    print("  [Pass 1/13] Startup menu highlights Live Voice Agent first.")
 
     # Test 2: Non-TTY fallback rejects blind empty Enter and honors explicit choices
     fallback_inputs = iter(["", "9", "abc", "2"])
@@ -2058,7 +2076,7 @@ def run_menu_self_tests() -> bool:
         input_fn=lambda _p: "q",
         output_fn=lambda _s: None,
     ) == LAUNCHER_ACTION_QUIT
-    print("  [Pass 2/12] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
+    print("  [Pass 2/13] Non-TTY fallback rejects blind Enter & validates choices cleanly.")
 
     # Test 3: Real POSIX PTY termios arrow-key escape sequences & state restoration
     def _run_pty_sequence(seq: bytes) -> tuple[str, str, Any, Any]:
@@ -2130,7 +2148,7 @@ def run_menu_self_tests() -> bool:
 
     sel_ctrlc, _out4, b_ctrlc, a_ctrlc = _run_pty_sequence(b"\x03")
     assert sel_ctrlc == LAUNCHER_ACTION_QUIT and (b_ctrlc[3] & lflag_mask) == (a_ctrlc[3] & lflag_mask)
-    print("  [Pass 3/12] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
+    print("  [Pass 3/13] Real PTY termios ↑/↓ sequences, Ctrl+C & echo restoration verified.")
 
     # Test 4: Launcher loop transitions (Transcription -> 'Transcribe Another Audio File' -> Quit)
     seen_labels: list[list[str]] = []
@@ -2158,7 +2176,7 @@ def run_menu_self_tests() -> bool:
     assert seen_labels[0][1] == "Audio File Transcription"
     assert seen_labels[1][1] == "Transcribe Another Audio File"
     assert seen_labels[2][1] == "Transcribe Another Audio File"
-    print("  [Pass 4/12] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
+    print("  [Pass 4/13] Launcher loop-back transition (`Transcribe Another Audio File` -> Quit) verified.")
 
     # Test 5: Direct `run_agent.py --transcribe PATH` bypass CLI verification
     with tempfile.TemporaryDirectory(prefix="stage23_6_cli_") as td:
@@ -2180,7 +2198,7 @@ def run_menu_self_tests() -> bool:
         assert proc.returncode == 0, f"run_agent.py --transcribe failed:\n{proc.stderr}\n{proc.stdout}"
         assert "file transcription" in proc.stdout.lower(), f"Missing transcript:\n{proc.stdout}"
         assert "VoiceAgent Launcher" not in proc.stdout
-    print("  [Pass 5/12] `run_agent.py --transcribe PATH` bypass verified.")
+    print("  [Pass 5/13] `run_agent.py --transcribe PATH` bypass verified.")
 
     # Test 6: Conflict check for --live + --transcribe
     bad_proc = subprocess.run(
@@ -2191,7 +2209,7 @@ def run_menu_self_tests() -> bool:
         timeout=15,
     )
     assert bad_proc.returncode != 0
-    print("  [Pass 6/12] Conflicting `--live --transcribe` cleanly rejected.")
+    print("  [Pass 6/13] Conflicting `--live --transcribe` cleanly rejected.")
 
     # Test 7: Startup Ollama [4/4] pre-warm fails soft without crashing Coordinator initialization
     coord_soft = VoiceAgentCoordinator(
@@ -2199,13 +2217,13 @@ def run_menu_self_tests() -> bool:
         warm_llm=True,
     )
     assert coord_soft is not None
-    print("  [Pass 7/12] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
+    print("  [Pass 7/13] Ollama [4/4] warmup soft-fallback verified on unreachable endpoint.")
 
     # Test 8: Interruption markers are stripped cleanly before LLM history and Piper TTS
     assert strip_interruption_markers("I'll start dancing with— [interrupted]") == "I'll start dancing with"
     assert strip_interruption_markers("[interrupted before speaking]") == ""
     assert sanitize_text_for_tts("I can't explain that— [interrupted]") == "I can't explain that"
-    print("  [Pass 8/12] Interruption tag sanitization for LLM history & TTS verified.")
+    print("  [Pass 8/13] Interruption tag sanitization for LLM history & TTS verified.")
 
     # Test 9: Stage 24.1 Session-persistent AudioBackend lifecycle across turns & Ctrl+C teardown
     class _SpyAudioBackend(AudioBackend):
@@ -2322,7 +2340,7 @@ def run_menu_self_tests() -> bool:
     coord_int.loop()
     assert coord_int.ambient_profile is not None and coord_int.min_rms is not None
     assert spy_interrupt.close_calls == 1 and spy_interrupt.closed, "Ctrl+C did not release session AudioBackend!"
-    print("  [Pass 9/12] Session-persistent AudioBackend lifecycle & continuous capture routing verified.")
+    print("  [Pass 9/13] Session-persistent AudioBackend lifecycle & continuous capture routing verified.")
 
     # Test 10: Stage 24.4 Wake-Word Phrase Matching, Inline Extraction & Idle Dispatch
     assert parse_wake_word_utterance("Hey, agent!", "hey agent") == (True, "")
@@ -2355,7 +2373,7 @@ def run_menu_self_tests() -> bool:
         timeout=15,
     )
     assert bad_mode_proc.returncode != 0
-    print("  [Pass 10/12] Wake-word detection, inline command extraction & --ptt conflict guard verified.")
+    print("  [Pass 10/13] Wake-word detection, inline command extraction & --ptt conflict guard verified.")
 
     # Test 11: Stage 24.4 Push-to-Talk Space/Enter Trigger (Fallback & Real PTY) + stop_event
     fb_ptt = iter(["invalid", " ", "", "q"])
@@ -2407,7 +2425,7 @@ def run_menu_self_tests() -> bool:
         stop_event=ptt_stop_evt,
     )
     assert ptt_cap is not None and 0 < len(ptt_cap[0]) < 35 * FRAME_SIZE
-    print("  [Pass 11/12] Push-to-Talk Space/Enter triggers, PTY termios restoration & early stop verified.")
+    print("  [Pass 11/13] Push-to-Talk Space/Enter triggers, PTY termios restoration & early stop verified.")
 
     # Test 12: Negation-Safe Voice Session Exit & Reset Command Classification
     for cmd_phrase in (
@@ -2439,10 +2457,131 @@ def run_menu_self_tests() -> bool:
         "Okay, we're done with Mars.",
     ):
         assert classify_session_control_command(non_cmd) == "none", f"False control hit on {non_cmd!r}"
-    print("  [Pass 12/12] Negation-safe voice exit & reset command classifier verified.")
+    print("  [Pass 12/13] Negation-safe voice exit & reset command classifier verified.")
+
+    # Test 13: Carryover Continuer Filter (late "Yeah." in carryover must not spawn an LLM turn)
+    from scipy.signal import resample_poly as _resample_poly
+
+    class _CarryoverSpyBackend(AudioBackend):
+        def __init__(self) -> None:
+            self.running = False
+            self.closed = False
+            self.mic_queue: list[np.ndarray] = []
+
+        def start(self) -> None:
+            self.running = True
+
+        def stop(self) -> None:
+            self.running = False
+
+        def close(self) -> None:
+            self.running = False
+            self.closed = True
+
+        def is_running(self) -> bool:
+            return self.running
+
+        def get_name(self) -> str:
+            return "CarryoverSpyBackend"
+
+        def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
+            return len(audio)
+
+        def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
+            if blocking:
+                time.sleep(0.002)
+            if self.mic_queue:
+                return self.mic_queue.pop(0)
+            return np.zeros(num_samples, dtype=np.float32)
+
+        def mic_available(self) -> int:
+            return FRAME_SIZE if self.mic_queue else 0
+
+        def playback_queued(self) -> int:
+            return 0
+
+        def clear_playback(self, fade_ms: float = 12.0) -> None:
+            pass
+
+        def clear_capture(self) -> None:
+            self.mic_queue.clear()
+
+    _pv = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    _yeah_raw = np.concatenate([c.audio_float_array for c in _pv.synthesize("Yeah.")])
+    _yeah_16k = _resample_poly(_yeah_raw, 320, 441).astype(np.float32)
+    _sil_pre = [np.zeros(FRAME_SIZE, dtype=np.float32) for _ in range(3)]
+    _sil_tail = [np.zeros(FRAME_SIZE, dtype=np.float32) for _ in range(28)]
+    _yeah_speech = [
+        _yeah_16k[i : i + FRAME_SIZE]
+        for i in range(0, len(_yeah_16k) - FRAME_SIZE + 1, FRAME_SIZE)
+    ]
+    _yeah_frames = _sil_pre + _yeah_speech + _sil_tail
+
+    with tempfile.TemporaryDirectory(prefix="carryover_guard_") as _cg_td:
+        _cg_log = Path(_cg_td) / "events.jsonl"
+        _cg_backend = _CarryoverSpyBackend()
+        _cg_coord = VoiceAgentCoordinator(
+            stream_tts=True,
+            stream_stt=False,
+            persistent_audio=True,
+            audio_backend=_cg_backend,
+            calibrate_ambient=False,
+            min_rms=0.002,
+            warm_llm=False,
+        )
+        _cg_coord.logger = LatencyLogger(log_file=_cg_log)
+        _pipeline_calls: list[str] = []
+        _orig_exec = _cg_coord.streaming_pipeline.execute_turn
+
+        def _spy_exec(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            _pipeline_calls.append("called")
+            t_now = time.perf_counter()
+            return {
+                "assistant_reply": "Sure, noted.",
+                "spoken_reply": "Sure, noted.",
+                "t_llm_start": t_now,
+                "t_llm_first_token": t_now,
+                "t_llm_stream_end": t_now,
+                "t_tts_request_start": t_now,
+                "t_tts_first_chunk": t_now,
+                "t_tts_synth_end": t_now,
+                "t_playback_onset": t_now,
+                "t_playback_finished": t_now,
+                "ttfa_ms": 10.0,
+                "chunks_synthesized": 1,
+                "chunks_played": 1,
+                "audio_duration_sec": 0.5,
+                "llm_meta": {},
+            }
+
+        assert _orig_exec is not None
+        _cg_coord.streaming_pipeline.execute_turn = _spy_exec  # type: ignore[method-assign]
+        try:
+            _cg_coord.resumption_engine.capture_interruption(
+                turn_id=1,
+                full_reply="Space exploration began with Sputnik.",
+                spoken_reply="Space exploration began",
+                interruption_type="acoustic_sustained_barge_in",
+            )
+            # Case A: Carryover "Yeah." -> must NOT call LLM pipeline & must keep resumption envelope
+            _cg_coord.carryover_audio_frames = list(_yeah_frames)
+            assert _cg_coord.run_turn() is True
+            assert len(_pipeline_calls) == 0, f"Carryover continuer hit LLM pipeline: {_pipeline_calls}"
+            assert len(_cg_coord.history) == 0, "Carryover continuer must not pollute history"
+            assert _cg_coord.resumption_engine.active_envelope is not None
+            cg_records = [json.loads(line) for line in _cg_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert cg_records and cg_records[-1]["metadata"].get("carryover_continuer_filtered") is True
+
+            # Case B: Fresh non-carryover "Yeah." (e.g. answering a question) -> still dispatches normally
+            _cg_backend.mic_queue = list(_yeah_frames)
+            assert _cg_coord.run_turn() is True
+            assert len(_pipeline_calls) == 1, "Fresh non-carryover 'Yeah.' should still reach LLM pipeline"
+        finally:
+            _cg_coord.close()
+    print("  [Pass 13/13] Carryover continuer guard (blocks carryover 'Yeah.', preserves fresh turns) verified.")
 
     print("=" * 72)
-    print("  >>> ALL 12 STAGE 23.6 / 24 LAUNCHER & ACTIVATION TESTS PASSED! <<<")
+    print("  >>> ALL 13 STAGE 23.6 / 24 LAUNCHER & ACTIVATION TESTS PASSED! <<<")
     print("=" * 72)
     return True
 
