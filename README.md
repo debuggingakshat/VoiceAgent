@@ -272,6 +272,16 @@ uv run python scripts/transcript_rag.py --list
 uv run python scripts/transcript_rag.py --search "echo cancellation"
 ```
 
+### Graceful Shutdown & Resource Cleanup
+- **Spoken Exit (Live Mode):** Say *"exit"*, *"quit"*, *"bye"*, or *"goodbye"* (tolerant of leading filler like *"Okay, done, exit"*, while ignoring negations such as *"Don't exit"*).
+- **Keyboard Interrupt / Inactivity:** Press `Ctrl+C` at any prompt or allow the `--listen-timeout-sec` (`20.0 s` default) inactivity timer to expire. `VoiceAgentCoordinator` closes the persistent `AudioBackend`, shuts down active `TimerManager` daemon threads, and terminates any auto-started `whisper-server` process via `atexit`.
+- **Releasing Resident Ollama Memory:** If you started `ollama serve` separately (or Ollama's background app kept the model pinned across `keep_alive: 10m`), unload the model or stop the daemon cleanly with:
+  ```bash
+  ollama stop qwen3:4b-instruct
+  # Or stop a headless CLI daemon:
+  pkill -x ollama
+  ```
+
 ### Example Terminal Turn Scorecard
 
 At the conclusion of each turn, a unified latency and telemetry box is displayed:
@@ -318,12 +328,16 @@ uv run python scripts/run_agent.py [OPTIONS]
 | `--silence-ms` | `800.0` | Base silence duration (ms) to declare turn completion. |
 | `--dynamic-endpointing` / `--no-dynamic-endpointing` | `True` | Fast 288ms turn prediction on complete clauses. |
 | `--stream-tts` / `--no-stream-tts` | `True` | Pipelined sentence-chunked streaming TTS. |
+| `--phrase-tts` / `--no-phrase-tts` | `True` | Ultra-low latency 3–5 word Chunk-1 phrase streaming (`TextChunker`). |
 | `--stream-stt` / `--no-stream-stt` | `True` | Overlapped chunked speech-to-text recognition. |
 | `--barge-in` / `--no-barge-in` | `True` | Live full-duplex interruption listening during playback. |
+| `--interruption-watermark-ms` | `96.0` | Minimum contiguous speech (ms) before engaging ducking/evaluation. |
 | `--ducking` / `--no-ducking` | `True` | Dynamic raised-cosine audio ducking on speech onset. |
 | `--ducking-gain` | `0.25` | Playback volume multiplier while ducked (0.25 = 25% gain). |
 | `--interruption-threshold` | `0.62` | Silero VAD probability threshold for barge-in detection during playback. |
 | `--barge-in-watermark-ms` | `650.0` | Maximum sustained speech ceiling (ms) before acoustic barge-in abort (paired with `320 ms` progressive peek). |
+| `--max-history-turns` | `3` | Maximum conversation turns retained in working memory. |
+| `--listen-timeout-sec` | `20.0` | Inactivity timeout (seconds) before ending an idle listening loop. |
 | `--lexical-backchannel` | `True` | Micro-STT burst classification for continuers vs aborts. |
 | `--anchor-word-count` | `3` | Words to rewind during conversational overlap resumption. |
 | `--disfluency-mode` | `normalize` | Resolution mode: `normalize` (Mode A), `steering` (Mode B), `hybrid`, or `off`. |
@@ -392,10 +406,63 @@ uv run python scripts/test_transcript_rag.py
 
 ---
 
+## Reproducible Benchmarks & Sanitized Timing Results
+
+Sanitized raw JSON Lines datasets and methodology notes for both tasks live under [benchmark/results/](benchmark/results/SUMMARY.md).
+
+### Reproduce Offline Comparison & Live Benchmarks
+```bash
+# Reproduce Task 1 baseline vs. streaming comparison directly from tracked sanitized records
+uv run python scripts/compare_benchmarks.py \
+  --baseline benchmark/results/task1_baseline.jsonl \
+  --optimized benchmark/results/task1_streaming_optimized.jsonl
+
+# Re-generate synthetic benchmark WAVs and run live benchmarks locally
+uv run python scripts/prepare_benchmark_audio.py
+uv run python scripts/run_benchmark.py --no-stream-tts
+uv run python scripts/run_benchmark.py --stream-tts
+uv run python scripts/compare_benchmarks.py
+
+# Component ablation & Task 2 interruption benchmarks
+uv run python scripts/compare_stt_engines.py
+uv run python scripts/benchmark_streaming_stt.py
+uv run python scripts/compare_chunking_modes.py
+uv run python scripts/benchmark_turn_prediction.py
+uv run python scripts/benchmark_interruption.py
+```
+
+### Summary of Measured Results (Apple Silicon M3)
+
+| Benchmark Suite | Sample Size | Baseline | Optimized / Measured | Improvement / Outcome | Raw Record |
+|---|---:|---:|---:|---:|---|
+| **Task 1: Turn-1 Cold Start** | `1` | `4,602.6 ms` | `1,497.8 ms` | **`-67.5%`** (`-3,104.8 ms`) | [`task1_baseline.jsonl`](benchmark/results/task1_baseline.jsonl) |
+| **Task 1: Warm `800 ms` Cutoff** | `19` | `1.76 s` $p50$ / `2.21 s` $p95$ | `1.72 s` $p50$ / `1.86 s` $p95$ | **`-350.0 ms` ($p95$ `-15.8%`)** | [`task1_streaming_optimized.jsonl`](benchmark/results/task1_streaming_optimized.jsonl) |
+| **Opt 1: Persistent `whisper-server`** | `10` | `507.5 ms` $p50$ | `205.4 ms` $p50$ | **`-59.5%`** (`10/10` exact match) | [`ablation_stt_cli_vs_server.jsonl`](benchmark/results/ablation_stt_cli_vs_server.jsonl) |
+| **Opt 2: Overlapped `StreamingSTT`** | `10` | `146.4 ms` $p50$ | `0.01 ms` $p50$ (`0.02` $p95$) | **`-100%`** post-endpoint wait | [`ablation_streaming_stt.jsonl`](benchmark/results/ablation_streaming_stt.jsonl) |
+| **Opt 3: Phrase TTS (Chunk 1)** | `10` | `877.4 ms` $p50$ | `353.3 ms` $p50$ (`402.0` $p95$) | **`-59.7%`** TTFA (`3.2` words) | [`ablation_phrase_tts.jsonl`](benchmark/results/ablation_phrase_tts.jsonl) |
+| **Opt 4: Dynamic `TurnPredictor`** | `20` | `800.0 ms` static | `288.0 ms` $p50$ (`430.4` mean) | **`-64.0%`** $p50$ (`5/5` pause-safe) | [`ablation_turn_prediction.jsonl`](benchmark/results/ablation_turn_prediction.jsonl) |
+| **Task 2: Barge-In & Click Safety** | `12` | `—` | **`255.2 ms` $p50$** (`264.2` $p95$) | **`10/10` aborts; `2/2` clicks ignored** | [`task2_interruption.jsonl`](benchmark/results/task2_interruption.jsonl) |
+
+*With all optimizations + `[4/4]` startup KV cache warming active on Apple Silicon M3, live speaker/microphone conversations consistently achieve **`832.7 ms – 981.0 ms`** audible response latency and **`27.8–54 ms` TTFA** on Zero-LLM `"Continue."` resumption (see [benchmark/results/SUMMARY.md](benchmark/results/SUMMARY.md) for methodology, clock certainty, and statistical caveats).*
+
+---
+
+## Platform Scope & Known Limits
+
+- **Primary Target (macOS Apple Silicon):** Full end-to-end live hardware capture, `CoreAudio VPIO` acoustic echo cancellation (`src/audio/coreaudio_vpio.c`), Metal-accelerated `whisper.cpp`, and `/usr/bin/afconvert` multi-format ingest are built and live-tested on macOS Sonoma / Sequoia (Apple Silicon M-Series).
+- **Linux / Windows HAL Bridge:** Cross-platform `WebRTC AEC3 + miniaudio` (`src/audio/webrtc_aec3.cpp`, activated automatically on non-macOS hosts or via `--force-webrtc`) and `ffmpeg` ingest (`scripts/audio_ingest.py`) compile cleanly and pass synthetic room simulation on macOS (`39.2 dB` ERLE), while physical Linux (ALSA/PipeWire) and Windows (WASAPI) microphone hardware paths remain untested.
+- **macOS-Scoped Utilities:** Local tools `open_macos_app`, `add_macos_reminder` (`osascript`), `get_battery_status` (`pmset`), `get_wifi_status` (`ipconfig`/`networksetup`), and the native Finder file dialog assume `darwin`.
+- **Wireless Headsets:** Built-in DAC/wired headphones add `~5–20 ms` hardware ring latency; Bluetooth A2DP/HFP headsets add `~50–150+ ms` wireless codec framing latency outside software timers and trigger profile switching during simultaneous mic + speaker access.
+
+---
+
 ## Repository Structure
 
 ```text
 VoiceAgent/
+├── benchmark/
+│   ├── prompts.json                      # 20-interaction canonical evaluation manifest
+│   └── results/                          # Sanitized Task 1 & Task 2 JSONL logs + SUMMARY.md
 ├── scripts/
 │   ├── run_agent.py                      # Interactive launcher, full-duplex coordinator, wake-word & PTT modes
 │   ├── streaming_pipeline.py             # Pipelined STT/LLM/TTS worker engine
@@ -436,13 +503,14 @@ VoiceAgent/
 
 ## License & Attribution
 
-This project is released under the **MIT License**.
+`VoiceAgent`'s own source code in this repository is released under the **[MIT License](LICENSE)**.
 
-### Third-Party Component Licenses:
-- **[whisper.cpp](https://github.com/ggml-org/whisper.cpp)** by Georgi Gerganov (MIT License).
-- **[Silero VAD](https://github.com/snakers4/silero-vad)** by Silero Team (MIT License).
-- **[Piper TTS](https://github.com/rhasspy/piper)** by Michael Hansen (MIT License).
-- **[Qwen 2.5 / Qwen 3](https://github.com/QwenLM/Qwen)** by Alibaba Cloud (Apache 2.0 License).
-- **[Ollama](https://github.com/ollama/ollama)** by Ollama, Inc. (MIT License).
-- **[WebRTC AEC3](https://github.com/Enaium/webrtc-aec3)** extracted from WebRTC (BSD-3-Clause License).
-- **[miniaudio](https://github.com/mackron/miniaudio)** by David Reid (Public Domain / MIT-0 License).
+### Third-Party Components, Models & Redistribution Notes
+- **[whisper.cpp](https://github.com/ggml-org/whisper.cpp)** `v1.9.5` by Georgi Gerganov (`MIT License`).
+- **[Silero VAD](https://github.com/snakers4/silero-vad)** by Silero Team (`MIT License`).
+- **[piper-tts >= 1.8.0 (`OHF-Voice/piper1-gpl`)](https://github.com/OHF-voice/piper1-gpl)** by The Home Assistant Authors — **`GPL-3.0-or-later`** (bundles `espeak-ng`, replacing legacy archived `rhasspy/piper` MIT releases). Additionally, the downloaded **`en_US-lessac-medium`** voice weights (`rhasspy/piper-voices`) were trained on the Lessac Blizzard 2013 corpus, whose original dataset terms restrict commercial redistribution (`research / exploration`). If packaging `VoiceAgent` as a standalone binary or commercial distribution, replace `piper-tts` with a permissive TTS backend and select a permissively licensed voice model.
+- **[Qwen 3 (`qwen3:4b-instruct`)](https://github.com/QwenLM/Qwen3)** by Alibaba Cloud (`Apache 2.0 License`).
+- **[Ollama](https://github.com/ollama/ollama)** by Ollama, Inc. (`MIT License`).
+- **[WebRTC AEC3](https://github.com/Enaium/webrtc-aec3)** extracted from WebRTC (`BSD-3-Clause License`).
+- **[miniaudio](https://github.com/mackron/miniaudio)** `0.11.26` by David Reid (`Public Domain / MIT-0 License`).
+- **Python Scientific Stack:** `sounddevice` (`MIT`), `onnxruntime` (`MIT`), `numpy` (`BSD-3-Clause`), and `scipy` (`BSD-3-Clause`; prebuilt wheels include `LGPL-2.1-or-later` `libquadmath`).
