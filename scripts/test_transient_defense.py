@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Adversarial Verification Battery for Transient Noise & Hallucination Defense (Stage 18.2C).
 
 Tests the combined Tier 1 (DSP Transient Discriminator) and Tier 2 (Whisper Hallucination Filter) against:

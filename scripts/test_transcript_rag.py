@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Stage 26.5: Recall, Latency & Citation Verification Battery (`scripts/test_transcript_rag.py`).
 
 End-to-end verification across:

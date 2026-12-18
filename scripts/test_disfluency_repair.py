@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Unit and Adversarial Verification Battery for Conversational Disfluency Repair (Stage 22.2).
 
 Validates:

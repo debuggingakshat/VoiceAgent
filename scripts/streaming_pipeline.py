@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Concurrent streaming pipeline connecting LLM token generation to sentence-chunked TTS.
 
 Implements an overlapped producer-consumer architecture:

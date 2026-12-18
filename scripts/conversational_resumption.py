@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Conversational Resumption & Overlap Rewind Engine for Spoken Dialogue.
 
 Provides Zero-LLM instant conversational resumption when a turn is interrupted:

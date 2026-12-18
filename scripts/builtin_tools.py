@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Built-In Local Utility Tools Suite & Background Timer Manager (Stage 25.3).
 
 Provides zero-arbitrary-shell allowlisted utilities registered into `ToolRegistry`:

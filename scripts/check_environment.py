@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Check the interpreter and environment and audio dependencies without opening an audio stream."""
 
 import sys

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Apple Silicon CoreAudio VoiceProcessingIO (VPIO) Python Interface.
 
 Wraps the native libcoreaudio_vpio.dylib shared library to provide

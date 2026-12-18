@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Automated benchmark comparing Static Silence Endpointing vs Dynamic Turn Prediction.
 
 Demonstrates Optimization 4 of Stage 17:

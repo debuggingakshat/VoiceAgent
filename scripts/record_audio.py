@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Record a short mono WAV file from a selected or default microphone."""
 
 from __future__ import annotations

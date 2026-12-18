@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Adversarial Verification Battery for Runaway LLM Stream & Loop Detection (Stage 18.4C).
 
 Verifies:

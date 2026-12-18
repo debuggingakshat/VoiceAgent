@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Adversarial Verification Battery for Dynamic Audio Device Switching & Hardware Disconnect Resilience (Stage 18.5C).
 
 Verifies:

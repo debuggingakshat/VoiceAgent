@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Stage 25.5: Disfluency-Aware Tool Dispatch & Security Verification Battery.
 
 Verifies end-to-end:

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Structured event timing and latency logging for VoiceAgent conversational turns.
 
 Enforces monotonic high-resolution timing, distinguishes observed from estimated

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Execute the 20-interaction baseline benchmark on frozen reference audio.
 
 Feeds standardized audio clips into the pipeline, records structured telemetry,

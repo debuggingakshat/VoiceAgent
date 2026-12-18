@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Adversarial Acoustic Verification Battery for Click-Free Raised-Cosine Fade-Out (Stage 19.3).
 
 Verifies:

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Adversarial verification battery for Stage 20.3: Conversational Resumption & Overlap Rewind Engine.
 
 Tests:

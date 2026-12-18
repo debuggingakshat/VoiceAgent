@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Send streamed one-shot or bounded interactive chats to local Ollama."""
 
 from __future__ import annotations

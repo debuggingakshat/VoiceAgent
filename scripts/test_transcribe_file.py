@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Automated & 30-Minute Endurance Verification Suite (Stage 23.7).
 
 Unified verification battery for the Interactive Audio File Transcription Utility:

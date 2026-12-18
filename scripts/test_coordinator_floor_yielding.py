@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Stage 20.4 Verification: VoiceAgentCoordinator Floor-Yielding & Resumption Integration.
 
 Verifies:

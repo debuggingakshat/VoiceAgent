@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Hardware Abstraction Layer (HAL) for Audio I/O and Echo Cancellation.
 
 Decouples high-level conversational orchestration from OS-specific audio drivers:

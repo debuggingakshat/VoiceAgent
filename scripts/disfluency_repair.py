@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Cognitive NLP: Conversational Self-Correction & False Start Disfluency Parser.
 
 Decomposes spontaneous disfluent human turns into the tripartite linguistic structure

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Local Chunk Index, Embeddings & Hybrid Search for Voice RAG (Stages 26.1–26.2).
 
 Persists chunked recording transcripts (`source_file`, `chunk_index`, `start_sec`,

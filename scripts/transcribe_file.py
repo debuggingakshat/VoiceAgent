@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Long-Audio Chunked Whisper Runner & Streaming Progress (Stage 23.3).
 
 Coordinates Stage 23.1 (`audio_ingest`) and Stage 23.2 (`audio_chunker`) with a single

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Adversarial verification battery for Stage 20.1: Dynamic Audio Ducking & Two-Tier State Machine.
 
 Tests:

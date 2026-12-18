@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Inspect or play a mono/stereo PCM 16-bit WAV file."""
 
 from __future__ import annotations

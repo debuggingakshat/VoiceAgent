@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Lexical and Acoustic Backchannel Continuer Classification for Conversational Speech AI.
 
 Distinguishes passive conversational continuers ("uh-huh", "yeah", "mhm", "right", "okay")

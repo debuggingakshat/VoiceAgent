@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Step 5.4 Verification & Benchmarking Battery for Cross-Platform WebRTC AEC3 Bridge.
 
 Validates:

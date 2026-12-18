@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Create private examples of clipping and incorrect sample-rate metadata."""
 
 from __future__ import annotations

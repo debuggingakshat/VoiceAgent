@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Micro-benchmark and verification tool for PortAudio stream abort and full-duplex operation.
 
 Tests:

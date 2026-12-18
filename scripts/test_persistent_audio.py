@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Stage 24.5 Automated Verification Battery for Persistent Full-Duplex Audio & Activation Modes.
 
 Validates:

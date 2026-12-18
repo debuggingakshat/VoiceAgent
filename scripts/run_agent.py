@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """VoiceAgent Baseline Conversational Coordinator (Sequential Pipeline).
 
 Connects: Microphone -> Silero VAD -> Whisper STT -> Ollama Qwen -> Piper TTS -> Playback.

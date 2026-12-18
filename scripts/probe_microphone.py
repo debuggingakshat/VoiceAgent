@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Probe microphone input levels and sample rates on macOS."""
 
 from __future__ import annotations

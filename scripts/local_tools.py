@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Typed Allowlisted Tool Registry & JSON Schema Contract for Local Voice Actions.
 
 Provides:

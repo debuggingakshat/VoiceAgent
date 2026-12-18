@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Stage 20.5: Adversarial Floor-Management & Resumption Verification Battery.
 
 Unifies and verifies the three core interactional dialogue behaviors:

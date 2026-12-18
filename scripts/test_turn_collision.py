@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Adversarial Verification Battery for Turn Collision & Speech-Start Race Conditions (Stage 18.3C).
 
 Verifies:

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Silero VAD Pause-Aware Long-Audio Chunker (Stage 23.2).
 
 Scans 16 kHz mono audio (up to 30+ minutes) through Silero VAD and segments it into

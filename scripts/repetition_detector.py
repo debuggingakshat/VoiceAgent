@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Streaming Repetition Watchdog & N-Gram Loop Detector (Stage 18.4A).
 
 Detects degenerate repetition loops in real-time streaming language model output:

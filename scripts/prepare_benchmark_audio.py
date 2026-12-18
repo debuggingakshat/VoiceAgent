@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Prepare reproducible 16 kHz WAV audio files for the 20-interaction benchmark suite.
 
 Generates reference audio with controlled intra-sentence pauses for Category D stress tests.

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Automated benchmark comparing Batch STT vs Streaming Chunked STT.
 
 Demonstrates Optimization 2 of Stage 16:

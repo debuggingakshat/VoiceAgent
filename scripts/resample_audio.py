@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Create a properly resampled PCM 16-bit WAV copy for speech processing."""
 
 from __future__ import annotations

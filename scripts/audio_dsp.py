@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Vectorized Digital Signal Processing (DSP) for Click-Free Audio Transitions.
 
 Provides mathematical windowing and attenuation primitives for:

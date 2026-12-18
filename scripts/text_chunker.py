@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Streaming sentence and phrase boundary chunker for real-time TTS pipelining.
 
 Accumulates streamed LLM tokens into complete, natural speakable chunks.

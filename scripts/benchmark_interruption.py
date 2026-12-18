@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Automated and reproducible interruption (barge-in) latency benchmark harness.
 
 Measures the exact empirical latency distribution:

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Streaming and rolling chunked Speech-to-Text (STT) engine for low-latency conversational interaction.
 
 Optimization 2 of Stage 16:

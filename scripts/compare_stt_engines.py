@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """A/B Benchmark comparison between subprocess CLI fallback and resident whisper-server loopback.
 
 Demonstrates Optimization 1 of Stage 16:

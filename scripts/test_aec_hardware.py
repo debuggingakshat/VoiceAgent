@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Verification and Benchmarking Suite for Hardware AEC (Stage 18.1).
 
 Tests Apple CoreAudio AUVoiceProcessing against:

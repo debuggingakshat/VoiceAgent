@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Dynamic prosodic and syntactic turn prediction for low-latency conversational endpointing.
 
 Optimization 4 of Stage 17:

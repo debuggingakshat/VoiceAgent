@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Synthesize speech locally from text using Piper and play or save the audio."""
 
 from __future__ import annotations

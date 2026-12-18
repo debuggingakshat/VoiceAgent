@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Compare Baseline Sequential vs. Optimized Streaming benchmark datasets.
 
 Ingests logs/benchmark_baseline.jsonl and logs/benchmark_optimized.jsonl to produce:

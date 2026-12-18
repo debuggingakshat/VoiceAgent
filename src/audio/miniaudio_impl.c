@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Akshat
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /**
  * Dedicated C11 compilation unit for miniaudio.
  *

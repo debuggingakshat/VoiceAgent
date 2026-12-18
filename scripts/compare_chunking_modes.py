@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """A/B Benchmark comparison between Sentence-Level TTS and Phrase-Level TTS.
 
 Demonstrates Optimization 3 of Stage 17:

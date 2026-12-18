@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Analyze audio waveforms to independently annotate speech end and validate VAD endpointing."""
 
 from __future__ import annotations

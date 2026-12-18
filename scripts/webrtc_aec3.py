@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Cross-Platform WebRTC AEC3 + miniaudio Python Interface.
 
 Wraps the native libwebrtc_aec3 shared library to provide software Acoustic Echo

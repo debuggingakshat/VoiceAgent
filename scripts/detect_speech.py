@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Voice Activity Detection and turn endpointing using Silero VAD (ONNX)."""
 
 from __future__ import annotations

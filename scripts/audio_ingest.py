@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Cross-format audio ingestion and 16 kHz mono PCM16 normalization layer (Stage 23.1).
 
 Converts arbitrary audio recordings (WAV of any sample rate/channel/bit-depth, plus compressed

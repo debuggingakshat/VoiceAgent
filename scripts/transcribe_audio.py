@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Akshat
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Transcribe 16 kHz audio using local whisper.cpp (persistent server or CLI fallback)."""
 
 from __future__ import annotations
