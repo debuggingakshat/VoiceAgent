@@ -1305,7 +1305,7 @@ class VoiceAgentCoordinator:
                     int_desc = f" ({int_type}: '{int_transcript}')" if int_transcript else f" ({int_type})"
                     print(
                         f"\n\033[1;91m🛑 [BARGE-IN DETECTED] Playback halted by user interruption!{int_desc}\033[0m "
-                        f"\033[93mLatency: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms)\033[0m\n"
+                        f"\033[93mDetection to abort decision: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms)\033[0m\n"
                         f"\033[2m[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\"\033[0m\n"
                     )
 
@@ -1331,7 +1331,7 @@ class VoiceAgentCoordinator:
                 duck_ms = stream_metrics.get("ducking_duration_ms", 0.0)
                 print(
                     f"\n\033[1;96m💬 [BACKCHANNEL CONTINUER DETECTED] User vocalized: \"{bc_tx}\"\033[0m\n"
-                    f"\033[2m[Floor Yielding] Assistant ducked volume for {duck_ms:.0f} ms, recognized continuer, and restored 100% volume without dropping syllables.\033[0m\n"
+                    f"\033[2m[Floor Yielding] Requested volume restoration {duck_ms:.0f} ms after ducking began.\033[0m\n"
                 )
 
             if stream_metrics.get("loop_detected"):
