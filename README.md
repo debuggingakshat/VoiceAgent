@@ -3,7 +3,7 @@
 [![Platform: Apple Silicon](https://img.shields.io/badge/Platform-Apple%20Silicon%20(M--Series)-black?logo=apple)](https://www.apple.com)
 [![Python: 3.13](https://img.shields.io/badge/Python-3.13.1-blue?logo=python)](https://www.python.org/)
 [![Package Manager: uv](https://img.shields.io/badge/Environment-uv-purple)](https://docs.astral.sh/uv/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Latency: Sub-Second](https://img.shields.io/badge/Turn--Latency-%3C%201000ms-brightgreen)](https://github.com/debuggingakshat/VoiceAgent)
 [![Inference: 100% Local](https://img.shields.io/badge/Inference-100%25%20Local%20(%240.00)-orange)](https://github.com/debuggingakshat/VoiceAgent)
 
@@ -130,7 +130,7 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 
 ### 9. Long-Audio File Transcription Pipeline & Interactive Launcher
 - **Arrow-Key POSIX Launcher (`termios`/`tty`)**: Running `scripts/run_agent.py` opens a zero-dependency interactive menu (`Live Voice Agent`, `Audio File Transcription`, `Quit`), handles non-TTY environments safely without a blind Enter default, and loops cleanly back as `Transcribe Another Audio File` after finishing.
-- **Cross-Format Zero-Dependency Ingestion ([scripts/audio_ingest.py](scripts/audio_ingest.py))**: Normalizes multi-rate WAVs via SciPy polyphase resampling (`direct-pcm16-16k` pass-through when already 16 kHz mono PCM16) and compressed `.m4a`/`.mp3`/`.aac`/`.caf`/`.aiff`/`.flac` files via native macOS `/usr/bin/afconvert` (or `ffmpeg` fallback) with guaranteed temporary file cleanup.
+- **Audio File Ingestion ([scripts/audio_ingest.py](scripts/audio_ingest.py))**: Normalizes multi-rate WAVs via SciPy polyphase resampling (`direct-pcm16-16k` pass-through when already 16 kHz mono PCM16) and compressed `.m4a`/`.mp3`/`.aac`/`.caf`/`.aiff`/`.flac` files via native macOS `/usr/bin/afconvert` (or `ffmpeg` fallback) with guaranteed temporary file cleanup.
 - **Pause-Aware Silero VAD Chunker ([scripts/audio_chunker.py](scripts/audio_chunker.py))**: Uses a zero-allocation `SileroVAD` ring buffer and vectorized RMS to scan **30 minutes (`56,250` frames) in ~4.0 s**, segmenting along natural silence valleys ($\ge 300\text{ ms}$) with a hard `28 s` Whisper ceiling while skipping dead silences.
 - **Progressive Transcription, Subtitle Export & Opt-In Save ([scripts/transcribe_file.py](scripts/transcribe_file.py))**: Streams chunks (`[MM:SS / MM:SS] ...`) through resident `whisper-server` (`30 s` HTTP timeout, `whisper-cli` fallback, `no_speech_prob >= 0.70` calibration, cross-chunk loop guard, and `Ctrl+C` partial preservation), assembles `> 2.5 s` pause paragraphs or non-overlapping `.srt`/`.vtt` cues (`--format txt|srt|vtt`), optionally cleans disfluencies (`--clean-disfluencies` via `DisfluencyParser`) and summarizes via local Qwen (`--summarize`), and writes files (`transcripts/<name>_transcript.<ext>` plus companion `_summary.txt` for subtitle formats) **only** when explicitly confirmed (`Save transcript to .<fmt> file? [y/N]:`).
 
@@ -149,9 +149,9 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 | **Language & Tooling** | Python 3.13.1 + [`uv`](https://docs.astral.sh/uv/) | Fast package resolution and execution |
 | **Echo Cancellation (AEC)** | Apple CoreAudio VPIO (macOS) / WebRTC AEC3 + miniaudio (Linux/Windows/`--force-webrtc`) | Hardware VPIO or native C++ software AEC3 |
 | **Speech Detection (VAD)** | [Silero VAD v6.2.1](https://github.com/snakers4/silero-vad/tree/v6.2.1) ONNX | 0.068 ms frame inference (< 0.25% CPU) |
-| **Speech-to-Text (STT)** | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `base.en` | In-process persistent loopback server (~150 ms) |
+| **Speech-to-Text (STT)** | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `base.en` | Persistent whisper-server process on localhost (~150 ms) |
 | **Language Model (LLM)** | [Ollama](https://ollama.ai) (`qwen3:4b-instruct`) | Streaming token generator (~45 tok/sec) |
-| **Speech Synthesis (TTS)** | [Piper TTS](https://github.com/rhasspy/piper) (`lessac-medium`) | Neural ONNX synthesis (> 30x real-time; TTFA < 30ms) |
+| **Speech Synthesis (TTS)** | [Piper TTS](https://github.com/OHF-Voice/piper1-gpl) (`lessac-medium`) | Neural ONNX synthesis (> 30x real-time; TTFA < 30ms) |
 
 ---
 
@@ -180,6 +180,7 @@ git switch --detach v1.9.5
 cmake -B build
 cmake --build build -j --config Release
 sh ./models/download-ggml-model.sh base.en
+echo 'a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002  models/ggml-base.en.bin' | shasum -a 256 -c -
 cd ../..
 ```
 
@@ -210,7 +211,11 @@ mkdir -p models/piper models/vad
 curl -fL -o models/vad/silero_vad.onnx \
   https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.1/src/silero_vad/data/silero_vad.onnx
 echo '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3  models/vad/silero_vad.onnx' | shasum -a 256 -c -
+```
 
+**Before downloading Lessac Medium**, review the [voice terms](#lessac-medium). The model and its configuration are separate from the VoiceAgent source release.
+
+```bash
 # Piper TTS lessac-medium voice & configuration
 curl -L -o models/piper/en_US-lessac-medium.onnx \
   https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx
@@ -504,15 +509,51 @@ VoiceAgent/
 
 ## License & Attribution
 
-`VoiceAgent`'s own source code in this repository is released under the **[MIT License](LICENSE)**.
+Copyright (C) 2026 Akshat
+
+You may redistribute and modify VoiceAgent’s own source code under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 or, at your option, any later version (**GPL-3.0-or-later**).
+
+VoiceAgent is distributed without any warranty, including implied warranties of merchantability or fitness for a particular purpose. See the [full license](LICENSE) for details.
 
 ### Third-Party Components, Models & Redistribution Notes
-- **[whisper.cpp](https://github.com/ggml-org/whisper.cpp)** `v1.9.5` by Georgi Gerganov (`MIT License`).
-- **[Silero VAD](https://github.com/snakers4/silero-vad)** by Silero Team (`MIT License`).
-- **[Piper TTS](https://github.com/OHF-Voice/piper1-gpl)** (locked to 1.8.0, GPL-3.0-or-later) includes eSpeak NG. VoiceAgent imports Piper directly. The [GPL](https://opensource.org/license/gpl-3.0) permits commercial use. If you distribute a combined application, review the applicable licensing, notice and corresponding source requirements.
-- **[Lessac Medium](https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/en/en_US/lessac/medium/MODEL_CARD)** is downloaded separately. The [training dataset agreement](https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html) limits use of the original materials to research. It does not clearly establish downstream permissions for model redistribution or synthesized recordings. Verify those rights for your intended use.
-- **[Qwen 3 (`qwen3:4b-instruct`)](https://github.com/QwenLM/Qwen3)** by Alibaba Cloud (`Apache 2.0 License`).
-- **[Ollama](https://github.com/ollama/ollama)** by Ollama, Inc. (`MIT License`).
-- **[WebRTC AEC3](https://github.com/Enaium/webrtc-aec3)** extracted from WebRTC (`BSD-3-Clause License`).
-- **[miniaudio](https://github.com/mackron/miniaudio)** `0.11.26` by David Reid (`Public Domain / MIT-0 License`).
-- **Python Scientific Stack:** `sounddevice` (`MIT`), `onnxruntime` (`MIT`), `numpy` (`BSD-3-Clause`), and `scipy` (`BSD-3-Clause`; prebuilt wheels include `LGPL-2.1-or-later` `libquadmath`).
+
+This repository distributes VoiceAgent source code. Setup installs Python dependencies and downloads models separately. Third-party components retain their own licenses.
+
+The [GPLv3 (§§4–6)](https://opensource.org/license/gpl-3.0) permits commercial distribution. If you redistribute a bundled application, preserve applicable third-party notices and provide the corresponding source for covered binaries as required by §6. For a binary release, identify the exact sources and build scripts used. The upstream links below are references.
+
+- **[whisper.cpp v1.9.5](https://github.com/ggml-org/whisper.cpp/blob/v1.9.5/LICENSE)** (MIT, the ggml authors) runs speech recognition locally.
+- **[OpenAI Whisper base.en](https://github.com/openai/whisper#license)** (MIT) supplies the English recognition weights. Setup downloads the [converted GGML file](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.en.bin) separately.
+- **[Silero VAD v6.2.1](https://github.com/snakers4/silero-vad/blob/v6.2.1/LICENSE)** (MIT, Silero Team) supplies the ONNX model for speech detection.
+- **[Piper TTS](https://github.com/OHF-Voice/piper1-gpl)** (`piper-tts` 1.8.0, `GPL-3.0-or-later`). VoiceAgent imports Piper directly. The reviewed package embeds [eSpeak NG](https://github.com/espeak-ng/espeak-ng#license-information) (GPL-3.0-or-later) to convert text into speech sounds and includes an Apache-2.0 notice for g2pW. Voice models are separate downloads with their own terms.
+- **[Ollama](https://github.com/ollama/ollama/blob/main/LICENSE)** (MIT) runs separately. VoiceAgent uses its local HTTP API. Check bundled backend licenses before redistributing a runtime build.
+- **[Qwen3 4B Instruct](https://ollama.com/library/qwen3:4b-instruct)** (`qwen3:4b-instruct`, Apache-2.0) is downloaded separately. The reviewed model ID was `0edcdef34593`. If redistributing the model, include the [Apache 2.0 license](https://www.apache.org/licenses/LICENSE-2.0), preserve applicable notices including relevant upstream NOTICE attributions, and mark modified files. Check other model tags separately.
+- **[WebRTC AEC3](https://github.com/Enaium/webrtc-aec3/blob/4252234fc2101396d30820ada8c9fc28050cc697/LICENSE)** (BSD-3-Clause, WebRTC project authors). The pinned extraction also includes Ooura FFT and JsonCpp with separate notices.
+- **[miniaudio 0.11.26](https://github.com/mackron/miniaudio/blob/0.11.26/LICENSE)** (David Reid) offers a choice of the Unlicense or MIT No Attribution (`MIT-0`).
+
+#### Python dependencies
+
+[uv.lock](uv.lock) records the resolved versions. In addition to Piper, VoiceAgent uses these direct runtime dependencies.
+
+| Dependency | License and bundled components |
+|---|---|
+| NumPy | The installed 2.5.4 distribution declares `BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0` across its components. |
+| SciPy | BSD-3-Clause. The reviewed macOS wheel (1.18.1) includes `libgcc_s` and `libgfortran` (GPL-3.0-or-later with GCC Runtime Library Exception 3.1) and `libquadmath` (LGPL-2.1-or-later). |
+| ONNX Runtime | MIT. See the installed `onnxruntime/ThirdPartyNotices.txt` for additional components. |
+| sounddevice | MIT. The reviewed macOS installation includes [PortAudio](https://www.portaudio.com/license.html) (MIT). |
+
+Run `uv tree --frozen --no-dev` to inspect indirect runtime dependencies. Before bundling packages, review the license files and native libraries in each target platform’s wheels, including indirect dependencies. This repository does not distribute wheels.
+
+#### Optional tools and models
+
+- **Audio decoding.** VoiceAgent can call macOS `afconvert` or an externally installed [FFmpeg](https://ffmpeg.org/legal.html). FFmpeg’s license depends on its build configuration. Check the specific build before redistributing it.
+- **Transcript search.** [Transcript retrieval](scripts/transcript_rag.py) can use a locally installed Ollama embedding model. Check the selected model’s own license and revision separately from Qwen. Keyword search (BM25) works without an embedding model.
+
+#### Native echo cancellation
+
+The optional CMake build compiles WebRTC AEC3 and miniaudio into the same shared library. This repository ships the bridge source and build instructions. If distributing the compiled library, include the WebRTC copyright, conditions and disclaimer in accompanying materials, respect the non-endorsement clause and review the Ooura FFT and JsonCpp notices. The pinned extraction references a missing `PATENTS` file. Verify which [upstream patent grant](https://webrtc.googlesource.com/src/+/refs/heads/main/PATENTS) applies to that revision before shipping binaries.
+
+#### Lessac Medium
+
+The current default voice is `en_US-lessac-medium` from `piper-voices` v1.0.0. The [voice-specific model card](https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/en/en_US/lessac/medium/MODEL_CARD) links to the [Blizzard 2013 agreement](https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html). Section 1.1 limits use of the original recordings and associated materials to research and excludes commercial use.
+
+The collection’s MIT label and the dataset agreement leave the terms for redistributing this trained model or publishing synthesized audio unclear. Verify permissions for your intended use before sharing either. VoiceAgent’s GPL grant covers its own code.
