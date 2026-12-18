@@ -12,7 +12,7 @@ All user-specific machine identifiers, OS uptime clocks (`timestamps_mono`), wal
 |---|---|
 | **Hardware** | Apple Silicon MacBook Air (M-Series, Unified Memory) |
 | **OS / Python** | macOS + Python 3.13 (`uv`) |
-| **VAD** | Silero VAD v5 ONNX (`512` samples / `32 ms` frames @ `16 kHz`) |
+| **VAD** | Silero VAD ONNX (original tag unrecorded, setup checksum matches v6.2.1), `512` samples / `32 ms` frames @ `16 kHz` |
 | **STT** | `whisper.cpp` `base.en` (`ggml-base.en.bin`, `whisper-cli` vs persistent loopback `whisper-server` @ `127.0.0.1:8080`) |
 | **LLM** | Ollama local server (`qwen3:4b-instruct`, `127.0.0.1:11434`, `think: False`) |
 | **TTS** | Piper ONNX (`en_US-lessac-medium.onnx`, `22.05 kHz`) via persistent `sounddevice` / CoreAudio stream |

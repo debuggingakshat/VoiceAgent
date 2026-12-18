@@ -23,7 +23,7 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
                        ┌─────────────────────┴─────────────────────┐
                        ▼                                           ▼
          ┌───────────────────────────┐               ┌───────────────────────────┐
-         │   Silero VAD v5 (ONNX)    │               │  Apple CoreAudio VPIO AEC │
+         │   Silero VAD v6.2.1       │               │  Apple CoreAudio VPIO AEC │
          │  Frame-level Voice Prob   │               │ Hardware Echo Rejection   │
          └─────────────┬─────────────┘               └─────────────┬─────────────┘
                        │                                           │
@@ -148,7 +148,7 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 | **Platform** | macOS on Apple Silicon (primary verified target); Linux/Windows HAL bridge ready (pending physical hardware test) | Cross-platform HAL (`AudioBackend`) |
 | **Language & Tooling** | Python 3.13.1 + [`uv`](https://docs.astral.sh/uv/) | Fast package resolution and execution |
 | **Echo Cancellation (AEC)** | Apple CoreAudio VPIO (macOS) / WebRTC AEC3 + miniaudio (Linux/Windows/`--force-webrtc`) | Hardware VPIO or native C++ software AEC3 |
-| **Speech Detection (VAD)** | [Silero VAD v5](https://github.com/snakers4/silero-vad) ONNX | 0.068 ms frame inference (< 0.25% CPU) |
+| **Speech Detection (VAD)** | [Silero VAD v6.2.1](https://github.com/snakers4/silero-vad/tree/v6.2.1) ONNX | 0.068 ms frame inference (< 0.25% CPU) |
 | **Speech-to-Text (STT)** | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `base.en` | In-process persistent loopback server (~150 ms) |
 | **Language Model (LLM)** | [Ollama](https://ollama.ai) (`qwen3:4b-instruct`) | Streaming token generator (~45 tok/sec) |
 | **Speech Synthesis (TTS)** | [Piper TTS](https://github.com/rhasspy/piper) (`lessac-medium`) | Neural ONNX synthesis (> 30x real-time; TTFA < 30ms) |
@@ -206,9 +206,10 @@ uv run python scripts/test_webrtc_aec3.py
 ```bash
 mkdir -p models/piper models/vad
 
-# Silero VAD v5 ONNX model
-curl -L -o models/vad/silero_vad.onnx \
-  https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx
+# Silero VAD v6.2.1 ONNX model
+curl -fL -o models/vad/silero_vad.onnx \
+  https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.1/src/silero_vad/data/silero_vad.onnx
+echo '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3  models/vad/silero_vad.onnx' | shasum -a 256 -c -
 
 # Piper TTS lessac-medium voice & configuration
 curl -L -o models/piper/en_US-lessac-medium.onnx \

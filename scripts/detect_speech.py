@@ -28,7 +28,7 @@ from play_audio import load_pcm16_wav
 DEFAULT_VAD_MODEL = Path("models/vad/silero_vad.onnx")
 SAMPLE_RATE = 16_000
 FRAME_SIZE = 512  # 32 ms at 16 kHz
-CONTEXT_SIZE = 64  # Silero VAD v5 context prepending
+CONTEXT_SIZE = 64  # Silero VAD context prepending
 DEFAULT_CALIBRATION_MS = 300.0
 DEFAULT_MIN_ENERGY_FLOOR = 0.002
 DEFAULT_MAX_ENERGY_FLOOR = 0.030
@@ -71,7 +71,7 @@ def derive_energy_floor(
 
 
 class SileroVAD:
-    """Lightweight wrapper for Silero VAD v5 ONNX model using NumPy and onnxruntime."""
+    """Lightweight wrapper for Silero VAD ONNX model using NumPy and onnxruntime."""
 
     def __init__(
         self,
