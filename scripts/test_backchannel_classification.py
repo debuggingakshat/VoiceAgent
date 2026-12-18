@@ -142,6 +142,13 @@ def test_1_lexical_taxonomy_matrix() -> bool:
         assert res.is_backchannel, f"Expected continuer for '{text}', got: {res}"
         assert res.intent == "backchannel_continuer"
 
+    # An unknown word may take the floor without being an explicit stop command.
+    for word in ("Tao", "Top", "talk"):
+        result = detector.classify_text(word)
+        assert result.intent == "single_word_barge_in" and result.word_count == 1
+    assert detector.classify_text("Stop!").intent == "abort_command"
+    assert detector.classify_text("blue sky").intent == "multiword_barge_in"
+
     # Negative Commands (Turn-Stealing / Abort Imperatives / Substantive Queries)
     aborts = [
         "wait", "stop", "no", "hold", "pause", "shut", "quiet", "cancel",

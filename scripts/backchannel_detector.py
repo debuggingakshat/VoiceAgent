@@ -230,7 +230,7 @@ class BackchannelDetector:
         # Case 5: Multi-word utterance or non-continuer vocabulary (e.g. "I have a question", "Actually tell me...")
         return ClassificationResult(
             is_backchannel=False,
-            intent="multiword_barge_in",
+            intent="single_word_barge_in" if word_count == 1 else "multiword_barge_in",
             transcript=text,
             confidence=0.90,
             latency_ms=latency_ms,
@@ -261,7 +261,7 @@ class BackchannelDetector:
             g = gcd(16000, sample_rate)
             pcm = resample_poly(pcm, 16000 // g, sample_rate // g).astype(np.float32)
 
-        # Give Whisper clean silent onset/offset windows so abrupt unpadded bursts don't clip initial phones
+        # Padding changes decoder context. It cannot recover sounds lost during segmentation.
         pad_samples = round(16000.0 * (self.pad_ms / 1000.0))
         if pad_samples > 0:
             sil = np.zeros(pad_samples, dtype=np.float32)
