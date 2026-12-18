@@ -137,6 +137,11 @@ class StreamingPipeline:
         self.cancel_event = threading.Event()
         self.active_stream: sd.OutputStream | None = None
         self.audio_backend: AudioBackend | None = None
+        self._speaker_lock = threading.RLock()
+        self._queued_at_cancel = 0
+        self._render_gain = False
+        self._duck_ms = 50.0
+        self._restore_ms = 100.0
 
         # Playback volume gain control & conversational floor state machine
         self.current_playback_gain: float = 1.0
@@ -147,6 +152,8 @@ class StreamingPipeline:
     def reset(self) -> None:
         """Reset internal chunker, repetition detector, and clear queues."""
         self.cancel_event.clear()
+        self._queued_at_cancel = 0
+        self._render_gain = False
         self.active_stream = None
         self.audio_backend = None
         self.current_playback_gain = 1.0
@@ -168,10 +175,15 @@ class StreamingPipeline:
 
     def cancel(self, fade_ms: float = 12.0) -> None:
         """Interrupt and cancel any active streaming turn with smooth click-free fade-out."""
-        self.cancel_event.set()
-        self.playback_state = "ABORTED"
-        if self.audio_backend is not None:
-            self.audio_backend.clear_playback(fade_ms=fade_ms)
+        with self._speaker_lock:
+            if self.cancel_event.is_set():
+                return
+            self.cancel_event.set()
+            self.playback_state = "ABORTED"
+            if self.audio_backend is not None:
+                # Snapshot before the fade discards the unrendered suffix.
+                self._queued_at_cancel = self.audio_backend.playback_queued()
+                self.audio_backend.clear_playback(fade_ms=fade_ms)
 
         # Atomically purge and drain sentence_queue and audio_queue
         self._drain_queues()
@@ -188,6 +200,8 @@ class StreamingPipeline:
 
     def duck_playback(self, target_gain: float = 0.25) -> None:
         """Smoothly attenuate active playback volume (audio ducking) to target gain."""
+        if self._render_gain and self.audio_backend is not None:
+            self.audio_backend.set_render_gain(target_gain, self._duck_ms)
         self.target_playback_gain = float(target_gain)
         self.ducking_active = True
         if self.playback_state == "PLAYING":
@@ -195,6 +209,8 @@ class StreamingPipeline:
 
     def unduck_playback(self) -> None:
         """Smoothly restore active playback volume to 100% (0 dB)."""
+        if self._render_gain and self.audio_backend is not None:
+            self.audio_backend.set_render_gain(1.0, self._restore_ms)
         self.target_playback_gain = 1.0
         self.ducking_active = False
         if self.playback_state == "EVALUATING_INTERRUPTION":
@@ -407,7 +423,9 @@ class StreamingPipeline:
                             and metrics.get("t_playback_onset") is None
                         ):
                             chime = synthesize_tool_indicator_chime(self.sample_rate)
-                            backend_ref.write_speaker(chime, source_rate=self.sample_rate)
+                            with self._speaker_lock:
+                                if not self.cancel_event.is_set():
+                                    backend_ref.write_speaker(chime, source_rate=self.sample_rate)
 
                     on_tool_start_cb, on_tool_result_cb = make_tool_indicator_callbacks(
                         metrics,
@@ -555,6 +573,11 @@ class StreamingPipeline:
                 monitor_stop = threading.Event()
 
                 with active_audio_session(backend, keep_open=keep_backend_open and audio_backend is not None):
+                    self._duck_ms, self._restore_ms = ducking_ramp_ms, unducking_ramp_ms
+                    self._render_gain = backend.set_render_gain(1.0, 0.0) is True
+                    # Each entry maps actual backend frames to its Piper source block.
+                    writes: list[tuple[int, int, int]] = []
+                    phrases: list[np.ndarray] = []
                     if enable_barge_in and vad is not None:
                         pre_playback_frames = max(1, int(interruption_watermark_ms / 32.0))
                         barge_in_ms = barge_in_watermark_ms if interruption_watermark_ms == 96.0 else interruption_watermark_ms
@@ -809,9 +832,9 @@ class StreamingPipeline:
                             if metrics["t_playback_onset"] is None:
                                 metrics["t_playback_onset"] = time.perf_counter()
 
-                            # Stream in 1024-sample blocks, maintaining a ~250ms hardware cushion.
-                            # This guarantees gapless output, prevents buffer blowout, and enables
-                            # sample-accurate context truncation upon double-talk barge-in.
+                            phrases.append(audio_float)
+                            played_chunks.append(dict(text=sent, total_samples=len(audio_float),
+                                                      samples_played=0, completed=False))
                             offset = 0
                             chunk_size = 1024
                             while offset < len(audio_float) and not self.cancel_event.is_set():
@@ -824,47 +847,50 @@ class StreamingPipeline:
                                 blk = audio_float[offset : offset + chunk_size]
 
                                 # Dynamic audio ducking / smooth gain ramping (Stage 20.1)
-                                if abs(self.current_playback_gain - self.target_playback_gain) > 1e-4:
-                                    ramp_dur = ducking_ramp_ms if self.target_playback_gain < self.current_playback_gain else unducking_ramp_ms
-                                    blk, self.current_playback_gain = apply_gain_ramp(
-                                        blk,
-                                        start_gain=self.current_playback_gain,
-                                        end_gain=self.target_playback_gain,
-                                        sample_rate=self.sample_rate,
-                                        ramp_ms=ramp_dur,
-                                    )
-                                elif abs(self.current_playback_gain - 1.0) > 1e-4:
-                                    blk = blk * self.current_playback_gain
+                                if not self._render_gain:
+                                    if abs(self.current_playback_gain - self.target_playback_gain) > 1e-4:
+                                        ramp_dur = ducking_ramp_ms if self.target_playback_gain < self.current_playback_gain else unducking_ramp_ms
+                                        blk, self.current_playback_gain = apply_gain_ramp(
+                                            blk,
+                                            start_gain=self.current_playback_gain,
+                                            end_gain=self.target_playback_gain,
+                                            sample_rate=self.sample_rate,
+                                            ramp_ms=ramp_dur,
+                                        )
+                                    elif abs(self.current_playback_gain - 1.0) > 1e-4:
+                                        blk = blk * self.current_playback_gain
 
-                                backend.write_speaker(blk, source_rate=self.sample_rate)
+                                with self._speaker_lock:
+                                    if self.cancel_event.is_set():
+                                        break
+                                    frames = backend.write_speaker(blk, source_rate=self.sample_rate)
+                                    if frames <= 0:
+                                        self.cancel()
+                                        raise RuntimeError("Speaker backend accepted no audio")
+                                    writes.append((len(phrases) - 1, len(blk), frames))
                                 offset += len(blk)
-
-                            queued = backend.playback_queued()
-                            actual_played = max(0, offset - queued)
-                            is_completed = (offset >= len(audio_float)) and not self.cancel_event.is_set()
-
-                            if actual_played > 0:
-                                all_played_audio.append(audio_float[:actual_played])
-                            metrics["chunks_played"] += 1
-                            played_chunks.append({
-                                "text": sent,
-                                "total_samples": len(audio_float),
-                                "samples_played": actual_played,
-                                "completed": is_completed,
-                            })
-
-                            if self.cancel_event.is_set():
-                                break
 
                         # Wait for hardware speaker buffer to finish playing remaining samples
                         while not self.cancel_event.is_set() and backend.playback_queued() > 0:
                             time.sleep(0.02)
 
-                        # If playback finished normally without interruption, mark all chunks completed
+                        # Unwind the FIFO from the newest write, even across phrase
+                        # boundaries. Only a partial block needs rate conversion.
+                        with self._speaker_lock:
+                            pending = self._queued_at_cancel
+                        for index, source_count, frames in reversed(writes):
+                            remaining = min(pending, frames)
+                            pending -= remaining
+                            played_chunks[index]["samples_played"] += round(
+                                source_count * (frames - remaining) / frames
+                            )
+                        for chunk, samples in zip(played_chunks, phrases):
+                            count = chunk["samples_played"]
+                            chunk["completed"] = count == len(samples)
+                            if count:
+                                metrics["chunks_played"] += 1
+                                all_played_audio.append(samples[:count])
                         if not self.cancel_event.is_set():
-                            for chunk in played_chunks:
-                                chunk["completed"] = True
-                                chunk["samples_played"] = chunk["total_samples"]
                             self.playback_state = "COMPLETED"
                     finally:
                         monitor_stop.set()
@@ -873,6 +899,8 @@ class StreamingPipeline:
                         for ct in classification_threads:
                             if ct.is_alive():
                                 ct.join(timeout=1.0)
+                        if self._render_gain:
+                            backend.set_render_gain(1.0, 0.0)
                         if not self.cancel_event.is_set() and not interruption_data.get("detected"):
                             backend.clear_capture()
 
@@ -941,7 +969,7 @@ class StreamingPipeline:
             metrics["backchannel_audio_frames"] = interruption_data["backchannel_audio_frames"]
         metrics["playback_state"] = self.playback_state
 
-        # Construct sample-accurate vocalized text reflecting what the user actually heard
+        # Estimate speech consumed by the backend, excluding the post-cancel fade.
         spoken_parts: list[str] = []
         total_samples_played = sum(c["samples_played"] for c in played_chunks)
         for chunk_info in played_chunks:
@@ -973,7 +1001,7 @@ class StreamingPipeline:
             if spoken_reply and spoken_reply != "[interrupted before speaking]":
                 spoken_reply = self.repetition_detector.sanitize_transcript(spoken_reply)
 
-        metrics["spoken_reply"] = spoken_reply if spoken_reply else metrics["assistant_reply"]
+        metrics["spoken_reply"] = spoken_reply if self.cancel_event.is_set() else (spoken_reply or metrics["assistant_reply"])
         metrics["played_chunks"] = played_chunks
         metrics["samples_played_total"] = total_samples_played
 

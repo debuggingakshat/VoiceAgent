@@ -337,8 +337,8 @@ uv run python scripts/run_agent.py [OPTIONS]
 | `--phrase-tts` / `--no-phrase-tts` | `True` | Ultra-low latency 3–5 word Chunk-1 phrase streaming (`TextChunker`). |
 | `--stream-stt` / `--no-stream-stt` | `True` | Overlapped chunked speech-to-text recognition. |
 | `--barge-in` / `--no-barge-in` | `True` | Live full-duplex interruption listening during playback. |
-| `--interruption-watermark-ms` | `96.0` | Minimum contiguous speech (ms) before engaging ducking/evaluation. |
-| `--ducking` / `--no-ducking` | `True` | Dynamic raised-cosine audio ducking on speech onset. |
+| `--interruption-watermark-ms` | `96.0` | Pre-playback speech threshold in ms. A non-default value also overrides the active barge-in threshold. |
+| `--ducking` / `--no-ducking` | `True` | Begin lowering volume after one detected speech frame (32 ms) during playback. CoreAudio VPIO also attenuates queued audio. Other backends apply gain to future writes. |
 | `--ducking-gain` | `0.25` | Playback volume multiplier while ducked (0.25 = 25% gain). |
 | `--interruption-threshold` | `0.62` | Silero VAD probability threshold for barge-in detection during playback. |
 | `--barge-in-watermark-ms` | `650.0` | Maximum sustained speech ceiling (ms) before acoustic barge-in abort (paired with `320 ms` progressive peek). |

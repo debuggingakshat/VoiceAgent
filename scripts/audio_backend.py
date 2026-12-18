@@ -55,6 +55,10 @@ class AudioBackend(ABC):
     def stop(self) -> None:
         """Stop audio input/output processing."""
 
+    def set_render_gain(self, gain: float, ramp_ms: float) -> bool:
+        """Return True if this backend applies gain to already queued audio."""
+        return False
+
     @abstractmethod
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
         """Write synthesized float32 audio samples to speakers."""
@@ -140,6 +144,10 @@ class CoreAudioVPIOBackend(AudioBackend):
 
     def start(self) -> None:
         self.vpio.start()
+
+    def set_render_gain(self, gain: float, ramp_ms: float) -> bool:
+        self.vpio.set_playback_gain(gain, ramp_ms)
+        return True
 
     def stop(self) -> None:
         self.vpio.stop()

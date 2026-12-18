@@ -23,6 +23,9 @@ typedef struct {
     int head;
     int tail;
     int count;
+    // Speaker gain is applied when reading so it also affects queued samples.
+    float gain, target_gain, start_gain;
+    int ramp_length, ramp_position;
     pthread_mutex_t lock;
 } RingBuffer;
 
@@ -31,6 +34,8 @@ static void ring_buffer_init(RingBuffer *rb) {
     rb->head = 0;
     rb->tail = 0;
     rb->count = 0;
+    rb->gain = rb->target_gain = rb->start_gain = 1.0f;
+    rb->ramp_position = rb->ramp_length = 0;
     pthread_mutex_init(&rb->lock, NULL);
 }
 
@@ -48,6 +53,10 @@ static void ring_buffer_clear(RingBuffer *rb) {
 
 static void ring_buffer_fade_and_clear(RingBuffer *rb, int fade_samples) {
     pthread_mutex_lock(&rb->lock);
+    // Bake the current volume into the tail before resetting for the next turn.
+    float fade_gain = rb->gain;
+    rb->gain = rb->target_gain = rb->start_gain = 1.0f;
+    rb->ramp_position = rb->ramp_length = 0;
     int available = rb->count;
     if (available <= 0 || fade_samples <= 0) {
         rb->head = 0;
@@ -64,7 +73,7 @@ static void ring_buffer_fade_and_clear(RingBuffer *rb, int fade_samples) {
             float phase = (pi_val * (float)i) / (float)(N - 1);
             float w = 0.5f * (1.0f + cosf(phase));
             int idx = (rb->tail + i) % RING_BUFFER_CAPACITY;
-            rb->data[idx] *= w;
+            rb->data[idx] *= w * fade_gain;
         }
     } else {
         rb->data[rb->tail] = 0.0f;
@@ -94,6 +103,16 @@ static int ring_buffer_read(RingBuffer *rb, float *dst, int num_samples) {
         dst[read++] = rb->data[rb->tail];
         rb->tail = (rb->tail + 1) % RING_BUFFER_CAPACITY;
         rb->count--;
+    }
+    if (rb->gain != 1.0f || rb->ramp_position < rb->ramp_length) {
+        for (int i = 0; i < read; ++i) {
+            if (rb->ramp_position < rb->ramp_length) {
+                float phase = 3.14159265f * ++rb->ramp_position / rb->ramp_length;
+                rb->gain = rb->target_gain + (rb->start_gain - rb->target_gain)
+                         * (0.5f + 0.5f * cosf(phase));
+            }
+            dst[i] *= rb->gain;
+        }
     }
     pthread_mutex_unlock(&rb->lock);
     return read;
@@ -355,6 +374,18 @@ int vpio_stop(void) {
     ring_buffer_clear(&g_vpio.playback_ring);
     pthread_mutex_unlock(&g_vpio.state_lock);
     return (status == noErr) ? 0 : (int)status;
+}
+
+void vpio_set_playback_gain(float gain, int frames) {
+    if (!g_vpio.is_initialized || !isfinite(gain)) return;
+    RingBuffer *rb = &g_vpio.playback_ring;
+    pthread_mutex_lock(&rb->lock);
+    rb->start_gain = rb->gain;
+    rb->target_gain = fminf(1.0f, fmaxf(0.0f, gain));
+    rb->ramp_position = 0;
+    rb->ramp_length = frames;
+    if (frames <= 0) rb->gain = rb->target_gain;
+    pthread_mutex_unlock(&rb->lock);
 }
 
 int vpio_write_speaker(const float *samples, int num_samples) {

@@ -61,6 +61,7 @@ class CoreAudioVPIO:
         if sys.platform != "darwin":
             raise OSError("CoreAudioVPIO is only supported on macOS (Darwin).")
 
+        self._is_open = False
         self.sample_rate = sample_rate
         dylib_file = ensure_dylib_built()
         self._lib = ctypes.CDLL(str(dylib_file))
@@ -74,6 +75,9 @@ class CoreAudioVPIO:
 
         self._lib.vpio_stop.argtypes = []
         self._lib.vpio_stop.restype = c_int
+
+        self._lib.vpio_set_playback_gain.argtypes = [c_float, c_int]
+        self._lib.vpio_set_playback_gain.restype = None
 
         self._lib.vpio_write_speaker.argtypes = [POINTER(c_float), c_int]
         self._lib.vpio_write_speaker.restype = c_int
@@ -124,6 +128,10 @@ class CoreAudioVPIO:
     def is_running(self) -> bool:
         """Check if audio stream is running."""
         return bool(self._lib.vpio_is_running()) if self._is_open else False
+
+    def set_playback_gain(self, gain: float, ramp_ms: float) -> None:
+        if self._is_open:
+            self._lib.vpio_set_playback_gain(gain, round(self.sample_rate * ramp_ms / 1000))
 
     def write_speaker(self, audio: np.ndarray) -> int:
         """Write floating point audio samples to speaker playback buffer."""
