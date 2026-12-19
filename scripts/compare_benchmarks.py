@@ -141,13 +141,13 @@ def compare_datasets(baseline_path: Path, optimized_path: Path) -> None:
     print("-" * 90)
 
     # Cold Start Comparison Table
-    print("\n### 1. COLD START COMPARISON (Turn 1: Cold Model Load)")
+    print("\n### 1. FIRST TURN (initial model residency unverified)")
     print(f"{'Metric':35s} | {'Baseline':10s} | {'Optimized':10s} | {'Delta':10s} | {'Reduction %':11s}")
     print("-" * 90)
-    print(f"{'Total Time to Audible Speech':35s} | {base_cold_lat/1000.0:8.2f} s | {opt_cold_lat/1000.0:8.2f} s | {cold_delta/1000.0:+8.2f} s | {cold_pct:9.1f}%")
+    print(f"{'Estimated response onset':35s} | {base_cold_lat/1000.0:8.2f} s | {opt_cold_lat/1000.0:8.2f} s | {cold_delta/1000.0:+8.2f} s | {cold_pct:9.1f}%")
 
     # Warm Turns Statistical Comparison
-    print(f"\n### 2. STEADY-STATE WARM TURNS STATISTICAL COMPARISON (N={len(base_warm)} Turns)")
+    print(f"\n### 2. SUBSEQUENT TURNS (N={len(base_warm)} Turns)")
     print(f"{'Metric':20s} | {'Baseline':12s} | {'Optimized':12s} | {'Delta (ms)':12s} | {'Improvement %':13s}")
     print("-" * 80)
 
@@ -198,7 +198,7 @@ def compare_datasets(baseline_path: Path, optimized_path: Path) -> None:
     print("=" * 90 + "\n")
 
     # Turn-by-Turn Inspection Table
-    print("### 4. TURN-BY-TURN LATENCY COMPARISON (All 20 Interactions)")
+    print(f"### 4. TURN-BY-TURN LATENCY COMPARISON ({n_total} interactions)")
     print(f"{'ID':2s} | {'Name':26s} | {'Base (s)':8s} | {'Opt (s)':8s} | {'Delta':9s} | {'Red %':7s} | {'Result'}")
     print("-" * 88)
     for i in range(n_total):
@@ -210,7 +210,7 @@ def compare_datasets(baseline_path: Path, optimized_path: Path) -> None:
         pct = ((b_lat - o_lat) / b_lat) * 100.0 if b_lat > 0 else 0.0
         t_id = b_rec.get("turn_id", f"{i+1}")
         name = b_rec.get("metadata", {}).get("expected_prompt", "")[:26]
-        flag = "WIN (-)" if delta_ms < 0 else "FLAT"
+        flag = "WIN (-)" if delta_ms < 0 else "SLOWER (+)" if delta_ms > 0 else "FLAT"
         print(f"{i+1:02d} | {name:26s} | {b_lat:7.2f}s | {o_lat:7.2f}s | {delta_ms:+7.1f}ms | {pct:+5.1f}% | {flag}")
     print("-" * 88 + "\n")
 

@@ -190,6 +190,8 @@ ollama list
 Live mode attempts to start and warm Ollama unless you pass `--no-warm-llm`.
 
 ### Step 5: Verify Environment
+
+The environment check imports Python audio dependencies. It does not verify models or open a device. Check the hashes above, confirm Qwen appears in the model list and run the muted synthesis check before live use.
 ```bash
 uv run --offline --frozen python scripts/check_environment.py
 uv run --offline --frozen python scripts/run_agent.py --help
@@ -206,6 +208,8 @@ Complete setup once while online, including Python dependencies, native builds a
 ```bash
 OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live
 ```
+
+The startup banner names the requested audio backend. Check the selected backend when the session opens. If it falls back to standard sounddevice, use headphones.
 
 Keep loopback available for Whisper (port 8080) and Ollama (port 11434). The flag `--offline` applies to uv. The environment variable applies to an Ollama server started by this command. It does not reconfigure an existing server or block network access for other tools. If model warm-up fails, check `ollama list` for `qwen3:4b-instruct` and inspect the startup message before relying on live replies.
 
@@ -366,7 +370,7 @@ uv run python scripts/test_transcript_rag.py
 
 ## Reproducible Benchmarks & Sanitized Timing Results
 
-Sanitized raw JSON Lines datasets and methodology notes for both tasks live under [benchmark/results/](benchmark/results/SUMMARY.md).
+Sanitized JSON Lines datasets and methodology notes for both tasks live under [benchmark/results/](benchmark/results/SUMMARY.md).
 
 ### Reproduce Offline Comparison & Live Benchmarks
 
@@ -400,11 +404,13 @@ uv run python scripts/benchmark_interruption.py --volume 0
 
 ### Summary of Measured Results (Apple Silicon M3)
 
+The Lessac baseline uses a reconstructed estimate. The four component experiments below also predate Cori. Their gains overlap and cannot be added. Task 2 measures an abort call returning, not the instant a listener hears silence.
+
 | Benchmark Suite | Sample Size | Baseline | Optimized / Measured | Improvement / Outcome | Raw Record |
 |---|---:|---:|---:|---:|---|
 | **Task 1 Cori, 1,216 ms endpoint** | 20/20 pairs | 2,119 ms median / 2,443 ms p95 | 1,765 ms median / 1,875 ms p95 | Earlier on 19/20 | [paired replay](benchmark/results/task1_cori_1216.jsonl) |
 | **Task 1 Cori, 800 ms endpoint, initial run** | 17/20 pairs | 1,679 ms median / 1,917 ms p95 | 1,327 ms median / 1,626 ms p95 | Two early endpoints and one rejected transcript | [initial replay](benchmark/results/task1_cori_800.jsonl) |
-| **Historical Lessac first turn** | `1` | `4,602.6 ms` | `1,497.8 ms` | **`-67.5%`** (`-3,104.8 ms`) | [`task1_baseline.jsonl`](benchmark/results/task1_baseline.jsonl) |
+| **Historical Lessac first turn (estimated)** | `1` | `4,602.6 ms` | `1,497.8 ms` | **`-67.5%`** (`-3,104.8 ms`) | [`task1_baseline.jsonl`](benchmark/results/task1_baseline.jsonl) |
 | **Historical Lessac warm `800 ms` cutoff** | `19` | `1.76 s` $p50$ / `2.21 s` $p95$ | `1.72 s` $p50$ / `1.86 s` $p95$ | **`-350.0 ms` ($p95$ `-15.8%`)** | [`task1_streaming_optimized.jsonl`](benchmark/results/task1_streaming_optimized.jsonl) |
 | **Opt 1: Persistent `whisper-server`** | `10` | `507.5 ms` $p50$ | `205.4 ms` $p50$ | **`-59.5%`** (`10/10` exact match) | [`ablation_stt_cli_vs_server.jsonl`](benchmark/results/ablation_stt_cli_vs_server.jsonl) |
 | **Opt 2: Overlapped `StreamingSTT`** | `10` | `146.4 ms` $p50$ | `0.01 ms` $p50$ (`0.02` $p95$) | Residual wait after endpoint | [`ablation_streaming_stt.jsonl`](benchmark/results/ablation_streaming_stt.jsonl) |
@@ -412,7 +418,7 @@ uv run python scripts/benchmark_interruption.py --volume 0
 | **Opt 4: Dynamic `TurnPredictor`** | `20` | `800.0 ms` static | `288.0 ms` $p50$ (`430.4` mean) | **`-64.0%`** $p50$ (`5/20` retained full wait) | [`ablation_turn_prediction.jsonl`](benchmark/results/ablation_turn_prediction.jsonl) |
 | **Task 2: Cori, muted PortAudio callback** | `12` | `—` | **`266.33 ms` median** (`275.13 ms` p95), VAD decision to abort return | **`10/10` aborts, `2/2` noise bursts ignored** | [Trials](benchmark/results/task2_cori_callback.jsonl) · [Method and limits](benchmark/results/SUMMARY.md) |
 
-Cori latency estimates run from the last active input window to the first signal in a muted output callback. They exclude hardware playback latency. Compare modes within a row. The second experiment changed both endpointing and transcript handling. See [method and limits](benchmark/results/SUMMARY.md).
+Task 1 Cori latency estimates run from the last active input window to the first signal in a muted output callback. They exclude hardware playback latency. Compare modes within a row. The second experiment changed both endpointing and transcript handling. See [method and limits](benchmark/results/SUMMARY.md).
 
 The [historical Lessac measurements](benchmark/results/SUMMARY.md) include selected live turns of 832.7–981.0 ms. For “Continue”, the automated median synthesis TTFA was 27.8 ms. Live resumption took 953.9–1,101.7 ms end to end, including speech endpointing and transcription. Remeasure with Cori before comparing voices.
 

@@ -2,7 +2,7 @@
 
 This directory contains sanitized, reproducible JSON Lines telemetry from local experiments alongside raw methodology notes so external reviewers can inspect turn-level data and re-run comparison summaries locally.
 
-All user-specific machine identifiers, OS uptime clocks (`timestamps_mono`), wall-clock timestamps, raw free-form audio transcripts, and free-form model response strings have been stripped (`benchmark/prompts.json` scripted prompt labels are retained for traceability).
+The Cori exports omit transcripts, replies, absolute paths and clock timestamps. Historical records include scripted prompt labels and fragments of synthetic speech.
 
 ---
 
@@ -52,37 +52,16 @@ uv run python scripts/compare_benchmarks.py \
   --optimized benchmark/results/task1_streaming_optimized.jsonl
 ```
 
-To re-run live/automated benchmarks on your own machine after completing Setup Steps 1–4 in [README.md](../../README.md):
-
-```bash
-# 1. Generate frozen 20-interaction benchmark WAV suite (recordings/benchmark/)
-uv run python scripts/prepare_benchmark_audio.py
-
-# 2. Task 1: Sequential baseline vs. streaming-pipelined benchmark
-uv run python scripts/run_benchmark.py --no-stream-tts
-uv run python scripts/run_benchmark.py --stream-tts
-uv run python scripts/compare_benchmarks.py
-
-# 3. Individual Optimization Ablations (Task 1)
-uv run python scripts/compare_stt_engines.py
-uv run python scripts/benchmark_streaming_stt.py
-uv run python scripts/compare_chunking_modes.py
-uv run python scripts/benchmark_turn_prediction.py
-
-# 4. Task 2: Automated Barge-In & Transient Click Immunity Benchmark (12 Trials)
-uv run python scripts/benchmark_interruption.py --volume 0
-```
-
----
+For new Cori measurements follow the [paired replay instructions](../../README.md#reproduce-offline-comparison--live-benchmarks). New fixtures use the current voice and cannot recreate the historical inputs exactly. The older comparison uses a reconstructed sequential estimate, detailed in section 5.
 
 ## 3. Historical Lessac Task 1 Summary — Turn-Taking Latency (20-Turn Frozen Audio Suite)
 
 ### 3.1 Baseline Sequential vs. Pipelined Streaming (Matched 800 ms VAD Cutoff)
 
 Files: [`task1_baseline.jsonl`](task1_baseline.jsonl) vs [`task1_streaming_optimized.jsonl`](task1_streaming_optimized.jsonl)  
-Dataset: `20` scripted prompts (`benchmark/prompts.json`) spanning Short Snappy, Medium Informational, Long Complex, Pause Stress, Multi-Turn Context, and Acoustic/Phonetic Challenges. Turn 1 (`"Hello."`) is isolated as **Cold Start**; Turns 2–20 (`N = 19`) measure **Steady-State Warm** latency.
+Dataset: `20` scripted prompts (`benchmark/prompts.json`) spanning Short Snappy, Medium Informational, Long Complex, Pause Stress, Multi-Turn Context, and Acoustic/Phonetic Challenges. Turn 1 (`"Hello."`) is shown separately because initial model residency was unverified; Turns 2–20 (`N = 19`) measure **Steady-State Warm** latency.
 
-| Condition | Cold Turn 1 | Warm Min ($N=19$) | Warm Median ($p50$) | Warm Mean | Warm $p95$ (Nearest Rank) |
+| Condition | First turn | Warm Min ($N=19$) | Warm Median ($p50$) | Warm Mean | Warm $p95$ (Nearest Rank) |
 |---|---:|---:|---:|---:|---:|
 | **Sequential Baseline** | `4,602.6 ms` (`4.60 s`) | `1,501.3 ms` (`1.50 s`) | `1,761.2 ms` (`1.76 s`) | `1,766.6 ms` (`1.77 s`) | `2,213.1 ms` (`2.21 s`) |
 | **Streaming Pipelined** | `1,497.8 ms` (`1.50 s`) | `1,268.8 ms` (`1.27 s`) | `1,723.5 ms` (`1.72 s`) | `1,681.5 ms` (`1.68 s`) | `1,863.2 ms` (`1.86 s`) |
@@ -95,24 +74,22 @@ Dataset: `20` scripted prompts (`benchmark/prompts.json`) spanning Short Snappy,
 - LLM Total Generation: `551.2 ms` vs `544.6 ms` (overlapped behind playback in streaming mode)
 - Piper TTS First Chunk (TTFA): `116.2 ms` vs `108.5 ms`
 
-**Why pipelining compresses $p95$ more than median:** Short queries finish generating in ~200–400 ms, leaving little LLM remainder to overlap. Multi-sentence answers (`p95`) take 750–1,200+ ms to decode; sentence streaming begins playback after Sentence 1 and hides the remaining tokens behind speaker playback.
+Streaming can overlap generation and synthesis on longer replies. With 19 subsequent turns, each p95 here is the maximum. One slow result can change the comparison substantially.
 
-### 3.2 Post-Baseline Optimization Ablations (Cumulative Architecture)
+### 3.2 Historical component experiments
+
+Streaming STT measures residual wait after endpointing. Whisper already processed audio while the user was speaking. The phrase experiment adds modeled token arrival time to measured first-chunk synthesis. Neither metric is directly comparable to the paired Cori request timings. Keeping the full silence wait does not establish that all speech was captured.
 
 | Optimization Module | Sanitized Log | Sample Size | Baseline Metric | Optimized Metric | Measured Gain | Accuracy / Safety |
 |---|---|---:|---|---|---|---:|
 | **1. Persistent `whisper-server`** | [`ablation_stt_cli_vs_server.jsonl`](ablation_stt_cli_vs_server.jsonl) | `10` | `507.51 ms` $p50$ (`979.22 ms` $p95$) | `205.42 ms` $p50$ (`434.27 ms` $p95$) | **`-302.1 ms` ($-59.5\%$ $p50$)** | `10 / 10` (`100%`) match |
-| **2. Overlapped `StreamingSTT`** | [`ablation_streaming_stt.jsonl`](ablation_streaming_stt.jsonl) | `10` | `146.36 ms` $p50$ (`357.97 ms` $p95$) | `0.01 ms` $p50$ (`0.02 ms` $p95$) | **`-146.3 ms` ($-100\%$ wait)** | `10 / 10` (`100%`) match |
+| **2. Overlapped `StreamingSTT`** | [`ablation_streaming_stt.jsonl`](ablation_streaming_stt.jsonl) | `10` | `146.36 ms` $p50$ (`357.97 ms` $p95$) | `0.01 ms` $p50$ (`0.02 ms` $p95$) | **`-146.3 ms` (over 99.9% less residual wait)** | `10 / 10` (`100%`) match |
 | **3. Phrase-Level TTS Chunk 1** | [`ablation_phrase_tts.jsonl`](ablation_phrase_tts.jsonl) | `10` | `877.35 ms` $p50$ (`1,585.12 ms` $p95$) | `353.25 ms` $p50$ (`401.97 ms` $p95$) | **`-524.1 ms` ($-59.7\%$ TTFA)** | `3.2` vs `10.8` words chunk 1 |
-| **4. Dynamic `TurnPredictor`** | [`ablation_turn_prediction.jsonl`](ablation_turn_prediction.jsonl) | `20` | `800.0 ms` $p50$ (`800.0 ms` mean) | `288.0 ms` $p50$ (`430.4 ms` mean) | **`-512.0 ms` ($-64.0\%$ $p50$)** | `15/20` fast; `5/20` pause-safe |
+| **4. Dynamic `TurnPredictor`** | [`ablation_turn_prediction.jsonl`](ablation_turn_prediction.jsonl) | `20` | `800.0 ms` $p50$ (`800.0 ms` mean) | `288.0 ms` $p50$ (`430.4 ms` mean) | **`-512.0 ms` ($-64.0\%$ $p50$)** | `15/20` fast; `5/20` retained full wait |
 
 ### 3.3 Live Full-Stack Session & Resumption Telemetry (Observed Live Checks)
 
-With all four optimizations active plus `[4/4]` startup KV pre-warm (`qwen3:4b-instruct`) and Apple CoreAudio `AUVoiceProcessing` hardware AEC on MacBook Air M3:
-- **Live sub-second turns:** Observed `832.7 ms – 981.0 ms` Total Time to Audible Speech on complete queries (e.g., Turn 2 `"What is the capital of Japan?"`: `278.5 ms` fast endpoint + `125.0 ms` overlapped STT + `188.6 ms` TTFT + `105.2 ms` TTFA + `99.0%` KV cache hit = **`881.3 ms`**; `139.7 ms` overlap advantage).
-- **Zero-LLM Overlap Resumption (`"Continue."`):** Automated suite median TTFA **`27.8 ms`** (`100%` LLM bypass); live microphone sessions observed **`953.9 ms – 1,101.7 ms`** end-to-end (`795–798 ms` safe endpoint + `92–97 ms` STT + `0.0 ms` TTFT + `53.9–208.5 ms` TTFA).
-
----
+Selected historical live turns on a MacBook Air M3 reported 832.7–981.0 ms to software playback handoff. For “Continue”, the isolated median time to first synthesized audio was 27.8 ms. Live resumption including endpointing and transcription took 953.9–1,101.7 ms. These examples lack a published turn-level distribution and do not establish typical Cori performance.
 
 ## 4. Task 2 interruption and recovery
 
@@ -141,22 +118,12 @@ Executed against live PortAudio / CoreAudio output stream using `PiperVoice` pas
 | **Barge-In Detection Rate** | **`10 / 10 (100.0%)`** | Short, medium, and long passages at early/mid/late injection offsets |
 | **Transient Noise Rejection** | **`2 / 2 (100.0%)`** | Both `64 ms` noise bursts rejected without false abort |
 | **Minimum $T_{\text{interrupt}}$** | **`244.32 ms`** | First qualifying VAD decision to abort return |
-| **Median $T_{\text{interrupt}}$ ($p50$)** | **`255.23 ms`** | Sustained watermark (`141.11 ms` med) + CoreAudio HAL abort (`112.14 ms` med) |
+| **Median $T_{\text{interrupt}}$ ($p50$)** | **`255.23 ms`** | Median of per-trial totals |
 | **Mean $T_{\text{interrupt}}$** | **`254.36 ms`** | Watermark `141.04 ms` + HAL abort `113.31 ms` |
 | **95th Percentile / Max $T_{\text{interrupt}}$** | **`264.19 ms`** | $N=10$ nearest-rank $p95$ equals max |
 
-**Hardware-Coupled & Post-Stage 17 Enhancements:**
-- **Raised-cosine click-free abort:** `12.0 ms` half-Hanning fade truncates hardware buffer in `0.08 ms` (`CoreAudioVPIO` C taper `8.25 µs`), reducing high-frequency (`3–8 kHz`) click harmonic splatter by `82.6 dB`.
-- **Two-tier backchannel discrimination (`0.62` Silero threshold, `150 ms`-padded micro-STT, `320 ms` progressive peek / `650 ms` ceiling):** Live speaker tests demonstrated `258–451 ms` volume duck & full recovery with `0` dropped syllables on *"Yeah."* / *"Right."*, `71.3 ms` lexical barge-in abort on *"and"*, `38.8 ms` pre-playback turn collision abort, and `42/42` continuer vs `21/21` abort classification accuracy.
+## 5. Timing limits
 
----
-
-## 5. Methodology, Definitions & Honest Limitations
-
-1. **Clock Certainty Taxonomy (`timestamp_certainty`):**
-   - `observed`: Direct `time.perf_counter()` CPU monotonic timestamps (`speech_start`, `last_speech_sample`, `endpoint_decision`, `stt_*`, `llm_*`, `tts_*`, `playback_finished`).
-   - `estimated`: Software handoff into PortAudio / CoreAudio rings (`playback_onset`); physical acoustic emission trails ring submission by OS mixer / DAC / Bluetooth A2DP latency (~5–20 ms wired/built-in, ~50–150 ms Bluetooth).
-   - `manually_annotated`: Offline waveform RMS verification via `scripts/analyze_waveform_timing.py`.
-2. **Legacy Field Note in `task1_baseline.jsonl`:** In the Stage 9 sequential baseline log (`task1_baseline.jsonl`), the logger field `durations_ms.total_time_to_audible_speech_ms` recorded negative/shifted differences (e.g., `-167.37 ms` on Turn 2) because early replay anchored simulated `t_last_speech` after `simulate_vad_stream()` relative to wall `perf_counter()`. `scripts/compare_benchmarks.py` explicitly computes true sequential latency as `endpointing_delay_ms + stt_latency_ms + llm_total_ms + tts_ttfa_ms`. Raw `durations_ms` values are preserved unedited in `task1_baseline.jsonl` for transparency.
-3. **Small Sample Statistical Limits ($N=19$, $N=10$):** Under nearest-rank $p95 = \lceil 0.95 N \rceil$, both $N=19$ and $N=10$ evaluate $p95$ at rank $N$ (equal to the sample maximum). Median ($p50$) and mean values reflect central tendency cleanly, while formal production tail SLAs require $N \ge 100$ diverse speakers and real-room noise conditions.
-4. **Statistical Stimulus Domain:** Automated benchmarks use synthetic Piper speech and fixed prompts (`benchmark/prompts.json`) for apples-to-apples repeatability; hardware acoustic coupling, prosody variations, and natural human pauses were additionally validated via live microphone/speaker test runs on Apple Silicon M3.
+- Live software timestamps use a monotonic clock. In replay, speech and endpoint times come from audio frames, even where older records label them observed. A software handoff or callback cannot establish acoustic onset.
+- The historical sequential replay mixed simulated and wall-clock timestamps. Some totals are negative. The legacy comparison reconstructs an estimate from endpoint delay, STT, full generation and time to first synthesized chunk. It omits subsequent synthesis and device buffering. Historical streaming uses its logged onset estimate. Treat the difference as indicative. The Cori comparison uses a shared callback definition for both paths.
+- Nearest-rank p95 equals the maximum for 10, 17 or 19 trials and the second largest for 20. These small scripted samples do not represent a range of rooms, speakers or hardware.
