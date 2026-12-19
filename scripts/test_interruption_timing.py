@@ -100,6 +100,8 @@ class TimingTests(unittest.TestCase):
                 pipeline.cancel_event.wait(timeout=0.5)
             self.calls.append(len(args[0]))
             word = next(replies)
+            if isinstance(word, Exception):
+                raise word
             if isinstance(word, tuple):
                 word, delay = word
                 time.sleep(delay)
@@ -109,6 +111,54 @@ class TimingTests(unittest.TestCase):
             result = pipeline.execute_text_turn("Test.", vad=vad, audio_backend=backend)
         self.assertFalse(result["classification_error"])
         return result
+
+    def test_recover_command_with_gap_and_keep_audio(self):
+        m = self.sustained([1] * 4 + [0] * 6 + [1] * 5, ["", "stop"])
+        self.assertEqual(self.calls, [2048, 15 * 512])
+        self.assertTrue(m["recovered_command"])
+        self.assertEqual(len(m["interruption_audio_frames"]), 15)
+        self.assertEqual(m["interruption_transcript"], "stop")
+
+    def test_non_command_recovery_falls_back_to_fragment(self):
+        m = self.sustained([1] * 4 + [0] + [1] * 5, ["", "uh-uh", "uh"])
+        self.assertTrue(m["short_filler_suppressed"])
+        self.assertFalse(m["interrupted"])
+        self.assertEqual(self.calls, [2048, 5120, 2560])
+
+    def test_expires_after_six_gap_frames(self):
+        m = self.sustained([1] * 4 + [0] * 7 + [1] * 5, ["", "yeah"])
+        self.assertIsNone(m["recovery_ms"])
+        self.assertEqual(self.calls, [2048, 2560])
+
+    def test_newer_burst_invalidates_recovery(self):
+        m = self.sustained([1] * 4 + [0] * 2 + [1] * 5 + [0] * 2 + [1] * 4,
+                           ["", ("stop", 0.05), "yeah"])
+        self.assertFalse(m["interrupted"])
+        self.assertFalse(m["recovered_command"])
+
+    def test_reuse_preview_on_recovery_miss(self):
+        m = self.sustained([1] * 4 + [0] * 2 + [1] * 10, ["", "yeah", "uh-uh"])
+        self.assertEqual(self.calls, [2048, 5120, 8192])
+        self.assertFalse(m["interrupted"])
+        self.assertTrue(m["backchannel_detected"])
+
+    def test_recovery_failure_preserves_fragment(self):
+        m = self.sustained([1] * 4 + [0] * 2 + [1] * 5, ["", RuntimeError("offline"), "wait"])
+        self.assertTrue(m["recovery_error"])
+        self.assertFalse(m["recovered_command"])
+        self.assertEqual(m["interruption_transcript"], "wait")
+        self.assertEqual(len(m["interruption_audio_frames"]), 5)
+
+    def test_unavailable_context_never_blocks_current_command(self):
+        m = self.sustained([1] * 4 + [0] + [1] * 4, [("", 0.12), "stop"])
+        self.assertEqual(self.calls, [2048, 2048])
+        self.assertFalse(m["recovered_command"])
+        self.assertEqual(m["interruption_transcript"], "stop")
+
+    def test_playback_ends_before_recovery_returns(self):
+        m = self.sustained([1] * 4 + [0] * 2 + [1] * 4, ["", ("stop", 0.15)])
+        self.assertFalse(m["interrupted"])
+        self.assertIsNotNone(m["recovery_ms"])
 
     def test_identical_preview_reuses_inflight_result_with_final_policy(self):
         m = self.sustained([1] * 10, [("hello", 0.03), "hello"])

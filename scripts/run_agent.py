@@ -1286,6 +1286,9 @@ class VoiceAgentCoordinator:
             collector.set_metadata(
                 "short_filler_suppressed", bool(stream_metrics.get("short_filler_suppressed", False))
             )
+            for key in ("recovered_command", "recovery_error", "recovery_ms"):
+                if key in stream_metrics:
+                    collector.set_metadata(key, stream_metrics[key])
             spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
             if stream_metrics.get("interrupted"):
                 interrupt_lat = stream_metrics.get("interruption_latency_ms", 0.0)

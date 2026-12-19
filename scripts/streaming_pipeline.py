@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import CancelledError, Future
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 import queue
@@ -598,6 +599,7 @@ class StreamingPipeline:
                                 restore_pending |= restore
                                 if (restore_pending and not pending_decisions
                                         and not interruption_data["detected"]
+                                        and not monitor_stop.is_set()
                                         and not self.cancel_event.is_set()
                                         and interruption_data["t_onset"] is None):
                                     interruption_data["t_restore_requested"] = time.perf_counter()
@@ -606,10 +608,18 @@ class StreamingPipeline:
 
                         preview: tuple[list[np.ndarray], Future[ClassificationResult]] | None = None
 
+                        # At 32 ms/frame retain two short bursts, six intervening
+                        # frames and the first negative frame that closes the burst.
+                        max_gap_frames = 6  # 192 ms at 16 kHz
+                        recent: deque[np.ndarray] = deque(maxlen=2 * peek_frames + max_gap_frames)
+                        frame_index = 0
+                        previous_empty: tuple[int, int, float] | None = None
+                        latest_end = 0
+
                         def _spawn_classifier(
                             frames: list[np.ndarray], onset: float, *, is_peek: bool
                         ) -> None:
-                            nonlocal pending_decisions, preview
+                            nonlocal pending_decisions, preview, previous_empty, latest_end
                             # Snapshot the samples now. The burst list can grow until
                             # silence, so a late winning preview retains its full audio.
                             frame_count = len(frames)
@@ -622,8 +632,19 @@ class StreamingPipeline:
                                 shared = preview[1]
                             with state_lock:
                                 pending_decisions += 1
+                                end = frame_index - 1
+                                context = None
+                                if not is_peek:
+                                    latest_end = end
+                                    if previous_empty and frame_count <= peek_frames:
+                                        start, prior_end, prior_onset = previous_empty
+                                        gap = end - frame_count - prior_end
+                                        if 1 <= gap <= max_gap_frames and end - start < len(recent):
+                                            context = (list(recent)[-(end - start + 1):-1], prior_onset)
+                                    previous_empty = None
 
                             def _worker() -> None:
+                                nonlocal previous_empty
                                 try:
                                     if is_impulsive_transient(audio_data, sample_rate=VAD_SAMPLE_RATE)[0]:
                                         return
@@ -631,20 +652,46 @@ class StreamingPipeline:
                                     if detector is None:
                                         return
 
-                                    # Reuse inference only. Final decisions have different
-                                    # rules for single words and volume restoration.
+                                    decision_frames, decision_onset = frames, onset
+                                    res = None
                                     if shared is not None and not is_peek:
                                         try:
                                             res = shared.result()
                                         except CancelledError:
-                                            # A failed preview still deserves a final attempt.
-                                            res = detector.classify_audio(audio_data, sample_rate=16000)
-                                    else:
+                                            pass  # Retry a failed preview below.
+                                    if context and (monitor_stop.is_set() or self.cancel_event.is_set()):
+                                        return
+                                    # Try the combined waveform first. Only an explicit
+                                    # command can replace the normal fragment decision.
+                                    if context and (res is None or res.intent != "abort_command"):
+                                        combined, earlier = context
+                                        started = time.perf_counter()
+                                        try:
+                                            candidate = detector.classify_audio(
+                                                np.concatenate(combined), sample_rate=16000
+                                            )
+                                        except Exception:
+                                            interruption_data["recovery_error"] = True
+                                        else:
+                                            with state_lock:
+                                                if (monitor_stop.is_set() or self.cancel_event.is_set()
+                                                        or latest_end != end or interruption_data["t_onset"] is not None):
+                                                    return
+                                                if candidate.intent == "abort_command":
+                                                    res = candidate
+                                                    decision_frames, decision_onset = combined, earlier
+                                        finally:
+                                            interruption_data["recovery_ms"] = (time.perf_counter() - started) * 1000
+                                    if res is None:
                                         res = detector.classify_audio(audio_data, sample_rate=16000)
-                                        if shared is not None:
+                                        if shared is not None and is_peek:
                                             shared.set_result(res)
                                     if self.cancel_event.is_set():
                                         return
+                                    if not is_peek and not context and not res.word_count and frame_count < peek_frames:
+                                        with state_lock:
+                                            if latest_end == end:
+                                                previous_empty = (end - frame_count, end, onset)
 
                                     # A short isolated filler is insufficient evidence to
                                     # take the floor. Do not record it as agreement or
@@ -690,11 +737,17 @@ class StreamingPipeline:
                                     should_cancel = False
                                     with state_lock:
                                         if not interruption_data["detected"] and not self.cancel_event.is_set():
+                                            if context and (monitor_stop.is_set() or latest_end != end
+                                                            or interruption_data["t_onset"] is not None):
+                                                return
                                             interruption_data["detected"] = True
                                             interruption_data["pre_playback_collision"] = False
                                             interruption_data["t_abort"] = time.perf_counter()
-                                            interruption_data["decision_onset"] = onset
-                                            interruption_data["decision_frames"] = frames
+                                            interruption_data["recovered_command"] = decision_frames is not frames
+                                            interruption_data["decision_onset"] = decision_onset
+                                            interruption_data["decision_frames"] = decision_frames
+                                            # A recovered window includes a gap. Only the
+                                            # current positive run was sustained speech.
                                             live_frames = len(frames)
                                             interruption_data["sustained_ms"] = live_frames * 32.0
                                             interruption_data["interruption_type"] = "lexical_barge_in"
@@ -719,6 +772,7 @@ class StreamingPipeline:
                             t_worker.start()
 
                         def monitor_mic() -> None:
+                            nonlocal frame_index, latest_end, previous_empty
                             try:
                                 sustained_frames = 0
                                 is_pre_playback = True
@@ -735,6 +789,9 @@ class StreamingPipeline:
                                         with state_lock:
                                             interruption_data["audio_frames"] = []
                                             interruption_data["t_onset"] = None
+                                            recent.clear()
+                                            latest_end = -1
+                                            previous_empty = None
                                         monitor_paused_ack.set()
                                         time.sleep(0.02)
                                         continue
@@ -757,6 +814,9 @@ class StreamingPipeline:
                                         with state_lock:
                                             interruption_data["audio_frames"] = []
                                             interruption_data["t_onset"] = None
+                                            recent.clear()
+                                            latest_end = -1
+                                            previous_empty = None
                                         monitor_paused_ack.set()
                                         continue
                                     if monitor_stop.is_set() or not backend.is_running():
@@ -771,6 +831,8 @@ class StreamingPipeline:
                                                     interruption_data["audio_frames"].append(chunk_flat)
                                         break
 
+                                    frame_index += 1
+                                    recent.append(chunk_flat)
                                     prob = vad.step(chunk_flat)
 
                                     # Reject crisp broadband mechanical clicks/pops before engaging ducking/barge-in
@@ -1026,6 +1088,8 @@ class StreamingPipeline:
                 metrics["interruption_audio_frames"] = carryover_frames
 
         metrics["short_filler_suppressed"] = interruption_data.get("short_filler_suppressed", False)
+        for key in ("recovered_command", "recovery_error", "recovery_ms"):
+            metrics[key] = interruption_data.get(key, None if key == "recovery_ms" else False)
         metrics["classification_error"] = interruption_data.get("classification_error", False)
         metrics["ducked"] = interruption_data.get("ducked", False)
         metrics["t_ducked"] = interruption_data.get("t_ducked")
