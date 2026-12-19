@@ -92,6 +92,7 @@ class StreamingSTT:
                 text, _, _ = transcribe(
                     audio_to_transcribe,
                     server_url=self.server_url,
+                    speech_confirmed=True,
                     allow_cli_fallback=False,
                 )
             except Exception:
@@ -102,6 +103,7 @@ class StreamingSTT:
                 text, _, _ = transcribe(
                     audio_to_transcribe,
                     server_url=self.server_url,
+                    speech_confirmed=True,
                     allow_cli_fallback=True,
                 )
 

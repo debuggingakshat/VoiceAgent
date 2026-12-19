@@ -1055,7 +1055,7 @@ class VoiceAgentCoordinator:
         else:
             if self.verbose:
                 print(f"[State: TRANSCRIBING] Transcribing {audio_dur_sec:.2f}s audio with Whisper...")
-            transcript, stt_latency_ms, stt_engine = transcribe(captured_audio)
+            transcript, stt_latency_ms, stt_engine = transcribe(captured_audio, speech_confirmed=True)
 
         t_stt_end = time.perf_counter()
         collector.record_event(EventName.STT_END, t_stt_end)

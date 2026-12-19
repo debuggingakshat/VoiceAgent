@@ -342,6 +342,7 @@ def transcribe(
     no_speech_threshold: float = 0.60,
     *,
     token_scores: list[float] | None = None,
+    speech_confirmed: bool = False,
 ) -> tuple[str, float, str]:
     """Return (clean_text, latency_ms, engine_used) for a path or NumPy array.
 
@@ -401,6 +402,24 @@ def transcribe(
                 raw_text = transcribe_via_cli(Path(temp.name), timeout=max(30.0, timeout))
         else:
             raw_text = transcribe_via_cli(wav_path, timeout=max(30.0, timeout))
+
+    # Short courtesies are also common silence artifacts. Only override the
+    # text-only filter for endpointed speech with explicit segment evidence.
+    if (speech_confirmed and engine_used.startswith("whisper-server")
+            and re.fullmatch(r"thank you(?: very much)?[.!]*", raw_text.strip(), re.I)):
+        try:
+            _, _, evidence = transcribe_via_server_detailed(
+                wav_bytes, server_url=server_url, timeout=timeout, response_format="verbose_json",
+            )
+        except (URLError, TimeoutError, ValueError, TypeError, AttributeError):
+            evidence = []
+        if len(evidence) == 1 and isinstance(evidence[0], dict):
+            segment = evidence[0]
+            score = segment.get("no_speech_prob")
+            if (isinstance(score, (int, float)) and not isinstance(score, bool)
+                    and 0 <= score < no_speech_threshold
+                    and str(segment.get("text", "")).strip().casefold() == raw_text.strip().casefold()):
+                return raw_text.strip(), (time.perf_counter() - t0) * 1000, engine_used
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
     clean_text = clean_transcript(
