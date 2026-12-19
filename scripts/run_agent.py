@@ -1283,6 +1283,9 @@ class VoiceAgentCoordinator:
             if tool_calls_exec:
                 collector.set_metadata("tool_calls_executed", tool_calls_exec)
                 collector.set_metadata("tool_steps", len(tool_calls_exec))
+            collector.set_metadata(
+                "short_filler_suppressed", bool(stream_metrics.get("short_filler_suppressed", False))
+            )
             spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
             if stream_metrics.get("interrupted"):
                 interrupt_lat = stream_metrics.get("interruption_latency_ms", 0.0)

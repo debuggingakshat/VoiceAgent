@@ -193,16 +193,17 @@ class BackchannelDetector:
             )
 
         # Case 2: Turn-seizing abort command word detected (e.g. "wait", "stop", "no", "yeah, but...")
-        for w in words:
-            if w in self.abort_commands:
-                return ClassificationResult(
-                    is_backchannel=False,
-                    intent="abort_command",
-                    transcript=text,
-                    confidence=0.95,
-                    latency_ms=latency_ms,
-                    word_count=word_count,
-                )
+        # Match whole phrases at token boundaries, including "hang on" and "one sec".
+        padded = f" {clean} "
+        if any(f" {command} " in padded for command in self.abort_commands):
+            return ClassificationResult(
+                is_backchannel=False,
+                intent="abort_command",
+                transcript=text,
+                confidence=0.95,
+                latency_ms=latency_ms,
+                word_count=word_count,
+            )
 
         # Case 3: Exact match for multi-word continuer phrase (e.g. "uh huh", "i see", "makes sense")
         if clean in self.continuers:

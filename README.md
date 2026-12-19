@@ -99,6 +99,7 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 ### 4. Two-Tier Semantic Backchannel vs. Barge-In Discrimination
 - During playback, detected speech lowers the volume to 25%. A local transcription of the first 320 ms can trigger an early interruption.
 - The default sustained-speech threshold rounds to 20 frames (640 ms). If the preview recognizes an acknowledgement such as “yeah” before that cutoff, the same burst gets up to 10 more frames (960 ms total). A completed burst can still trigger a lexical interruption. The next burst starts with the original threshold.
+- During playback, an isolated “uh” shorter than 320 ms restores volume without counting as agreement. A longer hesitation or a distinct “huh?” can still interrupt.
 - Short acknowledgements can be mistranscribed. A late or missing preview leaves the ordinary threshold in effect.
 
 ### 5. Zero-LLM Conversational Resumption & Overlap Rewind

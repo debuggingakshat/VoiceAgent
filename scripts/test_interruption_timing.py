@@ -125,6 +125,23 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(m["interruption_transcript"], "stop")
         self.assertEqual(len(m["interruption_audio_frames"]), 5)
 
+    def test_short_filler_restores_without_claiming_agreement(self):
+        m = self.sustained([1] * 5, ["uh"])
+        self.assertFalse(m["interrupted"])
+        self.assertFalse(m["backchannel_detected"])
+        self.assertTrue(m["short_filler_suppressed"])
+        self.assertIsNotNone(m["t_restore_requested"])
+
+    def test_filler_does_not_mask_next_stop(self):
+        m = self.sustained([1] * 5 + [0] * 3 + [1] * 5, ["uh", "stop"])
+        self.assertEqual(m["interruption_transcript"], "stop")
+
+    def test_filler_rule_is_narrow(self):
+        for word in ("no", "huh", "uh-uh", "uh stop", "uh-oh"):
+            with self.subTest(word=word):
+                self.assertTrue(self.sustained([1] * 5, [word])["interrupted"])
+        self.assertTrue(self.sustained([1] * 10, ["uh"])["interrupted"])
+
     def test_long_acknowledgement_finishes(self):
         m = self.sustained([1] * 28, ["yeah", "yeah"])
         self.assertTrue(m["backchannel_detected"])

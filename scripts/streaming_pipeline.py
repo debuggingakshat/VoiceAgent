@@ -646,6 +646,19 @@ class StreamingPipeline:
                                     if self.cancel_event.is_set():
                                         return
 
+                                    # A short isolated filler is insufficient evidence to
+                                    # take the floor. Do not record it as agreement or
+                                    # extend the next burst's acoustic threshold.
+                                    if (
+                                        not is_peek
+                                        and frame_count < peek_frames
+                                        and res.intent == "single_word_barge_in"
+                                        and BackchannelDetector.normalize_text(res.transcript) == "uh"
+                                    ):
+                                        with state_lock:
+                                            interruption_data["short_filler_suppressed"] = True
+                                        return
+
                                     if res.is_backchannel:
                                         if is_peek:
                                             # A late result must never protect the next burst.
@@ -1012,6 +1025,7 @@ class StreamingPipeline:
                 metrics["interruption_audio"] = np.concatenate(carryover_frames)
                 metrics["interruption_audio_frames"] = carryover_frames
 
+        metrics["short_filler_suppressed"] = interruption_data.get("short_filler_suppressed", False)
         metrics["classification_error"] = interruption_data.get("classification_error", False)
         metrics["ducked"] = interruption_data.get("ducked", False)
         metrics["t_ducked"] = interruption_data.get("t_ducked")

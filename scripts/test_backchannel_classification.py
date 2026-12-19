@@ -146,7 +146,10 @@ def test_1_lexical_taxonomy_matrix() -> bool:
     for word in ("Tao", "Top", "talk"):
         result = detector.classify_text(word)
         assert result.intent == "single_word_barge_in" and result.word_count == 1
-    assert detector.classify_text("Stop!").intent == "abort_command"
+    for phrase in ("Stop!", "please hang on", "one sec", "excuse me"):
+        assert detector.classify_text(phrase).intent == "abort_command"
+    assert detector.classify_text("someone second").intent != "abort_command"
+    assert not detector.classify_text("uh-uh").is_backchannel
     assert detector.classify_text("blue sky").intent == "multiword_barge_in"
 
     # Negative Commands (Turn-Stealing / Abort Imperatives / Substantive Queries)
