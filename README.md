@@ -54,7 +54,7 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
    │    Ollama (Qwen 4B)       │                 │
    │ Streaming Tools & Chat    │                 │
    └─────────────┬─────────────┘                 │
-                 │ (Allowlisted Tool Gate)       │ (TTFA: 27.8 ms)
+                 │ (Allowlisted Tool Gate)       │ (Saved text)
                  ▼ (Read / Yes-No Confirm)       │
    ┌───────────────────────────┐                 │
    │  Local Tool & Timer Engine│                 │
@@ -64,8 +64,8 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
                  └───────────────┬───────────────┘
                                  │
          ┌───────────────────────┴───────────────────────────────────────────────┐
-         │              Piper Neural TTS (en_US-lessac-medium ONNX)              │
-         │          Pipelined Streaming Synthesis (> 30x Real-Time)              │
+         │                  Piper Neural TTS (Cori Medium ONNX)                  │
+         │               Pipelined Streaming Synthesis at 22,050 Hz              │
          └───────────────────────────────┬───────────────────────────────────────┘
                                          │
          ┌───────────────────────────────┴───────────────────────────────────────┐
@@ -103,9 +103,9 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 - Short acknowledgements can be mistranscribed. A late or missing preview leaves the ordinary threshold in effect.
 
 ### 5. Zero-LLM Conversational Resumption & Overlap Rewind
-- When interrupted accidentally, saying *"continue"*, *"go on"*, or *"what were you saying?"* triggers an instant fast-path:
-  - Rewinds a 3-word overlap anchor: *"As I was saying, [3 words] ... [residual]"*.
-  - Bypasses Ollama inference completely (**100% LLM bypass**), starting playback in a median TTFA of **$27.8\text{ ms}$** and saving ~1,200 ms of round-trip latency.
+- A short pause request such as “Yeah, but hold on” preserves the interrupted reply. A new question clears it.
+- “Continue” or “Go on” sends the saved remainder directly to Piper, with up to three words of overlap. The cutoff is estimated from playback progress. Only text already generated can be resumed.
+- Run `uv run python scripts/test_conversational_resumption.py` to measure warm synthesis time to first audio with playback disabled. This excludes device latency and does not measure time saved relative to an LLM request.
 
 ### 6. Cognitive NLP: Disfluency & False-Start Self-Correction
 - Grounds spontaneous speech repairs in the Levelt/Shriberg linguistic model:
@@ -152,7 +152,7 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 | **Speech Detection (VAD)** | [Silero VAD v6.2.1](https://github.com/snakers4/silero-vad/tree/v6.2.1) ONNX | 0.068 ms frame inference (< 0.25% CPU) |
 | **Speech-to-Text (STT)** | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `base.en` | Persistent whisper-server process on localhost (~150 ms) |
 | **Language Model (LLM)** | [Ollama](https://ollama.ai) (`qwen3:4b-instruct`) | Streaming token generator (~45 tok/sec) |
-| **Speech Synthesis (TTS)** | [Piper TTS](https://github.com/OHF-Voice/piper1-gpl) (`lessac-medium`) | Neural ONNX synthesis (> 30x real-time; TTFA < 30ms) |
+| **Speech Synthesis (TTS)** | [Piper TTS](https://github.com/OHF-Voice/piper1-gpl) (`cori-med.onnx`) | Local British English synthesis at 22,050 Hz |
 
 ---
 
@@ -214,16 +214,26 @@ curl -fL -o models/vad/silero_vad.onnx \
 echo '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3  models/vad/silero_vad.onnx' | shasum -a 256 -c -
 ```
 
-**Before downloading Lessac Medium**, review the [voice terms](#lessac-medium). The model and its configuration are separate from the VoiceAgent source release.
+Download [Bryce Beattie’s original Cori Medium](#cori-medium) and its matching configuration. Keep both files together. The checksums below identify the pair tested with VoiceAgent.
 
 ```bash
-# Piper TTS lessac-medium voice & configuration
-curl -L -o models/piper/en_US-lessac-medium.onnx \
-  https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx
-
-curl -L -o models/piper/en_US-lessac-medium.onnx.json \
-  https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
+curl -fL -o models/piper/cori-med.onnx https://sfo3.digitaloceanspaces.com/bkmdls/cori-med.onnx
+curl -fL -o models/piper/cori-med.onnx.json https://sfo3.digitaloceanspaces.com/bkmdls/cori-med.onnx.json
+shasum -a 256 -c - <<'EOF'
+1899f98e5fb8310154f3c2973f4b8a929ba7245e722b3d3a85680b833d95f10d  models/piper/cori-med.onnx
+4e4e862c06be95e268cb2edeb18eed39b4fc51c515d808ed3c51404f20e96fea  models/piper/cori-med.onnx.json
+EOF
 ```
+
+Both files should report `OK`. Test synthesis locally without playing audio.
+
+```bash
+uv run --frozen python scripts/synthesize_speech.py --no-play "Hello from Cori."
+```
+
+At voice startup, the loader checks both files and validates the configuration. For Cori, it also compares both SHA-256 checksums above. A mismatch can mean an incomplete download, a modified configuration or a different release. Restore the matching pair using the URLs above. Keep custom voices under distinct filenames with the JSON next to the model (for example, `custom.onnx` and `custom.onnx.json`). For other voices, the loader checks the model interface and configuration, but cannot establish that two structurally compatible files came from the same release.
+
+To select another reply voice, pass `--piper-model PATH` to `run_agent.py` or `run_benchmark.py`. Standalone synthesis uses `--model PATH`. For paired benchmarks, reuse the same input WAVs when changing the reply voice.
 
 ### Step 4: Pull Local LLM Model
 Pull the quantized local Qwen model cleanly once (live mode auto-starts `ollama serve` on loopback and pre-warms the KV cache at startup unless `--no-warm-llm` is passed):
@@ -240,6 +250,16 @@ uv run python scripts/check_environment.py
 ---
 
 ## Running VoiceAgent
+
+### Offline startup
+
+Complete setup once while online, including Python dependencies, native builds and all model downloads. From the project root, start a local conversation with:
+
+```bash
+OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live
+```
+
+Keep loopback available for Whisper (port 8080) and Ollama (port 11434). The flag `--offline` applies to uv. The environment variable applies to an Ollama server started by this command. It does not reconfigure an existing server or block network access for other tools. If model warm-up fails, check `ollama list` for `qwen3:4b-instruct` and inspect the startup message before relying on live replies.
 
 ### Interactive Launcher Menu (Recommended)
 Launch the interactive `↑`/`↓` arrow-key menu:
@@ -418,13 +438,18 @@ uv run python scripts/test_transcript_rag.py
 Sanitized raw JSON Lines datasets and methodology notes for both tasks live under [benchmark/results/](benchmark/results/SUMMARY.md).
 
 ### Reproduce Offline Comparison & Live Benchmarks
+
+A fixture is a saved WAV that plays the user's part. Keep the same files for both runs. Historical Task 1 results used Lessac Medium for replies. The original fixture generator also defaulted to Lessac, but it allowed overrides and saved no per-file voice record. Legacy inputs are therefore labeled unknown.
+
+New sets default to Cori Medium. The generator records the input model, configuration, prompt manifest and WAV hashes in a local `fixtures.json`. The runner checks the manifest and audio against that record and logs reply identity separately. Use `--model` during generation to select the input voice and `--piper-model` during benchmarking to select the reply voice. To create a separate set, supply a fresh `--output-dir` under `recordings/` and pass that same directory as `--audio-dir` to both runs.
+
 ```bash
 # Reproduce Task 1 baseline vs. streaming comparison directly from tracked sanitized records
 uv run python scripts/compare_benchmarks.py \
   --baseline benchmark/results/task1_baseline.jsonl \
   --optimized benchmark/results/task1_streaming_optimized.jsonl
 
-# Re-generate synthetic benchmark WAVs and run live benchmarks locally
+# Generate once on a fresh checkout. Skip generation when reusing existing inputs.
 uv run python scripts/prepare_benchmark_audio.py
 uv run python scripts/run_benchmark.py --no-stream-tts
 uv run python scripts/run_benchmark.py --stream-tts
@@ -435,7 +460,7 @@ uv run python scripts/compare_stt_engines.py
 uv run python scripts/benchmark_streaming_stt.py
 uv run python scripts/compare_chunking_modes.py
 uv run python scripts/benchmark_turn_prediction.py
-uv run python scripts/benchmark_interruption.py
+uv run python scripts/benchmark_interruption.py --volume 0
 ```
 
 ### Summary of Measured Results (Apple Silicon M3)
@@ -448,9 +473,9 @@ uv run python scripts/benchmark_interruption.py
 | **Opt 2: Overlapped `StreamingSTT`** | `10` | `146.4 ms` $p50$ | `0.01 ms` $p50$ (`0.02` $p95$) | **`-100%`** post-endpoint wait | [`ablation_streaming_stt.jsonl`](benchmark/results/ablation_streaming_stt.jsonl) |
 | **Opt 3: Phrase TTS (Chunk 1)** | `10` | `877.4 ms` $p50$ | `353.3 ms` $p50$ (`402.0` $p95$) | **`-59.7%`** TTFA (`3.2` words) | [`ablation_phrase_tts.jsonl`](benchmark/results/ablation_phrase_tts.jsonl) |
 | **Opt 4: Dynamic `TurnPredictor`** | `20` | `800.0 ms` static | `288.0 ms` $p50$ (`430.4` mean) | **`-64.0%`** $p50$ (`5/5` pause-safe) | [`ablation_turn_prediction.jsonl`](benchmark/results/ablation_turn_prediction.jsonl) |
-| **Task 2: Barge-In & Click Safety** | `12` | `—` | **`255.2 ms` $p50$** (`264.2` $p95$) | **`10/10` aborts; `2/2` clicks ignored** | [`task2_interruption.jsonl`](benchmark/results/task2_interruption.jsonl) |
+| **Task 2: Cori, muted PortAudio callback** | `12` | `—` | **`266.33 ms` median** (`275.13 ms` p95), VAD decision to abort return | **`10/10` aborts, `2/2` noise bursts ignored** | [Trials](benchmark/results/task2_cori_callback.jsonl) · [Method and limits](benchmark/results/SUMMARY.md) |
 
-*With all optimizations + `[4/4]` startup KV cache warming active on Apple Silicon M3, live speaker/microphone conversations consistently achieve **`832.7 ms – 981.0 ms`** audible response latency and **`27.8–54 ms` TTFA** on Zero-LLM `"Continue."` resumption (see [benchmark/results/SUMMARY.md](benchmark/results/SUMMARY.md) for methodology, clock certainty, and statistical caveats).*
+The [historical Lessac measurements](benchmark/results/SUMMARY.md) include selected live turns of 832.7–981.0 ms. For “Continue”, the automated median synthesis TTFA was 27.8 ms. Live resumption took 953.9–1,101.7 ms end to end, including speech endpointing and transcription. Remeasure with Cori before comparing voices.
 
 ---
 
@@ -553,8 +578,12 @@ Run `uv tree --frozen --no-dev` to inspect indirect runtime dependencies. Before
 
 The optional CMake build compiles WebRTC AEC3 and miniaudio into the same shared library. This repository ships the bridge source and build instructions. If distributing the compiled library, include the WebRTC copyright, conditions and disclaimer in accompanying materials, respect the non-endorsement clause and review the Ooura FFT and JsonCpp notices. The pinned extraction references a missing `PATENTS` file. Verify which [upstream patent grant](https://webrtc.googlesource.com/src/+/refs/heads/main/PATENTS) applies to that revision before shipping binaries.
 
+#### Cori Medium
+
+VoiceAgent uses [Bryce Beattie’s original Cori Medium](https://brycebeattie.com/files/tts/), trained for 640 epochs on approximately 24 hours of LibriVox recordings. The creator lists the voice as public domain. The model and configuration are downloaded separately. The [newer Cori Medium release](https://huggingface.co/rhasspy/piper-voices/blob/main/en/en_GB/cori/medium/MODEL_CARD) has different training provenance.
+
 #### Lessac Medium
 
-The current default voice is `en_US-lessac-medium` from `piper-voices` v1.0.0. The [voice-specific model card](https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/en/en_US/lessac/medium/MODEL_CARD) links to the [Blizzard 2013 agreement](https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html). Section 1.1 limits use of the original recordings and associated materials to research and excludes commercial use.
+The [historical benchmarks](benchmark/results/SUMMARY.md) used `en_US-lessac-medium` from `piper-voices` v1.0.0. The [voice-specific model card](https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/en/en_US/lessac/medium/MODEL_CARD) links to the [Blizzard 2013 agreement](https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html). Section 1.1 limits use of the original recordings and associated materials to research and excludes commercial use.
 
 The collection’s MIT label and the dataset agreement leave the terms for redistributing this trained model or publishing synthesized audio unclear. Verify permissions for your intended use before sharing either. VoiceAgent’s GPL grant covers its own code.

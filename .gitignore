@@ -3,6 +3,7 @@
 /todo.MD
 /specifics.md
 /PROJECT_HANDOFF_PROMPT.md
+/commit_commands.txt
 
 # Local configuration and credentials
 .env
