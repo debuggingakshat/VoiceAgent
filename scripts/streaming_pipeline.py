@@ -615,11 +615,12 @@ class StreamingPipeline:
                         frame_index = 0
                         previous_empty: tuple[int, int, float] | None = None
                         latest_end = 0
+                        last_start = 0
 
                         def _spawn_classifier(
                             frames: list[np.ndarray], onset: float, *, is_peek: bool
                         ) -> None:
-                            nonlocal pending_decisions, preview, previous_empty, latest_end
+                            nonlocal pending_decisions, preview, previous_empty, latest_end, last_start
                             # Snapshot the samples now. The burst list can grow until
                             # silence, so a late winning preview retains its full audio.
                             frame_count = len(frames)
@@ -634,9 +635,14 @@ class StreamingPipeline:
                                 pending_decisions += 1
                                 end = frame_index - 1
                                 context = None
+                                adjacent = None
                                 gap_frames = end - frame_count - latest_end
                                 if not is_peek:
-                                    latest_end = end
+                                    if (latest_end > 0 and 1 <= gap_frames <= 2
+                                            and latest_end - last_start <= peek_frames
+                                            and end - last_start < len(recent)):
+                                        adjacent = list(recent)[-(end - last_start + 1):-1]
+                                    last_start, latest_end = end - frame_count, end
                                     if previous_empty and frame_count <= peek_frames:
                                         start, prior_end, prior_onset = previous_empty
                                         gap = end - frame_count - prior_end
@@ -645,6 +651,10 @@ class StreamingPipeline:
                                     previous_empty = None
                                 # Keep unclassified sub-96 ms onsets, but exclude
                                 # the closing frame and any earlier classified burst.
+                                short_prefix = None
+                                if (not is_peek and 7 <= frame_count <= peek_frames
+                                        and len(recent) >= frame_count + 3 and gap_frames >= 2):
+                                    short_prefix = list(recent)[-(frame_count + 3):-1]
                                 lookback = None
                                 if (not is_peek and context is None and 7 <= frame_count <= peek_frames
                                         and len(recent) >= frame_count + max_gap_frames + 1
@@ -703,6 +713,34 @@ class StreamingPipeline:
                                             shared.set_result(res)
                                     if self.cancel_event.is_set():
                                         return
+                                    # Confirm a possible split acknowledgement before
+                                    # treating a short ambiguous word as an interruption.
+                                    checking_ack = False
+                                    if not is_peek and not context and res.intent == "single_word_barge_in":
+                                        word = BackchannelDetector.normalize_text(res.transcript)
+                                        check = None
+                                        if short_prefix and word in {"booh", "boop"}:
+                                            check = (short_prefix, {"oh", "cool"})
+                                        elif adjacent and word == "key":
+                                            check = (adjacent, {"ok", "okay", "oh okay"})
+                                        if check and not monitor_stop.is_set():
+                                            checking_ack = True
+                                            started = time.perf_counter()
+                                            try:
+                                                verified = detector.classify_audio(
+                                                    np.concatenate(check[0]), sample_rate=16000
+                                                )
+                                            except Exception:
+                                                interruption_data["ack_check_error"] = True
+                                            else:
+                                                if (verified.is_backchannel and
+                                                        BackchannelDetector.normalize_text(verified.transcript) in check[1]):
+                                                    res = verified
+                                                    interruption_data["ack_confirmed"] = True
+                                            finally:
+                                                interruption_data["ack_check_ms"] = (time.perf_counter() - started) * 1000
+                                            if monitor_stop.is_set() or self.cancel_event.is_set():
+                                                return
                                     if not is_peek and not context and not res.word_count and frame_count < peek_frames:
                                         with state_lock:
                                             if latest_end == end:
@@ -752,6 +790,8 @@ class StreamingPipeline:
                                     should_cancel = False
                                     with state_lock:
                                         if not interruption_data["detected"] and not self.cancel_event.is_set():
+                                            if checking_ack and (monitor_stop.is_set() or latest_end != end):
+                                                return
                                             if context and (monitor_stop.is_set() or latest_end != end
                                                             or interruption_data["t_onset"] is not None):
                                                 return
@@ -1105,6 +1145,9 @@ class StreamingPipeline:
         metrics["short_filler_suppressed"] = interruption_data.get("short_filler_suppressed", False)
         for key in ("recovered_command", "recovery_error", "recovery_ms"):
             metrics[key] = interruption_data.get(key, None if key == "recovery_ms" else False)
+        metrics["ack_check_ms"] = interruption_data.get("ack_check_ms")
+        metrics["ack_confirmed"] = interruption_data.get("ack_confirmed", False)
+        metrics["ack_check_error"] = interruption_data.get("ack_check_error", False)
         metrics["classification_error"] = interruption_data.get("classification_error", False)
         metrics["ducked"] = interruption_data.get("ducked", False)
         metrics["t_ducked"] = interruption_data.get("t_ducked")

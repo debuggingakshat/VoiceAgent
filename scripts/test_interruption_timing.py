@@ -112,6 +112,27 @@ class TimingTests(unittest.TestCase):
         self.assertFalse(result["classification_error"])
         return result
 
+    def test_soft_oh_requires_second_acknowledgement(self):
+        for word in ("booh", "boop"):
+            m = self.sustained([0] * 6 + [1] * 9, [word, "oh"])
+            self.assertTrue(m["ack_confirmed"])
+            self.assertFalse(m["interrupted"])
+            self.assertEqual(self.calls, [4608, 5632])
+        self.assertTrue(self.sustained([0] * 6 + [1] * 9, ["boop", "boop"])["interrupted"])
+
+    def test_key_requires_adjacent_audio_and_confirmation(self):
+        m = self.sustained([1] * 6 + [0] * 2 + [1] * 6, ["oh", "key", "okay"])
+        self.assertTrue(m["ack_confirmed"])
+        self.assertFalse(m["interrupted"])
+        self.assertEqual(self.calls, [3072, 3072, 7168])
+        self.assertTrue(self.sustained([1] * 6, ["key"])["interrupted"])
+        self.assertTrue(self.sustained([1] * 6 + [0] * 3 + [1] * 6, ["oh", "key"])["interrupted"])
+
+    def test_failed_confirmation_keeps_original_decision(self):
+        m = self.sustained([0] * 6 + [1] * 8, ["booh", RuntimeError("offline")])
+        self.assertTrue(m["ack_check_error"])
+        self.assertTrue(m["interrupted"])
+
     def test_short_oh_after_quiet_can_recover_stop(self):
         for count in (7, 9, 10):
             m = self.sustained([0] * 6 + [1] * count, ["Oh.", "stop"])

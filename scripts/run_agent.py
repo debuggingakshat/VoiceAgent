@@ -1286,7 +1286,8 @@ class VoiceAgentCoordinator:
             collector.set_metadata(
                 "short_filler_suppressed", bool(stream_metrics.get("short_filler_suppressed", False))
             )
-            for key in ("recovered_command", "recovery_error", "recovery_ms"):
+            for key in ("recovered_command", "recovery_error", "recovery_ms",
+                        "ack_check_ms", "ack_confirmed", "ack_check_error"):
                 if key in stream_metrics:
                     collector.set_metadata(key, stream_metrics[key])
             spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
