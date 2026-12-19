@@ -260,6 +260,7 @@ class TimingTests(unittest.TestCase):
         m = self.sustained([1] * 28 + [0] * 4 + [1] * 15, ["yeah", "yeah", "stop"])
         self.assertEqual(m["interruption_type"], "lexical_barge_in")
         self.assertEqual(m["interruption_transcript"], "stop")
+        self.assertIsNone(m["t_restore_requested"])
 
     def test_stop_preserves_detection_time(self):
         m = self.burst("stop")

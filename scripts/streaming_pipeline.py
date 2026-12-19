@@ -107,6 +107,26 @@ def make_tool_indicator_callbacks(
     return on_tool_start, on_tool_result
 
 
+def _handoff_frames(
+    history: list[np.ndarray], decision: list[np.ndarray], acknowledgement: list[np.ndarray]
+) -> list[np.ndarray]:
+    """Keep the continuous mic timeline, including reads while Whisper decided."""
+    if not decision:
+        return []
+    # Match by identity, never waveform equality (silence can repeat).
+    positions = {id(frame): i for i, frame in enumerate(history)}
+    start = positions.get(id(decision[0]))
+    if start is None:
+        return decision
+    if acknowledgement:
+        first = positions.get(id(acknowledgement[0]))
+        last = positions.get(id(acknowledgement[-1]))
+        # Only join a neighbouring acknowledgement within 192 ms.
+        if first is not None and last is not None and 0 <= start - last - 1 <= 6:
+            start = first
+    return history[max(0, start - 3):]  # 96 ms before VAD onset
+
+
 class StreamingPipeline:
     """Coordinates overlapped LLM generation, sentence-chunked TTS, and audio playback."""
 
@@ -303,6 +323,7 @@ class StreamingPipeline:
             "t_tts_request_start": None,
             "t_tts_first_chunk": None,
             "t_tts_synth_end": None,
+            "playback_basis": "backend_acceptance" if self.play_audio else "simulated",
             "t_playback_onset": None,
             "t_playback_finished": None,
             "ttfa_ms": None,
@@ -347,7 +368,6 @@ class StreamingPipeline:
             daemon=True,
             name="TTS-Synthesizer",
         )
-        tts_thread.start()
 
         # Producer Callback: receives raw tokens from LLM and feeds TextChunker
         def on_token(token: str) -> None:
@@ -542,7 +562,6 @@ class StreamingPipeline:
             daemon=True,
             name="LLM-Streaming",
         )
-        llm_thread.start()
 
         # Audio Playback Consumer (Main Thread)
         all_played_audio: list[np.ndarray] = []
@@ -550,6 +569,8 @@ class StreamingPipeline:
         barge_in_thread: threading.Thread | None = None
         classification_threads: list[threading.Thread] = []
         state_lock = threading.Lock()
+        # Three seconds of 32 ms blocks, independent of the classifier windows.
+        mic_history: deque[np.ndarray] = deque(maxlen=94)
         interruption_data: dict[str, Any] = {
             "detected": False,
             "pre_playback_collision": False,
@@ -569,6 +590,8 @@ class StreamingPipeline:
         }
 
         try:
+            tts_thread.start()
+            llm_thread.start()
             if self.play_audio:
                 backend = audio_backend if audio_backend is not None else get_audio_backend(force_webrtc=force_webrtc)
                 self.audio_backend = backend
@@ -771,6 +794,7 @@ class StreamingPipeline:
                                                 if interruption_data["detected"]:
                                                     return
                                                 interruption_data["backchannel_detected"] = True
+                                                interruption_data["ack_frames"] = list(frames)
                                                 interruption_data["backchannel_transcript"] = res.transcript
                                                 interruption_data["backchannel_intent"] = res.intent
                                         return
@@ -846,17 +870,19 @@ class StreamingPipeline:
                                             interruption_data["audio_frames"] = []
                                             interruption_data["t_onset"] = None
                                             recent.clear()
+                                            mic_history.clear()
                                             latest_end = -1
                                             previous_empty = None
                                         monitor_paused_ack.set()
                                         time.sleep(0.02)
                                         continue
 
-                                    # If playback physically starts on speakers, transition state
+                                    # Transition after the first accepted speaker write.
                                     if metrics["t_playback_onset"] is not None and is_pre_playback:
                                         # Playback started: clear residual buffer and reset VAD state for AEC
                                         backend.clear_capture()
                                         vad.reset()
+                                        mic_history.clear()
                                         sustained_frames = 0
                                         peek_dispatched = False
                                         is_pre_playback = False
@@ -871,10 +897,13 @@ class StreamingPipeline:
                                             interruption_data["audio_frames"] = []
                                             interruption_data["t_onset"] = None
                                             recent.clear()
+                                            mic_history.clear()
                                             latest_end = -1
                                             previous_empty = None
                                         monitor_paused_ack.set()
                                         continue
+                                    if len(chunk_flat) == FRAME_SIZE:
+                                        mic_history.append(chunk_flat)
                                     if monitor_stop.is_set() or not backend.is_running():
                                         break
                                     if self.cancel_event.is_set():
@@ -994,8 +1023,10 @@ class StreamingPipeline:
                                                 with state_lock:
                                                     interruption_data["audio_frames"] = []
                                                     interruption_data["t_onset"] = None
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                # Report the failure without logging microphone data.
+                                metrics["mic_monitor_error"] = type(exc).__name__
+                                print(f"Interruption monitoring stopped ({type(exc).__name__}).", file=sys.stderr)
 
                         barge_in_thread = threading.Thread(
                             target=monitor_mic,
@@ -1017,9 +1048,6 @@ class StreamingPipeline:
                                 break
 
                             sent, audio_float, synth_ms, t_ready = item
-                            if metrics["t_playback_onset"] is None:
-                                metrics["t_playback_onset"] = time.perf_counter()
-
                             phrases.append(audio_float)
                             played_chunks.append(dict(text=sent, total_samples=len(audio_float),
                                                       samples_played=0, completed=False))
@@ -1055,10 +1083,13 @@ class StreamingPipeline:
                                     if frames <= 0:
                                         self.cancel()
                                         raise RuntimeError("Speaker backend accepted no audio")
+                                    # Backend acceptance is a proxy, not acoustic onset.
+                                    if metrics["t_playback_onset"] is None:
+                                        metrics["t_playback_onset"] = time.perf_counter()
                                     writes.append((len(phrases) - 1, len(blk), frames))
                                 offset += len(blk)
 
-                        # Wait for hardware speaker buffer to finish playing remaining samples
+                        # Wait for the software queue to drain. Device output can still be pending.
                         while not self.cancel_event.is_set() and backend.playback_queued() > 0:
                             time.sleep(0.02)
 
@@ -1116,9 +1147,21 @@ class StreamingPipeline:
 
                 metrics["t_playback_finished"] = time.perf_counter()
 
-        except KeyboardInterrupt:
-            print("\n[StreamingPipeline] Interrupted by user (Ctrl+C). Cancelling...")
-            self.cancel()
+        except BaseException:
+            # A one-shot backend may already be closed. Never reopen it to
+            # snapshot queue depth while unwinding a failed or interrupted turn.
+            self.audio_backend = None
+            try:
+                self.cancel(fade_ms=0)
+                if self.play_audio and keep_backend_open and audio_backend is not None:
+                    audio_backend.clear_playback(fade_ms=0)
+            except Exception as cleanup_error:
+                print(f"[StreamingPipeline] Playback cleanup failed: {cleanup_error}")
+            finally:
+                for worker in (llm_thread, tts_thread):
+                    if worker.is_alive():
+                        worker.join(timeout=1.0)
+                self._drain_queues()
             raise
 
         # Join any residual classification threads before finalizing metrics
@@ -1142,6 +1185,9 @@ class StreamingPipeline:
             if carryover_frames:
                 metrics["interruption_audio"] = np.concatenate(carryover_frames)
                 metrics["interruption_audio_frames"] = carryover_frames
+                metrics["carryover_audio_frames"] = _handoff_frames(
+                    list(mic_history), carryover_frames, interruption_data.get("ack_frames", [])
+                )
 
         metrics["short_filler_suppressed"] = interruption_data.get("short_filler_suppressed", False)
         for key in ("recovered_command", "recovery_error", "recovery_ms"):
@@ -1154,10 +1200,13 @@ class StreamingPipeline:
         metrics["t_ducked"] = interruption_data.get("t_ducked")
         # Request interval includes classification, excluding the hardware ramp.
         restore = interruption_data.get("t_restore_requested")
-        metrics["t_restore_requested"] = restore
         duck = metrics["t_ducked"]
+        # Only report a restore belonging to the most recent duck interval.
+        if duck is None or (restore is not None and restore < duck):
+            restore = None
+        metrics["t_restore_requested"] = restore
         if duck is not None:
-            end = restore if restore is not None and restore >= duck else interruption_data["t_abort"]
+            end = restore if restore is not None else interruption_data["t_abort"]
             if end is not None:
                 metrics["ducking_duration_ms"] = (end - duck) * 1000.0
         metrics["backchannel_candidate"] = interruption_data.get("backchannel_candidate", False)
