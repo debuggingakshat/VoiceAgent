@@ -14,6 +14,7 @@ This decouples perceptual latency (time to first audible word) from total LLM ge
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import CancelledError, Future
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 import queue
@@ -50,7 +51,7 @@ from detect_speech import (
 )
 from audio_backend import AudioBackend, active_audio_session, get_audio_backend
 from audio_dsp import apply_gain_ramp
-from backchannel_detector import BackchannelDetector, get_default_backchannel_detector
+from backchannel_detector import ClassificationResult, BackchannelDetector, get_default_backchannel_detector
 from repetition_detector import RepetitionDetector
 from text_chunker import TextChunker, truncate_sentence_to_duration
 
@@ -554,7 +555,7 @@ class StreamingPipeline:
             "t_abort": None,
             "sustained_ms": 0.0,
             "audio_frames": [],
-            "pending_lexical_frames": [],
+            "decision_frames": [],
             "ducked": False,
             "t_ducked": None,
             "backchannel_candidate": False,
@@ -603,10 +604,22 @@ class StreamingPipeline:
                                     self.unduck_playback()
                                     restore_pending = False
 
+                        preview: tuple[list[np.ndarray], Future[ClassificationResult]] | None = None
+
                         def _spawn_classifier(
-                            audio_data: np.ndarray, frame_count: int, onset: float, *, is_peek: bool
+                            frames: list[np.ndarray], onset: float, *, is_peek: bool
                         ) -> None:
-                            nonlocal pending_decisions
+                            nonlocal pending_decisions, preview
+                            # Snapshot the samples now. The burst list can grow until
+                            # silence, so a late winning preview retains its full audio.
+                            frame_count = len(frames)
+                            audio_data = np.concatenate(frames)
+                            shared = None
+                            if is_peek:
+                                preview = (frames, Future())
+                                shared = preview[1]
+                            elif preview and preview[0] is frames and frame_count == peek_frames:
+                                shared = preview[1]
                             with state_lock:
                                 pending_decisions += 1
 
@@ -618,7 +631,18 @@ class StreamingPipeline:
                                     if detector is None:
                                         return
 
-                                    res = detector.classify_audio(audio_data, sample_rate=16000)
+                                    # Reuse inference only. Final decisions have different
+                                    # rules for single words and volume restoration.
+                                    if shared is not None and not is_peek:
+                                        try:
+                                            res = shared.result()
+                                        except CancelledError:
+                                            # A failed preview still deserves a final attempt.
+                                            res = detector.classify_audio(audio_data, sample_rate=16000)
+                                    else:
+                                        res = detector.classify_audio(audio_data, sample_rate=16000)
+                                        if shared is not None:
+                                            shared.set_result(res)
                                     if self.cancel_event.is_set():
                                         return
 
@@ -635,7 +659,6 @@ class StreamingPipeline:
                                                 interruption_data["backchannel_detected"] = True
                                                 interruption_data["backchannel_transcript"] = res.transcript
                                                 interruption_data["backchannel_intent"] = res.intent
-                                                interruption_data["pending_lexical_frames"] = []
                                         return
 
                                     if res.intent == "silence_artifact" or res.word_count == 0:
@@ -644,7 +667,6 @@ class StreamingPipeline:
                                                 if interruption_data["detected"]:
                                                     return
                                                 interruption_data["false_trigger_suppressed"] = True
-                                                interruption_data["pending_lexical_frames"] = []
                                         return
 
                                     # Only abort early mid-utterance when peek explicitly recognizes an abort command
@@ -659,7 +681,8 @@ class StreamingPipeline:
                                             interruption_data["pre_playback_collision"] = False
                                             interruption_data["t_abort"] = time.perf_counter()
                                             interruption_data["decision_onset"] = onset
-                                            live_frames = max(frame_count, len(interruption_data["audio_frames"]))
+                                            interruption_data["decision_frames"] = frames
+                                            live_frames = len(frames)
                                             interruption_data["sustained_ms"] = live_frames * 32.0
                                             interruption_data["interruption_type"] = "lexical_barge_in"
                                             interruption_data["interruption_transcript"] = res.transcript
@@ -670,6 +693,8 @@ class StreamingPipeline:
                                 except Exception:
                                     interruption_data["classification_error"] = True
                                 finally:
+                                    if is_peek and shared is not None and not shared.done():
+                                        shared.cancel()
                                     _finish_decision(restore=not is_peek)
 
                             t_worker = threading.Thread(
@@ -695,7 +720,7 @@ class StreamingPipeline:
                                         sustained_frames = 0
                                         peek_dispatched = False
                                         with state_lock:
-                                            interruption_data["audio_frames"].clear()
+                                            interruption_data["audio_frames"] = []
                                             interruption_data["t_onset"] = None
                                         monitor_paused_ack.set()
                                         time.sleep(0.02)
@@ -717,7 +742,7 @@ class StreamingPipeline:
                                         sustained_frames = 0
                                         peek_dispatched = False
                                         with state_lock:
-                                            interruption_data["audio_frames"].clear()
+                                            interruption_data["audio_frames"] = []
                                             interruption_data["t_onset"] = None
                                         monitor_paused_ack.set()
                                         continue
@@ -726,7 +751,11 @@ class StreamingPipeline:
                                     if self.cancel_event.is_set():
                                         with state_lock:
                                             if interruption_data.get("detected") and len(chunk_flat) == FRAME_SIZE:
-                                                interruption_data["audio_frames"].append(chunk_flat)
+                                                # Only extend the interrupted burst if it was
+                                                # still active when cancellation arrived.
+                                                winner = interruption_data["decision_frames"]
+                                                if not winner or winner is interruption_data["audio_frames"]:
+                                                    interruption_data["audio_frames"].append(chunk_flat)
                                         break
 
                                     prob = vad.step(chunk_flat)
@@ -774,9 +803,10 @@ class StreamingPipeline:
                                                 and sustained_frames == peek_frames
                                             ):
                                                 peek_dispatched = True
-                                                with state_lock:
-                                                    peek_audio = np.concatenate(interruption_data["audio_frames"])
-                                                _spawn_classifier(peek_audio, sustained_frames, interruption_data["t_onset"], is_peek=True)
+                                                _spawn_classifier(
+                                                    interruption_data["audio_frames"],
+                                                    interruption_data["t_onset"], is_peek=True,
+                                                )
 
                                             # Tier 2: Sustained Speech beyond Watermark -> Full Barge-In Abort
                                             target_watermark_frames = barge_in_frames if enable_ducking else pre_playback_frames
@@ -808,12 +838,10 @@ class StreamingPipeline:
                                                 interruption_data["backchannel_candidate"] = True
                                                 with state_lock:
                                                     burst_onset = interruption_data["t_onset"]
-                                                    captured = list(interruption_data["audio_frames"])
+                                                    captured = interruption_data["audio_frames"]
                                                     interruption_data["backchannel_audio_frames"] = list(captured)
-                                                    interruption_data["pending_lexical_frames"] = list(captured)
-                                                    interruption_data["audio_frames"].clear()
+                                                    interruption_data["audio_frames"] = []
                                                     interruption_data["t_onset"] = None
-                                                n_frames = sustained_frames
                                                 sustained_frames = 0
                                                 peek_dispatched = False
 
@@ -824,8 +852,7 @@ class StreamingPipeline:
                                                     and self.backchannel_detector is not None
                                                     and len(captured) >= min_classify_frames
                                                 ):
-                                                    burst_audio = np.concatenate(captured)
-                                                    _spawn_classifier(burst_audio, n_frames, burst_onset, is_peek=False)
+                                                    _spawn_classifier(captured, burst_onset, is_peek=False)
                                                 else:
                                                     _finish_decision(restore=True, worker=False)
 
@@ -834,7 +861,7 @@ class StreamingPipeline:
                                                 peek_dispatched = False
                                             if sustained_frames == 0 and not self.ducking_active:
                                                 with state_lock:
-                                                    interruption_data["audio_frames"].clear()
+                                                    interruption_data["audio_frames"] = []
                                                     interruption_data["t_onset"] = None
                             except Exception:
                                 pass
@@ -980,12 +1007,7 @@ class StreamingPipeline:
             metrics["interruption_transcript"] = interruption_data.get("interruption_transcript")
             if onset is not None and interruption_data["t_abort"] is not None:
                 metrics["interruption_latency_ms"] = (interruption_data["t_abort"] - onset) * 1000.0
-            if interruption_data.get("interruption_type") == "lexical_barge_in":
-                carryover_frames = list(interruption_data.get("pending_lexical_frames") or []) + list(
-                    interruption_data["audio_frames"]
-                )
-            else:
-                carryover_frames = list(interruption_data["audio_frames"])
+            carryover_frames = list(interruption_data["decision_frames"] or interruption_data["audio_frames"])
             if carryover_frames:
                 metrics["interruption_audio"] = np.concatenate(carryover_frames)
                 metrics["interruption_audio_frames"] = carryover_frames

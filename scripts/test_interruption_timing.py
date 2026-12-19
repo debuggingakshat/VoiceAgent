@@ -93,16 +93,37 @@ class TimingTests(unittest.TestCase):
             not done.is_set() and time.monotonic() < deadline
         )
         replies = iter(answers)
+        self.calls = []
 
         def classify(*args, **kwargs):
             if delay_preview:
                 pipeline.cancel_event.wait(timeout=0.5)
-            return detector.classify_text(next(replies))
+            self.calls.append(len(args[0]))
+            word = next(replies)
+            if isinstance(word, tuple):
+                word, delay = word
+                time.sleep(delay)
+            return detector.classify_text(word)
 
         with patch.object(detector, "classify_audio", side_effect=classify), patch("streaming_pipeline.is_impulsive_transient", return_value=(False, {})):
             result = pipeline.execute_text_turn("Test.", vad=vad, audio_backend=backend)
         self.assertFalse(result["classification_error"])
         return result
+
+    def test_identical_preview_reuses_inflight_result_with_final_policy(self):
+        m = self.sustained([1] * 10, [("hello", 0.03), "hello"])
+        self.assertEqual(self.calls, [5120])
+        self.assertEqual(m["interruption_transcript"], "hello")
+
+    def test_identical_length_distinct_bursts_are_separate(self):
+        m = self.sustained([1] * 10 + [0] * 3 + [1] * 10, ["yeah", "stop"])
+        self.assertEqual(self.calls, [5120, 5120])
+        self.assertEqual(m["interruption_transcript"], "stop")
+
+    def test_delayed_decision_keeps_own_audio(self):
+        m = self.sustained([1] * 5 + [0] * 2 + [1] * 3, [("stop", 0.06), "yeah"])
+        self.assertEqual(m["interruption_transcript"], "stop")
+        self.assertEqual(len(m["interruption_audio_frames"]), 5)
 
     def test_long_acknowledgement_finishes(self):
         m = self.sustained([1] * 28, ["yeah", "yeah"])
