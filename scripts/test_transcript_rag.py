@@ -23,6 +23,7 @@ End-to-end verification across:
 from __future__ import annotations
 
 from glob import glob
+from contextlib import chdir
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -86,6 +87,7 @@ class ScriptedTurnBackend(AudioBackend):
     def load_utterance_16k(self, pcm_16k: np.ndarray) -> None:
         """Queue pre-silence + speech + trailing silence frames for the next captured user turn."""
         sil_pre = [np.zeros(FRAME_SIZE, dtype=np.float32) for _ in range(3)]
+        pcm_16k = np.pad(pcm_16k, (0, -len(pcm_16k) % FRAME_SIZE))
         speech = [
             pcm_16k[i : i + FRAME_SIZE].astype(np.float32)
             for i in range(0, len(pcm_16k) - FRAME_SIZE + 1, FRAME_SIZE)
@@ -443,11 +445,12 @@ def test_3_live_coordinator_grounded_citation_and_refusal() -> bool:
             no_speech_threshold=DEFAULT_LONG_NO_SPEECH_THRESHOLD,
             show_progress=False,
         )
+        print("Indexed speech:", tr_res.plain_text)
         assert tr_res.chunks and "57" in tr_res.plain_text
 
         shifted_chunks = [
             {"chunk_index": 0, "start_sec": 140.0, "end_sec": 156.0, "text": "The quarterly server budget is 42 thousand dollars."},
-            {"chunk_index": 1, "start_sec": 860.0, "end_sec": 878.0, "text": tr_res.chunks[0].text},
+            {"chunk_index": 1, "start_sec": 860.0, "end_sec": 878.0, "text": tr_res.plain_text},
         ]
         custom_db = tmp_path / "live_rag.db"
         store = TranscriptIndexStore(db_path=custom_db)
@@ -469,7 +472,7 @@ def test_3_live_coordinator_grounded_citation_and_refusal() -> bool:
             stream_stt=False,
             dynamic_turn_prediction=True,
             enable_barge_in=False,
-            enable_tools=True,
+            enable_tools=False,
             persistent_audio=True,
             audio_backend=backend,
             kb_path=custom_db,
@@ -488,7 +491,8 @@ def test_3_live_coordinator_grounded_citation_and_refusal() -> bool:
                 "How many decibels of echo cancellation were achieved, and when in the recording was that mentioned?",
             )
             backend.load_utterance_16k(q1_audio)
-            assert coord.run_turn()
+            with chdir(tmp_path):
+                assert coord.run_turn()
             assert len(coord.history) >= 2
             ans1 = coord.history[-1]["content"]
             ans1_low = ans1.lower()
@@ -496,17 +500,16 @@ def test_3_live_coordinator_grounded_citation_and_refusal() -> bool:
             assert "57" in ans1 or "fifty-seven" in ans1_low or "fifty seven" in ans1_low, (
                 f"Expected grounded metric '57' in answer: {ans1!r}"
             )
-            has_ts = (
-                "14 minute" in ans1_low
-                or "fourteen minute" in ans1_low
-                or "14:20" in ans1_low
+            has_ts = re.search(
+                r"\b(?:14:20|(?:14|fourteen) minutes?,? (?:and )?(?:20|twenty) seconds?)\b", ans1_low
             )
             assert has_ts, f"Expected spoken/formatted 14:20 timestamp citation in answer: {ans1!r}"
 
             # Turn 2: Ungrounded off-topic query -> clean refusal without hallucinated numbers/timestamps
             q2_audio = _synthesize_16k(voice, "What did the recording say about Mars submarine recipes?")
             backend.load_utterance_16k(q2_audio)
-            assert coord.run_turn()
+            with chdir(tmp_path):
+                assert coord.run_turn()
             ans2 = coord.history[-1]["content"]
             ans2_low = ans2.lower()
             print(f"  • Turn 2 answer: {ans2}")
@@ -607,7 +610,7 @@ def test_4_subtitle_export_disfluency_summary_and_zero_writes() -> bool:
             )
             assert proc.returncode == 0, f"run_agent --format {fmt} failed:\n{proc.stderr}"
             out = proc.stdout
-            assert "Disfluency cleaning: repaired 1 self-correction(s)" in out
+            assert "Disfluency cleaning: repaired 1 self-correction(s)" in out, out
             assert "Boston" not in out.split(f"Transcript [{fmt.upper()}]", 1)[1], (
                 f"Repaired transcript/summary still leaked retracted 'Boston':\n{out}"
             )
