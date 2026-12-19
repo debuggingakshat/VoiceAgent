@@ -112,6 +112,30 @@ class TimingTests(unittest.TestCase):
         self.assertFalse(result["classification_error"])
         return result
 
+    def test_short_oh_after_quiet_can_recover_stop(self):
+        for count in (7, 9, 10):
+            m = self.sustained([0] * 6 + [1] * count, ["Oh.", "stop"])
+            self.assertEqual(self.calls, [count * 512, (count + 6) * 512])
+            self.assertTrue(m["recovered_command"])
+            self.assertEqual(m["interruption_transcript"], "stop")
+            self.assertEqual(m["interruption_sustained_ms"], count * 32)
+
+    def test_lookback_cannot_replace_oh_with_generic_word(self):
+        m = self.sustained([0] * 6 + [1] * 8, ["oh", "foreign"])
+        self.assertTrue(m["backchannel_detected"])
+        self.assertFalse(m["interrupted"])
+        self.assertEqual(self.calls, [4096, 7168])
+
+    def test_lookback_includes_unclassified_onset(self):
+        m = self.sustained([0] * 5 + [1, 0] + [1] * 9, ["oh", "stop"])
+        self.assertEqual(self.calls, [4608, 7680])
+        self.assertTrue(m["recovered_command"])
+
+    def test_no_lookback_into_previous_speech(self):
+        m = self.sustained([0] * 8 + [1] * 4 + [0] * 5 + [1] * 8, ["uh", "oh"])
+        self.assertFalse(m["interrupted"])
+        self.assertEqual(self.calls, [2048, 4096])
+
     def test_recover_command_with_gap_and_keep_audio(self):
         m = self.sustained([1] * 4 + [0] * 6 + [1] * 5, ["", "stop"])
         self.assertEqual(self.calls, [2048, 15 * 512])

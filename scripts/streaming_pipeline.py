@@ -634,6 +634,7 @@ class StreamingPipeline:
                                 pending_decisions += 1
                                 end = frame_index - 1
                                 context = None
+                                gap_frames = end - frame_count - latest_end
                                 if not is_peek:
                                     latest_end = end
                                     if previous_empty and frame_count <= peek_frames:
@@ -642,9 +643,16 @@ class StreamingPipeline:
                                         if 1 <= gap <= max_gap_frames and end - start < len(recent):
                                             context = (list(recent)[-(end - start + 1):-1], prior_onset)
                                     previous_empty = None
+                                # Keep unclassified sub-96 ms onsets, but exclude
+                                # the closing frame and any earlier classified burst.
+                                lookback = None
+                                if (not is_peek and context is None and 7 <= frame_count <= peek_frames
+                                        and len(recent) >= frame_count + max_gap_frames + 1
+                                        and gap_frames >= max_gap_frames):
+                                    lookback = list(recent)[-(frame_count + max_gap_frames + 1):-1]
 
                             def _worker() -> None:
-                                nonlocal previous_empty
+                                nonlocal previous_empty, context
                                 try:
                                     if is_impulsive_transient(audio_data, sample_rate=VAD_SAMPLE_RATE)[0]:
                                         return
@@ -659,6 +667,13 @@ class StreamingPipeline:
                                             res = shared.result()
                                         except CancelledError:
                                             pass  # Retry a failed preview below.
+                                    # Clipped "stop" can sound like "oh". Retry only
+                                    # this ambiguous final result, never a preview.
+                                    if lookback:
+                                        if res is None:
+                                            res = detector.classify_audio(audio_data, sample_rate=16000)
+                                        if res.is_backchannel and BackchannelDetector.normalize_text(res.transcript) == "oh":
+                                            context = (lookback, onset)
                                     if context and (monitor_stop.is_set() or self.cancel_event.is_set()):
                                         return
                                     # Try the combined waveform first. Only an explicit
