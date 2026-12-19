@@ -339,8 +339,14 @@ def transcribe(
     autostart_server: bool = True,
     timeout: float = 10.0,
     no_speech_threshold: float = 0.60,
+    *,
+    token_scores: list[float] | None = None,
 ) -> tuple[str, float, str]:
-    """Transcribe audio (path or numpy array) returning (clean_text, latency_ms, engine_used)."""
+    """Return (clean_text, latency_ms, engine_used) for a path or NumPy array.
+
+    Pass a per-request list to collect single-segment token probabilities.
+    The list stays empty if scores are unavailable, including CLI fallback.
+    """
     t0 = time.perf_counter()
 
     if isinstance(audio, Path):
@@ -358,13 +364,27 @@ def transcribe(
         manager = get_default_server_manager()
         manager.ensure_running()
 
+    # The CLI and plain JSON responses have no token metadata.
+    if token_scores is not None:
+        token_scores.clear()
     # Attempt 1: Try persistent whisper-server
     try:
-        raw_text, no_speech_prob = transcribe_via_server(
-            wav_bytes,
-            server_url=server_url,
-            timeout=timeout,
-        )
+        if token_scores is None:
+            raw_text, no_speech_prob = transcribe_via_server(
+                wav_bytes, server_url=server_url, timeout=timeout
+            )
+        else:
+            raw_text, no_speech_prob, segments = transcribe_via_server_detailed(
+                wav_bytes, server_url=server_url, timeout=timeout, response_format="verbose_json",
+                extra_fields={"no_language_probabilities": "true", "token_timestamps": "false"},
+            )
+            if len(segments) == 1:
+                words = segments[0].get("words")
+                if isinstance(words, list) and all(
+                    isinstance(w, dict) and type(w.get("probability")) in (int, float)
+                    for w in words
+                ):
+                    token_scores.extend(w["probability"] for w in words)
         engine_used = "whisper-server (loopback)"
     except (URLError, TimeoutError, ConnectionRefusedError):
         if not allow_cli_fallback:

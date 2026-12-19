@@ -26,6 +26,9 @@ from transcribe_audio import transcribe
 
 
 DEFAULT_MICRO_BURST_PAD_MS = 150.0
+# Conservative heuristics for the local base.en model, not calibrated probabilities.
+WEAK_TOKEN_MAX_SAMPLES = 6 * 512  # 192 ms at 16 kHz before padding
+WEAK_TOKEN_THRESHOLD = 0.001
 
 
 # Sociolinguistic listener continuers (Aizuchi, subconscious agreements & nodding tokens)
@@ -262,6 +265,7 @@ class BackchannelDetector:
             g = gcd(16000, sample_rate)
             pcm = resample_poly(pcm, 16000 // g, sample_rate // g).astype(np.float32)
 
+        short_burst = pcm.size <= WEAK_TOKEN_MAX_SAMPLES
         # Padding changes decoder context. It cannot recover sounds lost during segmentation.
         pad_samples = round(16000.0 * (self.pad_ms / 1000.0))
         if pad_samples > 0:
@@ -269,10 +273,23 @@ class BackchannelDetector:
             pcm = np.concatenate((sil, pcm, sil))
 
         t0 = time.perf_counter()
-        transcript, _, _ = transcribe(pcm)
+        scores: list[float] = []
+        if short_burst:
+            transcript, _, _ = transcribe(pcm, token_scores=scores)
+        else:
+            transcript, _, _ = transcribe(pcm)
         stt_latency_ms = (time.perf_counter() - t0) * 1000.0
 
-        return self.classify_text(transcript, latency_ms=stt_latency_ms)
+        result = self.classify_text(transcript, latency_ms=stt_latency_ms)
+        # A single extremely weak token is insufficient evidence to take the
+        # floor. Preserve explicit commands and backchannels, even at low scores.
+        if (result.intent == "single_word_barge_in" and len(scores) == 1
+                and 0 <= scores[0] < WEAK_TOKEN_THRESHOLD):
+            return ClassificationResult(
+                is_backchannel=False, intent="silence_artifact", transcript="",
+                confidence=0.0, latency_ms=stt_latency_ms, word_count=0,
+            )
+        return result
 
 
 def get_default_backchannel_detector() -> BackchannelDetector:
