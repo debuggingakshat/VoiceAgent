@@ -55,17 +55,15 @@ def is_stall_phrase(text: str) -> bool:
         - "Hold on please." -> True
         - "Wait, can we move it to Monday?" -> False (user asked a substantive question)
     """
-    normalized = re.sub(r"[^\w\s]", "", text.strip().lower())
-    if not normalized:
-        return False
-    if normalized in STALL_PHRASES:
-        return True
-    tokens = normalized.split()
-    if tokens and tokens[0] in {"wait", "stop", "pause"} and len(tokens) <= 3:
-        return True
-    if len(tokens) >= 2 and f"{tokens[0]} {tokens[1]}" in {"hold on", "hang on", "one second"} and len(tokens) <= 3:
-        return True
-    return False
+    words = re.findall(r"[\w']+", text.lower())
+    # Strip only conversational framing. A follow-up question must survive.
+    phrase = " ".join(words)
+    phrase = re.sub(r"^(?:(?:yeah|yes|ok|okay|but|please) )+", "", phrase)
+    phrase = phrase.removesuffix(" please")
+    return phrase in STALL_PHRASES or phrase in {
+        "wait wait stop", "wait wait", "stop stop", "stop talking",
+        "hold on a second", "hold on a minute", "hang on a second",
+    }
 
 
 def truncate_sentence_to_duration(

@@ -7,7 +7,7 @@ Provides Zero-LLM instant conversational resumption when a turn is interrupted:
 1. Captures an `InterruptionEnvelope` upon confirmed barge-in (spoken text, anchor words, unspoken residual).
 2. Detects user conversational resume intents ("continue", "go on", "keep going", "what were you saying?").
 3. Synthesizes a 3-to-4 word overlap anchor ("As I was saying, [3 words] ... [residual]")
-   bypassing LLM generation completely to achieve sub-60ms Time to First Audio (TTFA).
+   bypassing LLM generation when a saved continuation exists.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ class InterruptionEnvelope:
 
     def has_residual(self) -> bool:
         """Check if there is meaningful unspoken text remaining to resume."""
-        return len(self.unspoken_residual.strip()) > 0
+        return any(c.isalnum() for c in self.unspoken_residual)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -122,24 +122,17 @@ class ResumptionEngine:
             self.active_envelope = envelope
             return envelope
 
-        # Extract anchor words (last N words of physically spoken speech)
-        spoken_words = spoken_clean.split()
-        num_anchor = min(self.anchor_word_count, len(spoken_words))
-        anchor_words = " ".join(spoken_words[-num_anchor:])
-
-        # Extract unspoken residual from the full planned response
-        idx = full_clean.find(spoken_clean)
-        if idx != -1:
-            residual = full_clean[idx + len(spoken_clean):].strip()
-            residual = residual.lstrip(" ,;:-")
+        # The playback estimate can omit punctuation or normalize whitespace.
+        # Align whole words at the beginning, never a repeated phrase later on.
+        tokens = list(re.finditer(r"\w+", full_clean))
+        spoken = re.findall(r"\w+", spoken_clean)
+        if spoken and [t.group().casefold() for t in tokens[:len(spoken)]] == [w.casefold() for w in spoken]:
+            residual = full_clean[tokens[len(spoken) - 1].end():].lstrip(" ,;:.-!?…")
+            anchor_words = " ".join(spoken_clean.split()[-self.anchor_word_count:])
         else:
-            # Fallback: search for anchor words in full text
-            idx_anchor = full_clean.find(anchor_words)
-            if idx_anchor != -1:
-                residual = full_clean[idx_anchor + len(anchor_words):].strip()
-                residual = residual.lstrip(" ,;:-")
-            else:
-                residual = full_clean
+            # An uncertain alignment must not silently skip unspoken content.
+            residual = full_clean
+            anchor_words = ""
 
         envelope = InterruptionEnvelope(
             turn_id=turn_id,
@@ -164,9 +157,17 @@ class ResumptionEngine:
             return None
 
         lead = preamble if preamble is not None else self.default_preamble
-        if target_env.anchor_words:
-            # Include 3-word conversational overlap anchor
-            resumption = f"{lead}{target_env.anchor_words} ... {target_env.unspoken_residual}"
+        if lead and target_env.full_assistant_reply.startswith(lead):
+            # A second interruption can land during the generated introduction.
+            if not target_env.anchor_words or len(target_env.spoken_reply) <= len(lead):
+                return target_env.full_assistant_reply
+            spoken_body = target_env.spoken_reply[len(lead):].replace(" ... ", " ")
+            anchor = " ".join(spoken_body.rstrip(" .").split()[-self.anchor_word_count:])
+        else:
+            anchor = target_env.anchor_words
+        if anchor:
+            # Repeat a short anchor to restore context.
+            resumption = f"{lead}{anchor} ... {target_env.unspoken_residual}"
         else:
             # Utterance was interrupted before speech onset
             resumption = f"{lead}{target_env.unspoken_residual}"

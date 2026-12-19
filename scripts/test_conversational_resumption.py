@@ -178,7 +178,8 @@ def test_3_zero_llm_instant_resumption_benchmark() -> bool:
         t0 = time.perf_counter()
         metrics = pipeline.execute_text_turn(resumption_text)
         total_ms = (time.perf_counter() - t0) * 1000.0
-        ttfa_ms = metrics.get("ttfa_ms", 0.0)
+        assert metrics.get("ttfa_ms") is not None and metrics["ttfa_ms"] > 0
+        ttfa_ms = float(metrics["ttfa_ms"])
 
         trials_ttfa.append(ttfa_ms)
         trials_total.append(total_ms)
@@ -189,7 +190,7 @@ def test_3_zero_llm_instant_resumption_benchmark() -> bool:
 
     median_ttfa = float(np.median(trials_ttfa))
     print(f"  • Measured TTFA: min={min(trials_ttfa):.1f} ms, median={median_ttfa:.1f} ms (Target: < 80.0 ms)")
-    print(f"  • LLM Latency Saved: ~1,200 ms (100% LLM bypass)")
+    print("  • Direct synthesis bypassed the LLM. Playback was disabled.")
 
     assert median_ttfa < 80.0, f"Zero-LLM TTFA too high! Got {median_ttfa:.1f} ms"
     print("  [PASS] Zero-LLM instant resumption executed in sub-80ms!")

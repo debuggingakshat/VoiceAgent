@@ -130,6 +130,12 @@ _CANCEL_CONFIRM_PHRASES = (
 
 _APPROVE_CONFIRM_PHRASES = (
     "go ahead",
+    "yes go ahead",
+    "yes please",
+    "yes please do",
+    "yes do it",
+    "yes confirm",
+    "yes proceed",
     "please do",
     "do it",
     "affirmative",
@@ -158,7 +164,7 @@ def format_confirmation_prompt(tool_name: str, arguments: dict[str, Any]) -> str
         return f"Should I open {host} in your browser? Say yes to confirm, or no to cancel."
     if tool_name == "add_macos_reminder":
         title = str(arguments.get("title") or "that item").strip()
-        return f"Should I add a reminder for {title}? Say yes to confirm, or no to cancel."
+        return f"Should I add this reminder: {title}? Say yes to confirm, or no to cancel."
     readable = tool_name.replace("_", " ").strip()
     return f"Action {readable} requires confirmation. Say yes to confirm, or no to cancel."
 
@@ -173,9 +179,9 @@ def parse_confirmation_intent(transcript: str) -> Literal["confirm", "cancel", "
         if re.search(rf"(?<![a-z0-9']){re.escape(phrase)}(?![a-z0-9'])", norm):
             return "cancel"
 
-    for phrase in _APPROVE_CONFIRM_PHRASES:
-        if re.search(rf"(?<![a-z0-9']){re.escape(phrase)}(?![a-z0-9'])", norm):
-            return "confirm"
+    # Approval must be the entire reply. Quoted or qualified assent is ambiguous.
+    if norm in _APPROVE_CONFIRM_PHRASES and not re.search(r"[^a-zA-Z\s,.!]", transcript):
+        return "confirm"
 
     return "unclear"
 
@@ -273,7 +279,7 @@ def print_turn_scorecard(
     ttft_ms: float,
     llm_model: str,
     ttfa_ms: float,
-    total_time_ms: float,
+    total_time_ms: float | None,
     overlap_ms: float = 0.0,
     llm_total_ms: float = 0.0,
     is_streaming: bool = True,
@@ -285,10 +291,11 @@ def print_turn_scorecard(
     is_zero_llm: bool = False,
     disfluency_meta: dict[str, Any] | None = None,
     rag_meta: dict[str, Any] | None = None,
+    playback_basis: str = "backend_acceptance",
 ) -> None:
     """Print high-contrast, beautiful latency scorecard box for the turn."""
     vad_badge = "\033[1;96m⚡ [FAST 288ms PATH]\033[0m" if is_fast_turn else "\033[33m🛡️  [SAFE 800ms BUFFER]\033[0m"
-    total_badge = "\033[1;92m🚀 [SUB-SECOND!]\033[0m" if total_time_ms < 1000.0 else "\033[1;96m✨ [OPTIMIZED]\033[0m"
+    total_badge = "\033[1;92m🚀 [SUB-SECOND!]\033[0m" if total_time_ms is not None and total_time_ms < 1000.0 else "\033[1;96m✨ [OPTIMIZED]\033[0m"
     tts_desc = "phrase streaming onset" if is_streaming else "first chunk synthesis"
 
     meta = llm_meta or {}
@@ -312,9 +319,13 @@ def print_turn_scorecard(
         print(f"│  3. LLM First Token (TTFT):      {ttft_ms:>7.1f} ms   \033[2m({llm_model})\033[0m")
     print(f"│  4. First Audio TTS (TTFA):      {ttfa_ms:>7.1f} ms   \033[2m({tts_desc})\033[0m")
     print(f"\033[1;36m├──────────────────────────────────────────────────────────────────────────┤\033[0m")
-    print(f"│  \033[1;93m⚡ Total Time to Audible Speech: {total_time_ms:>7.1f} ms ({total_time_ms/1000.0:.2f} s)\033[0m  {total_badge}")
+    if total_time_ms is None:
+        print("│  Playback onset unavailable")
+    else:
+        label = "Simulated onset" if playback_basis == "simulated" else "Estimated playback onset"
+        print(f"│  {label}: {total_time_ms:>7.1f} ms  {total_badge}")
     if is_zero_llm:
-        print(f"│  \033[1;92m🚀 Zero-LLM Fast Path: Saved ~1,200 ms by skipping LLM for overlap resumption!\033[0m")
+        print(f"│  \033[1;92m🚀 Zero-LLM Fast Path: Resuming saved text without an LLM request.\033[0m")
     elif overlap_ms > 0:
         print(f"│  \033[1;92m✨ Overlap Advantage: Speech began {overlap_ms:.1f} ms before LLM finished generating!\033[0m")
 
@@ -468,7 +479,6 @@ class VoiceAgentCoordinator:
         self.history: list[dict[str, Any]] = []
         self.turn_counter = 0
         self.logger = LatencyLogger()
-        self.streaming_stt = StreamingSTT() if stream_stt else None
         self.turn_predictor = TurnPredictor(base_silence_ms=silence_threshold_ms, fast_silence_ms=288.0) if dynamic_turn_prediction else None
         self.carryover_audio_frames: list[np.ndarray] = []
 
@@ -586,6 +596,9 @@ class VoiceAgentCoordinator:
         else:
             print("\033[33m(Verbose mode active: displaying granular model & timing breakdowns)\033[0m\n")
 
+        # Start the transcription worker only after model initialization succeeds.
+        self.streaming_stt = StreamingSTT() if stream_stt else None
+
     def ensure_audio_backend(self, *, start: bool = False) -> AudioBackend:
         """Initialize (and optionally start) the session-persistent AudioBackend across all turns."""
         if self.session_backend is None:
@@ -684,9 +697,10 @@ class VoiceAgentCoordinator:
 
     def close(self) -> None:
         """Idempotently stop session audio and background timers without stale locks."""
-        if self.timer_manager is not None:
+        timer, self.timer_manager = self.timer_manager, None
+        if timer is not None:
             try:
-                self.timer_manager.shutdown()
+                timer.shutdown()
             except Exception:
                 pass
         if self.session_backend is not None:
@@ -701,36 +715,52 @@ class VoiceAgentCoordinator:
             except Exception:
                 pass
 
+        stt = getattr(self, "streaming_stt", None)
+        if stt is not None:
+            self.streaming_stt = None
+            stt.close()
+
     def _play_pcm_clip(
         self,
         audio: np.ndarray,
         sample_rate: int,
         *,
         active_backend: AudioBackend | None = None,
-    ) -> None:
-        """Play a short mono float32 clip synchronously through active_backend or sounddevice."""
-        if len(audio) == 0:
-            return
+    ) -> bool:
+        """Return whether the clip was submitted and its software queue drained."""
+        if not len(audio) or not np.any(audio) or not np.isfinite(audio).all():
+            return False
         if self.stream_tts and not self.streaming_pipeline.play_audio:
-            return
-        if active_backend is not None:
-            with active_audio_session(active_backend, keep_open=True):
-                offset = 0
-                block_size = 1024
-                while offset < len(audio):
-                    blk = audio[offset : offset + block_size]
-                    active_backend.write_speaker(blk, source_rate=sample_rate)
-                    offset += len(blk)
-                deadline = time.perf_counter() + (len(audio) / float(sample_rate)) + 0.2
-                while active_backend.playback_queued() > 0 and time.perf_counter() < deadline:
-                    time.sleep(0.02)
-            if active_backend.is_running():
-                active_backend.clear_capture()
-        else:
+            return False
+        if active_backend is None:
             try:
                 sd.play(audio, samplerate=sample_rate, blocking=True)
             except Exception:
-                pass
+                return False
+            return True
+
+        with active_audio_session(active_backend, keep_open=True):
+            deadline = time.perf_counter() + len(audio) / sample_rate + 0.2
+            for offset in range(0, len(audio), 1024):
+                # Long spoken prompts can exceed the native four-second queue.
+                while active_backend.playback_queued() > 4096:
+                    if not active_backend.is_running() or time.perf_counter() >= deadline:
+                        active_backend.clear_playback()
+                        return False
+                    time.sleep(0.01)
+                block = audio[offset : offset + 1024]
+                if active_backend.write_speaker(block, source_rate=sample_rate) <= 0:
+                    active_backend.clear_playback()
+                    return False
+            while active_backend.playback_queued() > 0:
+                if not active_backend.is_running() or time.perf_counter() >= deadline:
+                    active_backend.clear_playback()
+                    return False
+                time.sleep(0.02)
+            if not active_backend.is_running():
+                return False
+            active_backend.clear_capture()
+        return True
 
     def request_side_effect_confirmation(
         self,
@@ -745,17 +775,18 @@ class VoiceAgentCoordinator:
         prompt_text = format_confirmation_prompt(tool_name, arguments)
         print(f"\n\033[1;93m🛡️  [Confirmation Required] {prompt_text}\033[0m", flush=True)
 
-        chunks = list(self.piper_voice.synthesize(prompt_text))
-        if chunks:
-            prompt_audio = np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32)
-            self._play_pcm_clip(
-                prompt_audio,
+        try:
+            chunks = list(self.piper_voice.synthesize(prompt_text))
+            if not chunks or not self._play_pcm_clip(
+                np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32),
                 self.piper_voice.config.sample_rate,
                 active_backend=active_backend,
-            )
-
-        if active_backend is not None and active_backend.is_running():
-            active_backend.clear_capture()
+            ):
+                print("[Cancelled] Confirmation prompt did not play.")
+                return False
+        except Exception as exc:
+            print(f"[Cancelled] Confirmation playback failed ({type(exc).__name__}).")
+            return False
 
         listen_res = listen_fn(
             vad=self.vad,
@@ -779,13 +810,8 @@ class VoiceAgentCoordinator:
         reply_tx, _, _ = transcribe_fn(reply_audio)
         print(f"  \033[1;36m🗣️  [Confirmation Response]\033[0m \"{reply_tx}\"", flush=True)
 
-        effective_tx = reply_tx
-        if self.disfluency_parser is not None and reply_tx.strip():
-            parsed = self.disfluency_parser.parse(reply_tx)
-            if parsed.is_disfluent and parsed.normalized_text.strip():
-                effective_tx = parsed.normalized_text
-
-        intent = parse_confirmation_intent(effective_tx)
+        # Never normalize away a refusal or turn a correction into permission.
+        intent = parse_confirmation_intent(reply_tx)
         if intent == "confirm":
             print(f"  \033[92m✓ [Confirmed]\033[0m Executing {tool_name}.", flush=True)
             return True
@@ -1148,10 +1174,8 @@ class VoiceAgentCoordinator:
                 f"\n\033[1;92m⚡ [ZERO-LLM FAST PATH: CONVERSATIONAL RESUMPTION]\033[0m\n"
                 f"  \033[93mOverlap Anchor:\033[0m \"{envelope.anchor_words}\"\n"
                 f"  \033[96mResumed Utterance:\033[0m \"{resumption_text}\"\n"
-                f"  \033[2m[100% LLM Bypass] Synthesizing residual instantly with Piper TTS (sub-60ms TTFA)...\033[0m\n"
+                f"  \033[2m[100% LLM Bypass] Synthesizing saved text with Piper...\033[0m\n"
             )
-            # Clear current envelope so a fresh one is captured if re-interrupted
-            self.resumption_engine.clear()
 
             if self.stream_tts:
                 output_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
@@ -1181,6 +1205,10 @@ class VoiceAgentCoordinator:
                     collector.finish(include_transcripts=False)
                     return True
 
+                # Keep the saved reply available on playback failure. A new
+                # interruption replaces it when the common handler runs below.
+                if not stream_metrics.get("interrupted") and stream_metrics.get("samples_played_total", 0) > 0:
+                    self.resumption_engine.clear()
                 assistant_reply = stream_metrics["assistant_reply"].strip()
                 clean_reply = sanitize_text_for_tts(assistant_reply)
                 llm_meta = stream_metrics.get("llm_meta", {})
@@ -1269,15 +1297,7 @@ class VoiceAgentCoordinator:
 
         if self.stream_tts:
             # Record telemetry events
-            collector.record_event(EventName.LLM_REQUEST_START, stream_metrics["t_llm_start"])
-            if stream_metrics.get("t_llm_first_token"):
-                collector.record_event(EventName.LLM_FIRST_TOKEN, stream_metrics["t_llm_first_token"])
-            collector.record_event(EventName.LLM_STREAM_END, stream_metrics["t_llm_stream_end"])
-            collector.record_event(EventName.TTS_REQUEST_START, stream_metrics["t_tts_request_start"])
-            collector.record_event(EventName.TTS_FIRST_CHUNK, stream_metrics["t_tts_first_chunk"])
-            collector.record_event(EventName.TTS_SYNTH_END, stream_metrics["t_tts_synth_end"])
-            collector.record_event(EventName.PLAYBACK_ONSET, stream_metrics["t_playback_onset"])
-            collector.record_event(EventName.PLAYBACK_FINISHED, stream_metrics["t_playback_finished"])
+            collector.record_stream_timing(stream_metrics)
 
             collector.set_metadata("pipeline_mode", "streaming_pipelined")
             collector.set_metadata("is_zero_llm_resumption", is_resumption)
@@ -1295,7 +1315,7 @@ class VoiceAgentCoordinator:
                 "short_filler_suppressed", bool(stream_metrics.get("short_filler_suppressed", False))
             )
             for key in ("recovered_command", "recovery_error", "recovery_ms",
-                        "ack_check_ms", "ack_confirmed", "ack_check_error"):
+                        "ack_check_ms", "ack_confirmed", "ack_check_error", "mic_monitor_error", "classification_error"):
                 if key in stream_metrics:
                     collector.set_metadata(key, stream_metrics[key])
             spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
@@ -1336,8 +1356,9 @@ class VoiceAgentCoordinator:
                     print(f"\033[2m[Resumption Context] Preserved unspoken residual ({residual_wc} words) with anchor \"{env.anchor_words}\" for overlap resumption.\033[0m\n")
 
                 # Pre-Roll Carryover (Stage 18.3B): Preserve collision/barge-in audio frames for next turn
-                if stream_metrics.get("interruption_audio_frames"):
-                    self.carryover_audio_frames = list(stream_metrics["interruption_audio_frames"])
+                carryover = stream_metrics.get("carryover_audio_frames") or stream_metrics.get("interruption_audio_frames")
+                if carryover:
+                    self.carryover_audio_frames = list(carryover)
                     if self.verbose:
                         print(f"[Collision Carryover] Preserved {len(self.carryover_audio_frames)} audio frames for next turn pre-roll.")
 
@@ -1387,7 +1408,8 @@ class VoiceAgentCoordinator:
                 ttft_ms=ttft_ms,
                 llm_model=self.llm_args.model,
                 ttfa_ms=ttfa_ms,
-                total_time_ms=total_time_to_first_audio_ms,
+                total_time_ms=total_time_to_first_audio_ms if t_first_audio and t_last_speech else None,
+                playback_basis=stream_metrics.get("playback_basis", "unknown"),
                 overlap_ms=overlap_ms,
                 llm_total_ms=llm_latency_ms,
                 is_streaming=True,
@@ -1487,6 +1509,8 @@ class VoiceAgentCoordinator:
             )
 
             if tts_metrics:
+                if is_resumption:
+                    self.resumption_engine.clear()
                 collector.record_event(EventName.TTS_REQUEST_START, tts_metrics.get("t_synth_start"))
                 collector.record_event(EventName.TTS_FIRST_CHUNK, tts_metrics.get("t_first_chunk"))
                 collector.record_event(EventName.TTS_SYNTH_END, tts_metrics.get("t_synth_end"))
@@ -1499,7 +1523,6 @@ class VoiceAgentCoordinator:
 
             # Calculate sequential timeline to first audible sound
             ttfa_ms = tts_metrics.get("ttfa_ms", 0.0) if tts_metrics else 0.0
-            total_time_to_first_audio_ms = vad_delay_ms + stt_latency_ms + llm_latency_ms + ttfa_ms
             is_fast = bool(vad_metrics.get("turn_predicted_fast", False))
 
             print_turn_scorecard(
@@ -1511,7 +1534,7 @@ class VoiceAgentCoordinator:
                 ttft_ms=llm_latency_ms if not is_resumption else 0.0,
                 llm_model=self.llm_args.model,
                 ttfa_ms=ttfa_ms,
-                total_time_ms=total_time_to_first_audio_ms,
+                total_time_ms=collector.compute_durations().get("total_time_to_audible_speech_ms"),
                 overlap_ms=0.0,
                 llm_total_ms=llm_latency_ms,
                 is_streaming=False,
