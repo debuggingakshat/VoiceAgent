@@ -62,7 +62,7 @@ EVENT_CERTAINTY: dict[str, Certainty] = {
     EventName.TTS_FIRST_CHUNK: "observed",
     EventName.TTS_SYNTH_END: "observed",
     EventName.PLAYBACK_ONSET: "estimated",  # Hardware DAC / CoreAudio buffer delay
-    EventName.PLAYBACK_FINISHED: "observed",
+    EventName.PLAYBACK_FINISHED: "estimated",
 }
 
 
@@ -130,6 +130,23 @@ class TurnCollector:
         """Record an event with a high-resolution monotonic timestamp."""
         t = timestamp_mono if timestamp_mono is not None else time.perf_counter()
         self.timestamps[event] = t
+
+    def record_stream_timing(self, metrics: dict[str, Any]) -> None:
+        """Absent events stay absent, especially on pre-playback cancellation."""
+        for event in (EventName.LLM_REQUEST_START, EventName.LLM_FIRST_TOKEN,
+                      EventName.LLM_STREAM_END, EventName.TTS_REQUEST_START,
+                      EventName.TTS_FIRST_CHUNK, EventName.TTS_SYNTH_END):
+            key = "t_llm_start" if event == EventName.LLM_REQUEST_START else f"t_{event}"
+            stamp = metrics.get(key)
+            if stamp is not None:
+                self.record_event(event, stamp)
+        self.set_metadata("playback_basis", metrics.get("playback_basis", "unknown"))
+        onset = metrics.get("t_playback_onset")
+        if onset is not None:
+            self.record_event(EventName.PLAYBACK_ONSET, onset)
+            finished = metrics.get("t_playback_finished")
+            if finished is not None:
+                self.record_event(EventName.PLAYBACK_FINISHED, finished)
 
     def set_metadata(self, key: str, value: Any) -> None:
         """Attach hardware, model, or audio metadata."""

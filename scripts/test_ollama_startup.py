@@ -3,6 +3,7 @@
 
 """Offline regression tests for local Ollama startup."""
 
+from email.message import Message
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
@@ -17,7 +18,7 @@ class OllamaStartupTests(unittest.TestCase):
         for body, expected in [(b'{"models":[]}', True), (b'{}', False), (b'Not Ollama', False)]:
             response.read.return_value = body
             self.assertEqual(chat.is_ollama_reachable(), expected)
-        request.side_effect = HTTPError(chat.DEFAULT_ENDPOINT, 404, "Missing", {}, None)
+        request.side_effect = HTTPError(chat.DEFAULT_ENDPOINT, 404, "Missing", Message(), None)
         self.assertFalse(chat.is_ollama_reachable())
 
     @patch.object(chat, "is_ollama_reachable", side_effect=[False, True])
