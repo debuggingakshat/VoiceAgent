@@ -4,7 +4,7 @@
 """Adversarial Verification Battery for Dynamic Audio Device Switching & Hardware Disconnect Resilience (Stage 18.5C).
 
 Verifies:
-1. Out-of-bounds device index fallback: resolve_audio_device(999) refreshes cache and resolves system default.
+1. Out-of-bounds device index fallback: resolve_audio_device(999) resolves system default.
 2. Non-existent device name fallback: resolve_audio_device("NonExistentXYZ") falls back safely without crashing.
 3. Mid-turn microphone disconnect resilience: Simulated mic detachment preserves pre-disconnect speech frames.
 4. Mid-turn speaker output disconnect recovery: StandardSoundDeviceBackend detects an inactive stream and re-binds.
@@ -18,7 +18,7 @@ from pathlib import Path
 import sys
 import time
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
@@ -61,12 +61,14 @@ def test_1_invalid_device_index_fallback() -> bool:
     print(f"  • Input fallback: index {dev_in_idx} ('{dev_in_name}') in {dur_in_ms:.1f} ms")
     print(f"  • Output fallback: index {dev_out_idx} ('{dev_out_name}') in {dur_out_ms:.1f} ms")
 
+    assert dev_in_idx == sd.query_devices(kind="input")["index"]
+    assert dev_out_idx == sd.query_devices(kind="output")["index"]
     assert dev_in_idx >= 0, f"Invalid resolved input device index: {dev_in_idx}"
     assert dev_out_idx >= 0, f"Invalid resolved output device index: {dev_out_idx}"
     assert isinstance(dev_in_name, str) and len(dev_in_name) > 0, "Empty resolved input device name!"
     assert isinstance(dev_out_name, str) and len(dev_out_name) > 0, "Empty resolved output device name!"
 
-    print("  [PASS] Invalid device index 999 safely trapped; refreshed hardware tables and resolved default devices!")
+    print("  [PASS] Invalid device index 999 safely trapped; resolved default devices!")
     return True
 
 
@@ -86,12 +88,14 @@ def test_2_invalid_device_name_fallback() -> bool:
     print(f"  • Input fallback: index {dev_in_idx} ('{dev_in_name}') in {dur_in_ms:.1f} ms")
     print(f"  • Output fallback: index {dev_out_idx} ('{dev_out_name}') in {dur_out_ms:.1f} ms")
 
+    assert dev_in_idx == sd.query_devices(kind="input")["index"]
+    assert dev_out_idx == sd.query_devices(kind="output")["index"]
     assert dev_in_idx >= 0, f"Invalid resolved input device index: {dev_in_idx}"
     assert dev_out_idx >= 0, f"Invalid resolved output device index: {dev_out_idx}"
     assert isinstance(dev_in_name, str) and len(dev_in_name) > 0, "Empty resolved input device name!"
     assert isinstance(dev_out_name, str) and len(dev_out_name) > 0, "Empty resolved output device name!"
 
-    print("  [PASS] Missing device name cleanly caught; PortAudio cache invalidated and restored default routing!")
+    print("  [PASS] Missing device name cleanly caught; restored default routing!")
     return True
 
 
@@ -142,37 +146,24 @@ def test_3_mid_turn_microphone_disconnect(vad: SileroVAD, voice: PiperVoice) -> 
         def close(self) -> None:
             self.closed = True
 
-    # Disconnect at frame 12 (~384ms into speech)
-    disconnect_stream = DisconnectingAudioStream(speech_frames, disconnect_frame=12)
-
-    t0 = time.perf_counter()
-    result = listen_and_endpoint(
-        vad=vad,
-        threshold=0.50,
-        silence_threshold_ms=300.0,
-        pre_roll_ms=300.0,
-        listen_timeout_sec=3.0,
-        audio_stream=disconnect_stream,
-        verbose=False,
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-    print(f"  • Turn recovery duration: {elapsed_ms:.1f} ms")
-    print(f"  • Stream closed properly: {disconnect_stream.closed}")
-
-    assert result is not None, "listen_and_endpoint returned None; pre-disconnect speech frames were lost!"
-    captured_audio, metrics = result
-
-    captured_duration_sec = metrics.get("audio_duration_sec", 0.0)
-    captured_frames = metrics.get("speech_frames", 0)
-
-    print(f"  • Preserved spoken audio duration: {captured_duration_sec:.2f} s ({captured_frames} frames)")
-    print(f"  • Total audio samples preserved: {len(captured_audio)}")
-
-    assert len(captured_audio) > 0, "No audio samples were preserved after disconnect!"
-    assert captured_frames >= 8, f"Expected at least 8 speech frames preserved, got {captured_frames}"
-    assert len(captured_audio) >= 12 * FRAME_SIZE, f"Expected at least 12 total frames captured, got {len(captured_audio) // FRAME_SIZE}"
-
+    # Choose a voiced region so variable leading silence cannot dominate the fixture.
+    vad.reset()
+    onset = next(i for i, frame in enumerate(speech_frames) if vad.step(frame) >= 0.5)
+    start = max(0, onset - 2)
+    original = speech_frames[start:start + 12]
+    disconnect_stream = DisconnectingAudioStream(original, disconnect_frame=12)
+    replacement = MagicMock()
+    continuation = speech_frames[start + 12:start + 16]
+    replacement.read.side_effect = [(frame.reshape(-1, 1), False) for frame in continuation]
+    with patch("detect_speech.resolve_audio_device", return_value=(1, "replacement")), \
+            patch("sounddevice.InputStream", return_value=replacement):
+        result = listen_and_endpoint(vad=vad, audio_stream=disconnect_stream, pre_roll_ms=512)
+    assert disconnect_stream.closed
+    replacement.start.assert_called_once()
+    replacement.close.assert_called_once()
+    assert result is not None
+    np.testing.assert_array_equal(result[0], np.concatenate(original + continuation))
+    print("  • Preserved 12 original frames and 4 replacement frames exactly.")
     print("  [PASS] Mid-turn microphone disconnect handled gracefully! Pre-disconnect speech preserved intact.")
     return True
 
@@ -214,7 +205,7 @@ def test_5_audio_backend_defensive_boundaries() -> bool:
     print("\n--- Test 5: Audio Driver Defensive Boundaries & HAL Lifecycle ---")
 
     # 1. Test CoreAudioVPIOBackend defensive exception handling
-    try:
+    with patch("audio_backend.CoreAudioVPIO"):
         vpio_backend = CoreAudioVPIOBackend(sample_rate=16000)
         # Mock underlying vpio to simulate native hardware errors
         mock_vpio = MagicMock()
@@ -225,7 +216,7 @@ def test_5_audio_backend_defensive_boundaries() -> bool:
         dummy_audio = np.zeros(512, dtype=np.float32)
         # Verify write_speaker does not raise
         written = vpio_backend.write_speaker(dummy_audio, source_rate=16000)
-        assert written == 512, f"CoreAudioVPIOBackend write_speaker expected 512 samples, got {written}"
+        assert written == 0, f"CoreAudioVPIOBackend failed write expected 0 samples, got {written}"
 
         # Verify read_mic does not raise
         mic_audio = vpio_backend.read_mic(512)
@@ -233,8 +224,6 @@ def test_5_audio_backend_defensive_boundaries() -> bool:
         assert np.all(mic_audio == 0.0), "CoreAudioVPIOBackend read_mic buffer was not zeroed"
 
         print("  • CoreAudio VPIO native error traps: Verified (write and read handled gracefully)")
-    except Exception as err:
-        print(f"  • CoreAudio VPIO native error test skipped/passed: {err}")
 
     # 2. Test StandardSoundDeviceBackend HAL contract adherence
     sd_backend = get_audio_backend(force_sounddevice=True)

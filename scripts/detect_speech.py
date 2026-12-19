@@ -281,7 +281,11 @@ def _open_capture_stream(
         dtype="float32",
         blocksize=FRAME_SIZE,
     )
-    sd_stream.start()
+    try:
+        sd_stream.start()
+    except Exception:
+        _close_capture_stream(sd_stream, is_context_stream=False)
+        raise
     return sd_stream, device_name, False, False
 
 
@@ -291,10 +295,12 @@ def _close_capture_stream(active_stream: Any, *, is_context_stream: bool) -> Non
         if is_context_stream:
             active_stream.__exit__(None, None, None)
         else:
-            if hasattr(active_stream, "stop"):
-                active_stream.stop()
-            if hasattr(active_stream, "close"):
-                active_stream.close()
+            try:
+                if hasattr(active_stream, "stop"):
+                    active_stream.stop()
+            finally:
+                if hasattr(active_stream, "close"):
+                    active_stream.close()
     except Exception:
         pass
 
@@ -452,37 +458,24 @@ def listen_and_endpoint(
                         break
                     return None
 
-                rebind_count += 1
-                if rebind_count > max_rebinds:
-                    print(f"\n\033[1;91m❌ [AUDIO DISCONNECT] Maximum re-bind attempts exceeded: {stream_err}\033[0m")
-                    if speech_frames:
+                print(f"[AUDIO DISCONNECT] Microphone read failed: {stream_err}")
+                _close_capture_stream(active_stream, is_context_stream=is_context_stream)
+                active_stream = None
+                while rebind_count < max_rebinds:
+                    if stop_event is not None and stop_event.is_set():
                         break
-                    return None
-
-                print(
-                    f"\n\033[1;93m⚠️ [AUDIO DISCONNECT] Microphone disconnected mid-turn ({stream_err}). "
-                    f"Re-binding to system default microphone...\033[0m"
-                )
-                try:
-                    if hasattr(active_stream, "stop"):
-                        active_stream.stop()
-                    if hasattr(active_stream, "close"):
-                        active_stream.close()
-                except Exception:
-                    pass
-
-                dev_idx, dev_name = resolve_audio_device(None, kind="input")
-                print(f"\033[1;92m✓ [AUDIO ROUTING] Re-bound to: '{dev_name}' (index {dev_idx})\033[0m")
-                rebound_stream = sd.InputStream(
-                    device=dev_idx,
-                    samplerate=SAMPLE_RATE,
-                    channels=1,
-                    dtype="float32",
-                    blocksize=FRAME_SIZE,
-                )
-                rebound_stream.start()
-                active_stream = rebound_stream
-                is_context_stream = False
+                    rebind_count += 1
+                    try:
+                        active_stream, name, is_context_stream, _ = _open_capture_stream()
+                    except (sd.PortAudioError, RuntimeError, ValueError, OSError) as err:
+                        print(f"[AUDIO ROUTING] Microphone retry {rebind_count} failed: {err}")
+                        if rebind_count < max_rebinds:
+                            time.sleep(0.1)
+                        continue
+                    print(f"[AUDIO ROUTING] Reconnected to {name}")
+                    break
+                if active_stream is None:
+                    break
                 continue
             chunk_flat = audio_chunk.flatten()
             now = time.perf_counter()
@@ -703,7 +696,8 @@ def listen_and_endpoint(
 
         return None
     finally:
-        _close_capture_stream(active_stream, is_context_stream=is_context_stream)
+        if active_stream is not None:
+            _close_capture_stream(active_stream, is_context_stream=is_context_stream)
 
 
 def parse_args() -> argparse.Namespace:

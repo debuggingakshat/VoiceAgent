@@ -63,7 +63,7 @@ class AudioBackend(ABC):
 
     @abstractmethod
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
-        """Write synthesized float32 audio samples to speakers."""
+        """Return accepted backend frames after resampling, or zero on failure."""
 
     @abstractmethod
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
@@ -106,8 +106,10 @@ class AudioBackend(ABC):
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        self.stop()
-        self.close()
+        try:
+            self.stop()
+        finally:
+            self.close()
 
 
 @contextmanager
@@ -125,14 +127,16 @@ def active_audio_session(
     if the caller had `backend` already running before the turn, it also remains running.
     """
     was_running = backend.is_running()
-    if not was_running:
-        backend.start()
     try:
+        if not was_running:
+            backend.start()
         yield backend
     finally:
         if not keep_open:
-            backend.stop()
-            backend.close()
+            try:
+                backend.stop()
+            finally:
+                backend.close()
         elif not was_running:
             backend.stop()
 
@@ -162,10 +166,16 @@ class CoreAudioVPIOBackend(AudioBackend):
             return 0
 
         try:
-            return self.vpio.write_speaker(audio)
+            written = self.vpio.write_speaker(audio)
         except Exception as err:
             print(f"\033[1;93m⚠️ [AUDIO DISCONNECT] CoreAudio VPIO write failed ({err}). Handling gracefully.\033[0m")
-            return len(audio)
+            return 0
+        if written != len(audio):
+            # A prefix may already be queued. Never retry the entire block.
+            self.clear_playback()
+            print(f"[AUDIO] Incomplete speaker write ({written}/{len(audio)} frames). Playback cleared.")
+            return 0
+        return written
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         try:
@@ -232,10 +242,16 @@ class WebRTCAEC3Backend(AudioBackend):
             return 0
 
         try:
-            return self.aec3.write_speaker(audio)
+            written = self.aec3.write_speaker(audio)
         except Exception as err:
             print(f"\033[1;93m⚠️ [AUDIO DISCONNECT] WebRTC AEC3 write failed ({err}). Handling gracefully.\033[0m")
-            return len(audio)
+            return 0
+        if written != len(audio):
+            # A prefix may already be queued. Never retry the entire block.
+            self.clear_playback()
+            print(f"[AUDIO] Incomplete speaker write ({written}/{len(audio)} frames). Playback cleared.")
+            return 0
+        return written
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         try:
@@ -341,7 +357,12 @@ class StandardSoundDeviceBackend(AudioBackend):
             except Exception:
                 pass
             self._stream = None
-        self._open(None)
+        try:
+            self._open(None)
+        except Exception:
+            # Never replay a failed turn when a device returns later.
+            self.clear_playback(0)
+            raise
 
     def stop(self) -> None:
         self._is_running = False
@@ -471,25 +492,17 @@ def resolve_audio_device(
         except (sd.PortAudioError, ValueError, IndexError) as err:
             print(
                 f"\033[1;93m⚠️ [AUDIO ROUTING] Device {repr(device)} unavailable ({err}). "
-                f"Refreshing hardware device cache and falling back to system default...\033[0m"
+                f"Falling back to system default...\033[0m"
             )
 
-    # 2. Force PortAudio to refresh hardware device tables (re-scans CoreAudio/ALSA)
+    # Never terminate process-wide PortAudio while another stream may be active.
     try:
-        sd._terminate()
-        sd._initialize()
-    except Exception:
-        pass
-
-    # 3. Query refreshed system default for requested kind
-    try:
-        default_info = sd.query_devices(kind=kind)
-        default_idx = default_info.get("index")
-        if default_idx is None:
-            default_pair = sd.default.device
-            default_idx = default_pair[0 if kind == "input" else 1]
-        default_name = str(default_info.get("name", "Default Audio Device"))
-        return int(default_idx), default_name
-    except Exception as fallback_err:
-        print(f"\033[1;91m❌ [AUDIO ROUTING] Failed to query default device: {fallback_err}\033[0m")
-        return 0, "System Default"
+        info = sd.query_devices(kind=kind)
+        index = info.get("index")
+        if index is None:
+            index = sd.default.device[0 if kind == "input" else 1]
+        if index < 0 or info.get(channel_key, 0) <= 0:
+            raise ValueError("No usable default device")
+        return int(index), str(info["name"])
+    except (sd.PortAudioError, ValueError, IndexError, TypeError, KeyError) as err:
+        raise RuntimeError(f"No usable default {kind} device: {err}") from err
