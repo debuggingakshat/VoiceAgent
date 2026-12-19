@@ -565,14 +565,14 @@ class VoiceAgentCoordinator:
         if self.stream_tts:
             mode_parts.append("Phrase-Pipelined TTS" if self.phrase_tts else "Sentence-Pipelined TTS")
         if self.enable_ducking:
-            mode_parts.append("Dynamic Ducking (25%)")
+            mode_parts.append(f"Dynamic Ducking ({self.ducking_gain:.0%})")
         if self.enable_lexical_backchannel:
             mode_parts.append("Micro-STT Backchannel Discrimination")
         mode_parts.append("Zero-LLM Overlap Resumption")
-        using_webrtc = self.force_webrtc or sys.platform != "darwin"
-        mode_parts.append(
-            "Software AEC (WebRTC AEC3 + miniaudio)" if using_webrtc else "Hardware AEC (Apple CoreAudio VPIO)"
-        )
+        if self.session_backend is None:
+            requested = "WebRTC AEC3" if self.force_webrtc or sys.platform != "darwin" else "CoreAudio VPIO"
+            mode_parts.append(f"Requested backend: {requested}")
+
         if self.wake_word:
             mode_parts.append(f"Wake-Word Gate ('{self.wake_word}')")
         elif self.ptt:
@@ -589,8 +589,8 @@ class VoiceAgentCoordinator:
             f"\033[2mSettings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, "
             f"History limit={self.max_history_turns} turns, Inactivity timeout={self.listen_timeout_sec:.0f}s.\033[0m"
         )
-        aec_desc = "WebRTC AEC3 software AEC" if using_webrtc else "CoreAudio hardware AEC"
-        print(f"\033[36mTip:\033[0m Headphone-free operation active (built-in speakers & mic supported via {aec_desc}). Press Ctrl+C at any time to exit.")
+        print("Press Ctrl+C to exit. Use headphones if you hear feedback.")
+
         if not self.verbose:
             print("\033[2m(Run with --verbose to view granular Ollama token metrics & debug frames)\033[0m\n")
         else:
@@ -603,8 +603,7 @@ class VoiceAgentCoordinator:
         """Initialize (and optionally start) the session-persistent AudioBackend across all turns."""
         if self.session_backend is None:
             self.session_backend = get_audio_backend(force_webrtc=self.force_webrtc)
-            if self.verbose:
-                print(f"[HAL] Session-persistent audio backend ready: {self.session_backend.get_name()}")
+            print(f"[HAL] Selected backend: {self.session_backend.get_name()}")
         if start and not self.session_backend.is_running():
             self.session_backend.start()
             self.session_backend.clear_capture()
