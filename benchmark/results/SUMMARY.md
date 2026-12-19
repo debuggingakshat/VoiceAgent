@@ -1,12 +1,35 @@
 # Sanitized Benchmark Records, Summaries & Methodology (Task 1 & Task 2)
 
-This directory contains sanitized, reproducible JSON Lines telemetry exported from `logs/` alongside raw methodology notes so external reviewers can inspect turn-level data and re-run comparison summaries locally.
+This directory contains sanitized, reproducible JSON Lines telemetry from local experiments alongside raw methodology notes so external reviewers can inspect turn-level data and re-run comparison summaries locally.
 
 All user-specific machine identifiers, OS uptime clocks (`timestamps_mono`), wall-clock timestamps, raw free-form audio transcripts, and free-form model response strings have been stripped (`benchmark/prompts.json` scripted prompt labels are retained for traceability).
 
 ---
 
-## 1. Environment & Model Manifest
+## Cori Medium paired replay
+
+Run `uv run python scripts/report_pairs.py benchmark/results/task1_cori_1216.jsonl` to recompute the main comparison. Use `task1_cori_800.jsonl` for the initial run. Each file contains two excluded warm-up rows and 20 measured pairs. These are warm tests. Neither measures cold start.
+
+| Stage in ms, 1,216 ms silence | Sequential median / p95 | Phrase streaming median / p95 |
+|---|---:|---:|
+| Estimated end of speech to decision | 1272 / 1304 | 1272 / 1304 |
+| Whisper request | 141 / 251 | 145 / 209 |
+| Qwen first text | 62 / 156 | 75 / 156 |
+| Qwen full generation | 528 / 742 | 521 / 810 |
+| End of transcription to synthesis request | 528 / 742 | 254 / 306 |
+| Piper request to first audio | 109 / 143 | 48 / 81 |
+| First audio to output signal | 46 / 54 | 43 / 50 |
+| **Estimated end of speech to output signal** | **2119 / 2443** | **1765 / 1875** |
+
+Streaming won 19/20 pairs. The one-word greeting was 1.8 ms slower. Median within-prompt saving was 316.6 ms. The difference between group medians was 353.7 ms. Percentiles use nearest rank for p95 (19th of 20). Compute totals per turn because generation overlaps synthesis and medians do not add.
+
+- Replayed identical frozen 16 kHz WAVs with unknown input voice, matching hashes across runs. Silero decisions use a simulated 32 ms frame clock. Estimate speech end from the last active 20 ms RMS window using a floor of 0.005 and three times estimated noise. Neither configuration streams STT. Both use persistent Whisper base.en, local Qwen3 4B Instruct (temperature zero, seed 42) and Cori Medium. Piper audio can vary.
+- Sequential waits for the full reply and synthesis. Streaming starts Piper on phrases. Both use the standard 16 kHz output backend. Timestamp the first sample of magnitude at least 0.005 using callback entry plus sample offset, then mute the buffer. This excludes device and acoustic delay. It does not measure live VPIO latency.
+- Independent histories, alternating order, ten pairs each way. Median savings were 307 ms streaming first and 320 ms streaming second. Prompt caching remains possible. Both modes returned matching transcripts and replies in the complete run. This checks parity, not transcription accuracy.
+- Initial 800 ms experiment completed 17/20 pairs. Sequential median/p95 were 1679/1917 ms and streamed 1327/1626 ms. ID 3 was filtered as a possible silence artifact. IDs 12 and 13 ended mid-question. Both sides of each failed pair remain in the records and are excluded from statistics.
+- Follow-up added a confirmed-speech check for short courtesies and waited 1,216 ms, retaining only 800 ms trailing silence for Whisper. All pairs completed. The longer wait is experimental. Compare modes within each run because both the input handling and eligible sample changed. A fresh 800 ms run uses the corrected filter.
+
+## 1. Historical environment and model manifest
 
 | Item | Configuration Used in Measured Runs |
 |---|---|
@@ -19,7 +42,7 @@ All user-specific machine identifiers, OS uptime clocks (`timestamps_mono`), wal
 
 ---
 
-## 2. Reproducing the Offline A/B Report
+## 2. Historical Lessac report
 
 Compare the sanitized Task 1 baseline and streaming-optimized datasets directly without needing microphone hardware or re-synthesizing audio:
 
@@ -52,7 +75,7 @@ uv run python scripts/benchmark_interruption.py --volume 0
 
 ---
 
-## 3. Task 1 Summary — Turn-Taking Latency (20-Turn Frozen Audio Suite)
+## 3. Historical Lessac Task 1 Summary — Turn-Taking Latency (20-Turn Frozen Audio Suite)
 
 ### 3.1 Baseline Sequential vs. Pipelined Streaming (Matched 800 ms VAD Cutoff)
 
