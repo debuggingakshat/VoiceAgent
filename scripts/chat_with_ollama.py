@@ -66,7 +66,7 @@ def request_body(
         "think": False,
         "keep_alive": args.keep_alive,
         "stream": True,
-        "options": GENERATION_OPTIONS,
+        "options": {**GENERATION_OPTIONS, **getattr(args, "benchmark_options", {})},
     }
     if tools:
         payload["tools"] = tools
