@@ -41,6 +41,7 @@ from detect_speech import (
     listen_and_endpoint,
 )
 from piper.voice import PiperVoice
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 import sounddevice as sd
 
@@ -260,7 +261,7 @@ def main() -> None:
 
     # Pre-load models
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
 
     t_start = time.perf_counter()
     p1 = test_1_invalid_device_index_fallback()

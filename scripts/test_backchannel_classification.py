@@ -32,6 +32,7 @@ from backchannel_detector import BackchannelDetector
 from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from detect_speech import DEFAULT_VAD_MODEL, SileroVAD
 from streaming_pipeline import StreamingPipeline
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 
@@ -173,7 +174,7 @@ def test_1_lexical_taxonomy_matrix() -> bool:
 def test_2_micro_stt_burst_audio_classification() -> bool:
     """Test 2: Micro-STT burst audio classification via local Whisper."""
     print("\n--- Test 2: Audio Micro-STT Burst Classification (Whisper Latency Benchmark) ---")
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     detector = BackchannelDetector()
 
     test_phrases = [
@@ -217,7 +218,7 @@ def test_3_end_to_end_lexical_discrimination() -> bool:
     """Test 3: End-to-end StreamingPipeline lexical discrimination during active speaker playback."""
     print("\n--- Test 3: End-to-End StreamingPipeline Lexical Discrimination ---")
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     detector = BackchannelDetector()
 
     # Case A: Brief Continuer ("yeah", 8 frames = 256ms) -> Unducks volume to 100%, 0 dropped words

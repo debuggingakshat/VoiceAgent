@@ -31,6 +31,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from piper_loader import PiperModelError, load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 from text_chunker import TextChunker
 
@@ -191,7 +192,7 @@ def main() -> None:
     args = parser.parse_args()
 
     print(f"Loading Piper voice from {args.piper_model}...")
-    voice = PiperVoice.load(str(args.piper_model))
+    voice = load_piper_voice(args.piper_model)
 
     records = run_phrase_benchmark(voice)
 
@@ -205,4 +206,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except PiperModelError as exc:
+        raise SystemExit(str(exc)) from None

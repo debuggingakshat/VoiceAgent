@@ -30,6 +30,7 @@ from audio_dsp import apply_gain_ramp, apply_audio_ducking, measure_step_discont
 from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SileroVAD
 from streaming_pipeline import StreamingPipeline
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 
@@ -176,7 +177,7 @@ def test_2_two_tier_brief_continuer_speech() -> bool:
     print("\n--- Test 2: Two-Tier State Machine: Brief Continuer Speech (Non-Aborting) ---")
 
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
 
     # Synthesize brief user vocalization (6 frames = 192ms at 16kHz, representing 'uh-huh')
     user_frames = synthesize_speech_frames(voice, "uh-huh yeah", vad=vad)[:6]
@@ -251,7 +252,7 @@ def test_3_two_tier_sustained_barge_in_abort() -> bool:
     print("\n--- Test 3: Two-Tier State Machine: Sustained Speech Upgrades to Barge-In Abort ---")
 
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
 
     # Synthesize sustained user speech (16 frames = 512ms at 16kHz, representing 'Wait stop, I have a question')
     user_frames = synthesize_speech_frames(voice, "Wait stop! I want to ask you a question right now.", vad=vad)[:16]

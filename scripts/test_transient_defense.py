@@ -35,6 +35,7 @@ from detect_speech import (
     listen_and_endpoint,
 )
 from piper.voice import PiperVoice
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 from transcribe_audio import clean_transcript, is_whisper_hallucination, transcribe
 
@@ -124,7 +125,7 @@ def run_automated_adversarial_battery() -> bool:
         print(f"  Error: Piper model not found at {DEFAULT_PIPER_MODEL}")
         return False
 
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     short_words = ["Yes.", "Stop.", "Hey.", "No.", "Bye."]
     vad_pad = np.zeros(int(SAMPLE_RATE * 0.15), dtype=np.float32)
 

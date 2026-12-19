@@ -40,6 +40,7 @@ from detect_speech import (
 )
 from piper.voice import PiperVoice
 from streaming_pipeline import StreamingPipeline
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 from transcribe_audio import WhisperServerManager, clean_transcript, transcribe
 
@@ -152,7 +153,7 @@ def test_1_pre_playback_collision() -> bool:
     print("\n--- Test 1: Pre-Playback Turn Collision Simulation (User Precedence) ---")
 
     # Load Piper and VAD
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     vad = SileroVAD(DEFAULT_VAD_MODEL)
 
     # Synthesize realistic user speech for the collision ("Wait, stop!")
@@ -231,7 +232,7 @@ def test_2_sub50ms_early_playback_abort() -> bool:
     print(f"  • Active Audio Backend: {backend.get_name()}")
 
     # Synthesize at the voice’s native sample rate
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     audio_pcm = synthesize_native_audio(voice, "Testing rapid hardware abort.")
 
     backend.start()
@@ -269,7 +270,7 @@ def test_3_pre_roll_carryover_whisper() -> bool:
     manager = WhisperServerManager()
     manager.ensure_running()
 
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     vad = SileroVAD(DEFAULT_VAD_MODEL)
 
     # Synthesize test utterance: "Wait explain the solar system in ten words."
@@ -342,7 +343,7 @@ def test_4_state_machine_stress() -> bool:
     """Test 4: High-frequency cancellation stress test across thread lifecycle."""
     print("\n--- Test 4: State Machine Determinism & Cancellation Torture Test ---")
 
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     pipeline = StreamingPipeline(
         piper_voice=voice,
         play_audio=False,  # Headless stress test

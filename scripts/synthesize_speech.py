@@ -17,8 +17,10 @@ import numpy as np
 import sounddevice as sd
 from piper.voice import PiperVoice
 
-
-DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[1] / "models/piper/en_US-lessac-medium.onnx"
+if __package__:
+    from .piper_loader import DEFAULT_MODEL_PATH, PiperModelError, load_piper_voice
+else:
+    from piper_loader import DEFAULT_MODEL_PATH, PiperModelError, load_piper_voice
 
 
 def sanitize_text_for_tts(text: str) -> str:
@@ -156,19 +158,12 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    if not args.model.is_file():
-        raise SystemExit(
-            f"Voice model file not found: {args.model}\n"
-            f"Run the model download command first: "
-            f"curl -L -o {args.model} ... and {args.model}.json ..."
-        )
-
     print(f"Loading voice model: {args.model}...")
     t0 = time.perf_counter()
     try:
-        voice = PiperVoice.load(str(args.model))
-    except Exception as error:
-        raise SystemExit(f"Failed to load Piper voice model: {error}") from error
+        voice = load_piper_voice(args.model)
+    except PiperModelError as error:
+        raise SystemExit(str(error)) from None
     load_ms = (time.perf_counter() - t0) * 1000.0
     print(f"Voice model loaded in {load_ms:.2f} ms (Sample rate: {voice.config.sample_rate} Hz).")
 

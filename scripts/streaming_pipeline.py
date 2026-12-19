@@ -53,6 +53,7 @@ from detect_speech import (
 from audio_backend import AudioBackend, active_audio_session, get_audio_backend
 from audio_dsp import apply_gain_ramp
 from backchannel_detector import ClassificationResult, BackchannelDetector, get_default_backchannel_detector
+from piper_loader import PiperModelError, load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_VOICE_MODEL
 from repetition_detector import RepetitionDetector
 from text_chunker import TextChunker, truncate_sentence_to_duration
@@ -1265,7 +1266,7 @@ def run_self_tests() -> None:
     print("--- Running StreamingPipeline Verification Self-Tests ---")
 
     print(f"Loading Piper voice from {DEFAULT_VOICE_MODEL}...")
-    voice = PiperVoice.load(str(DEFAULT_VOICE_MODEL))
+    voice = load_piper_voice(DEFAULT_VOICE_MODEL)
     pipeline = StreamingPipeline(piper_voice=voice, play_audio=False)
 
     # Test 1: Verification of queue ordering and gapless chunk processing
@@ -1356,7 +1357,7 @@ def main() -> None:
         run_self_tests()
         return
 
-    voice = PiperVoice.load(str(DEFAULT_VOICE_MODEL))
+    voice = load_piper_voice(DEFAULT_VOICE_MODEL)
     pipeline = StreamingPipeline(piper_voice=voice, play_audio=args.play)
 
     llm_args = argparse.Namespace(
@@ -1373,4 +1374,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except PiperModelError as exc:
+        raise SystemExit(str(exc)) from None

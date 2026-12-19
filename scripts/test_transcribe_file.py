@@ -46,6 +46,7 @@ from audio_ingest import (
     open_normalized_audio,
 )
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SileroVAD
+from piper_loader import load_piper_voice
 from prepare_benchmark_audio import DEFAULT_PIPER_MODEL, save_pcm16_wav, synthesize_text_segment
 from run_agent import (
     LAUNCHER_ACTION_LIVE,
@@ -462,7 +463,7 @@ def main() -> None:
     print("=" * 72)
     t_start = time.perf_counter()
 
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
 
     assert test_1_30min_ram_endurance_chunking(voice)
     assert test_2_cross_format_ingestion_and_cleanup(voice)

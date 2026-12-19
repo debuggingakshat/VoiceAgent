@@ -36,6 +36,7 @@ from scipy.signal import resample_poly
 import sounddevice as sd
 
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMPLE_RATE, SileroVAD
+from piper_loader import PiperModelError, load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL, PiperVoice
 from text_chunker import truncate_sentence_to_duration
 
@@ -259,7 +260,7 @@ def main() -> None:
     print(f"VAD model:       {args.vad_model.name}")
     print(f"Volume level:    {args.volume:.2f} (quiet bench mode)")
 
-    voice = PiperVoice.load(str(args.voice_model))
+    voice = load_piper_voice(args.voice_model)
     vad = SileroVAD(args.vad_model)
 
     stimuli = prepare_stimuli(voice)
@@ -381,4 +382,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except PiperModelError as exc:
+        raise SystemExit(str(exc)) from None

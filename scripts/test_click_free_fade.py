@@ -35,6 +35,7 @@ from coreaudio_vpio import CoreAudioVPIO
 from detect_speech import DEFAULT_VAD_MODEL, SileroVAD
 from piper.voice import PiperVoice
 from streaming_pipeline import StreamingPipeline
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 
@@ -210,7 +211,7 @@ def main() -> None:
     print(" Stage 19.3: Adversarial Acoustic Click-Free Fade-Out Battery")
     print("=" * 70)
 
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
 
     t_start = time.perf_counter()
     p1 = test_1_step_discontinuity_elimination()

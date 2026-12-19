@@ -22,10 +22,10 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import numpy as np
-from piper import PiperVoice
 
 from conversational_resumption import InterruptionEnvelope, ResumptionEngine
 from streaming_pipeline import StreamingPipeline
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 
@@ -155,7 +155,7 @@ def test_2_envelope_capture_and_anchor_rewind() -> bool:
 def test_3_zero_llm_instant_resumption_benchmark() -> bool:
     """Test 3: End-to-End Zero-LLM Instant Resumption Benchmark (TTFA < 80 ms)."""
     print("\n--- Test 3: Zero-LLM Fast-Path Resumption Benchmark (Sub-80ms TTFA) ---")
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     pipeline = StreamingPipeline(piper_voice=voice, play_audio=False)
     engine = ResumptionEngine(anchor_word_count=3)
 

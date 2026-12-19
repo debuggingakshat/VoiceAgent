@@ -29,6 +29,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from piper.voice import PiperVoice
 from streaming_pipeline import DEFAULT_FALLBACK_RECOVERY_PHRASE, StreamingPipeline
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 
@@ -331,7 +332,7 @@ def main() -> None:
     print(" Stage 18.4C: Runaway LLM Stream & Loop Detection Battery")
     print("=" * 70)
 
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
 
     t_start = time.perf_counter()
     p1 = test_1_ngram_repetition_trap(voice)

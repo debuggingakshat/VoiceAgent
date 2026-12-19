@@ -57,6 +57,7 @@ from run_agent import (
     wait_for_ptt_trigger,
 )
 from streaming_pipeline import StreamingPipeline
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 from transcribe_audio import WhisperServerManager, transcribe
 
@@ -528,7 +529,7 @@ def main() -> None:
     whisper_mgr.ensure_running()
 
     try:
-        voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+        voice = load_piper_voice(DEFAULT_PIPER_MODEL)
         vad = SileroVAD(DEFAULT_VAD_MODEL)
 
         assert test_1_zero_reinit_across_five_turns(voice, vad)

@@ -36,6 +36,7 @@ from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from conversational_resumption import InterruptionEnvelope, ResumptionEngine
 from detect_speech import DEFAULT_VAD_MODEL, SileroVAD
 from streaming_pipeline import StreamingPipeline
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 
@@ -138,7 +139,7 @@ def test_1_continuation_flow() -> bool:
     """Scenario 1: User says continuer ('yeah') -> 0 dropped words, 100% volume restore."""
     print("\n--- Test 1: Continuation Test (Backchannel Continuer Recovery) ---")
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     detector = BackchannelDetector()
 
     # User speaks "yeah" (8 frames = 256ms)
@@ -188,7 +189,7 @@ def test_2_interruption_and_envelope_capture() -> tuple[bool, InterruptionEnvelo
     """Scenario 2: User says 'Wait stop' -> halts playback in < 350 ms & captures envelope."""
     print("\n--- Test 2: Interruption Test (Lexical Barge-In & Envelope Capture) ---")
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     detector = BackchannelDetector()
     engine = ResumptionEngine(anchor_word_count=3)
 
@@ -266,7 +267,7 @@ def test_3_conversational_resumption_benchmark(envelope: InterruptionEnvelope) -
     """Scenario 3: User says 'continue' -> 3-word overlap rewind in < 80 ms TTFA with Zero-LLM."""
     print("\n--- Test 3: Resumption Test (3-Word Overlap Rewind & Zero-LLM Benchmark) ---")
     engine = ResumptionEngine(anchor_word_count=3)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     pipeline = StreamingPipeline(piper_voice=voice, play_audio=False)
 
     # 1. Warm-up
@@ -320,7 +321,7 @@ def test_4_silence_artifact_does_not_abort() -> bool:
 
     print("\n--- Test 4: Silence / AEC Residual False-Trigger Guard Verification ---")
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
 
     class _SilenceArtifactDetector(BackchannelDetector):
         def classify_audio(self, audio: np.ndarray, sample_rate: int = 16000) -> ClassificationResult:
@@ -375,7 +376,7 @@ def test_5_natural_continuer_above_350ms_survives() -> bool:
     """Scenario 5: Natural 12-13 frame (~400 ms) human continuer must NOT trigger false abort under 650 ms ceiling."""
     print("\n--- Test 5: Natural 416 ms Human Continuer Survival (650 ms Ceiling + Progressive Peek) ---")
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     detector = BackchannelDetector()
 
     # Build a 13-frame (416 ms) sustained "yeah" burst mimicking real Silero VAD hangover (>350 ms)
@@ -420,7 +421,7 @@ def test_6_progressive_peek_early_abort() -> bool:
     """Scenario 6: Continuous 704 ms abort command is caught early by 320 ms progressive micro-STT peek."""
     print("\n--- Test 6: Early Abort via 320 ms Progressive Micro-STT Peek ---")
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     detector = BackchannelDetector()
 
     # Build a 26-frame (832 ms) continuous abort sequence starting with "Wait, hold on" under an 800 ms ceiling

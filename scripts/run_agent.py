@@ -29,7 +29,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import numpy as np
 import sounddevice as sd
-from piper.voice import PiperVoice
 
 from chat_with_ollama import (
     DEFAULT_ENDPOINT as DEFAULT_OLLAMA_ENDPOINT,
@@ -73,6 +72,7 @@ from streaming_stt import StreamingSTT
 from text_chunker import is_stall_phrase
 from turn_predictor import TurnPredictor
 from audio_dsp import resample_to_16k
+from piper_loader import PiperModelError, load_piper_voice
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
     sanitize_text_for_tts,
@@ -490,24 +490,25 @@ class VoiceAgentCoordinator:
         total_init_steps = 4 if warm_llm else 3
         print("Initializing local voice agent components...")
 
-        # 1. Load VAD
+        # 1. Load Piper TTS voice into RAM
+        t0 = time.perf_counter()
+        self.piper_voice = load_piper_voice(piper_model_path)
+        print(f"  [1/{total_init_steps}] Piper TTS voice loaded: {piper_model_path.name} ({(time.perf_counter() - t0)*1000:.1f} ms)")
+
+        # 2. Load VAD
         t0 = time.perf_counter()
         self.vad = SileroVAD(vad_model_path)
-        print(f"  [1/{total_init_steps}] Silero VAD loaded ({(time.perf_counter() - t0)*1000:.1f} ms)")
+        print(f"  [2/{total_init_steps}] Silero VAD loaded ({(time.perf_counter() - t0)*1000:.1f} ms)")
 
-        # 2. Check Whisper availability
+        # 3. Check Whisper availability
         t0 = time.perf_counter()
         # Quick test audio array to verify STT engine
         dummy_audio = np.zeros(16000, dtype=np.float32)
         _, _, stt_engine = transcribe(dummy_audio)
-        print(f"  [2/{total_init_steps}] Whisper STT engine ready: {stt_engine} ({(time.perf_counter() - t0)*1000:.1f} ms)")
-
-        # 3. Load Piper TTS voice into RAM
-        t0 = time.perf_counter()
-        self.piper_voice = PiperVoice.load(str(piper_model_path))
-        print(f"  [3/{total_init_steps}] Piper TTS voice loaded: {piper_model_path.name} ({(time.perf_counter() - t0)*1000:.1f} ms)")
+        print(f"  [3/{total_init_steps}] Whisper STT engine ready: {stt_engine} ({(time.perf_counter() - t0)*1000:.1f} ms)")
 
         # 4. Optionally pre-warm local Ollama LLM weights & system prompt KV cache
+        llm_ready = False
         if warm_llm:
             print(f"  [4/4] Warming up Ollama LLM ({ollama_model})...", end=" ", flush=True)
             warm_res = warm_ollama_model(
@@ -518,7 +519,8 @@ class VoiceAgentCoordinator:
                 tools=self.tool_registry.ollama_tools() if self.tool_registry is not None else None,
                 autostart=True,
             )
-            if warm_res.reachable:
+            llm_ready = warm_res.reachable
+            if llm_ready:
                 extra = "auto-started ollama serve, " if warm_res.started_server else ""
                 print(
                     f"ready ({extra}{warm_res.latency_ms:.1f} ms, "
@@ -528,7 +530,7 @@ class VoiceAgentCoordinator:
             else:
                 print(
                     f"unavailable ({warm_res.error}). "
-                    "Start 'ollama serve' before speaking for live LLM replies."
+                    f"Check ollama serve and confirm {ollama_model} is installed with ollama list."
                 )
 
         # 4. Initialize StreamingPipeline if enabled
@@ -539,7 +541,12 @@ class VoiceAgentCoordinator:
                 enable_phrase_streaming=self.phrase_tts,
             )
 
-        print("\nAll components ready! Starting conversational loop.")
+        if llm_ready:
+            print("\nSpeech models and Ollama ready. Starting conversational loop.")
+        elif warm_llm:
+            print("\nSpeech models ready. Ollama warm-up failed. Live replies may be unavailable.")
+        else:
+            print("\nSpeech models ready. Ollama warm-up skipped. Live replies are unverified.")
         mode_parts = []
         if self.stream_stt:
             mode_parts.append("Overlapped STT")
@@ -2315,7 +2322,7 @@ def run_menu_self_tests() -> bool:
                 return f
             return np.zeros(num_samples, dtype=np.float32)
 
-    cap_voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    cap_voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     cap_chunks = list(cap_voice.synthesize("Hello there."))
     cap_pcm = np.concatenate([c.audio_float_array for c in cap_chunks])
     cap_16k = resample_to_16k(cap_pcm, cap_voice.config.sample_rate)
@@ -2516,7 +2523,7 @@ def run_menu_self_tests() -> bool:
         def clear_capture(self) -> None:
             self.mic_queue.clear()
 
-    _pv = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    _pv = load_piper_voice(DEFAULT_PIPER_MODEL)
     _yeah_raw = np.concatenate([c.audio_float_array for c in _pv.synthesize("Yeah.")])
     _yeah_16k = resample_to_16k(_yeah_raw, _pv.config.sample_rate)
     _sil_pre = [np.zeros(FRAME_SIZE, dtype=np.float32) for _ in range(3)]
@@ -2851,6 +2858,8 @@ def main() -> None:
     def _run_live() -> None:
         try:
             agent = _create_coordinator_from_args(args, active_kb_source=session_kb_source)
+        except PiperModelError as err:
+            raise SystemExit(str(err)) from None
         except (FileNotFoundError, ValueError) as err:
             print(f"Voice RAG Error: {err}", file=sys.stderr)
             sys.exit(1)

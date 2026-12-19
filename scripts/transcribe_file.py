@@ -1092,10 +1092,10 @@ def run_file_transcription_session(
 
 def _synth_piper_wav(wav_path: Path, sentences_with_gaps: list[tuple[str, float]]) -> None:
     """Create a 16 kHz mono PCM16 WAV from Piper sentences separated by silence gaps."""
-    from piper.voice import PiperVoice
+    from piper_loader import load_piper_voice
     from prepare_benchmark_audio import DEFAULT_PIPER_MODEL, save_pcm16_wav, synthesize_text_segment
 
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     pieces: list[np.ndarray] = []
     for text, gap_sec in sentences_with_gaps:
         audio_16k = synthesize_text_segment(voice, text)

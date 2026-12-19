@@ -49,6 +49,7 @@ from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from detect_speech import FRAME_SIZE
 from latency_logger import LatencyLogger
 from run_agent import VoiceAgentCoordinator
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as PIPER_MODEL_PATH, save_pcm16_wav
 from transcribe_file import (
     DEFAULT_LONG_NO_SPEECH_THRESHOLD,
@@ -420,7 +421,7 @@ def test_2_30min_recall_hybrid_and_latency() -> bool:
 def test_3_live_coordinator_grounded_citation_and_refusal() -> bool:
     """Test 3: Live Piper -> transcribe_audio_file -> SQLite -> VoiceAgentCoordinator RAG citations."""
     print("\n--- Test 3: Live Coordinator Grounded [MM:SS] Citation & Hallucination Refusal ---")
-    voice = PiperVoice.load(str(PIPER_MODEL_PATH))
+    voice = load_piper_voice(PIPER_MODEL_PATH)
 
     with tempfile.TemporaryDirectory(prefix="va_stage26_5_t3_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -573,7 +574,7 @@ def test_4_subtitle_export_disfluency_summary_and_zero_writes() -> bool:
     assert "2\n00:00:06,000 --> 00:00:12,250\nOverlapping padding clamped cleanly." in srt_text
     assert vtt_text.startswith("WEBVTT\n\n00:00:00.000 --> 00:00:06.000")
 
-    voice = PiperVoice.load(str(PIPER_MODEL_PATH))
+    voice = load_piper_voice(PIPER_MODEL_PATH)
     with tempfile.TemporaryDirectory(prefix="va_stage26_5_t4_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         wav_path = tmp_path / "subtitle_demo.wav"

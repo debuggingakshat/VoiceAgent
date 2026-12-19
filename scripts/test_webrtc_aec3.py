@@ -27,6 +27,7 @@ from piper.voice import PiperVoice
 from audio_backend import WebRTCAEC3Backend, _resample_float32_linear, get_audio_backend
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SileroVAD
 from streaming_pipeline import StreamingPipeline
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 
@@ -262,7 +263,7 @@ def main() -> None:
         sys.exit(1)
 
     t0 = time.perf_counter()
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     vad = SileroVAD(DEFAULT_VAD_MODEL)
 
     p1 = test_1_synthetic_room_echo_suppression(voice, vad)

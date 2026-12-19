@@ -20,10 +20,17 @@ from synthesize_speech import DEFAULT_MODEL_PATH
 
 class VoiceSelectionTests(unittest.TestCase):
     def test_defaults(self):
-        self.assertTrue(DEFAULT_MODEL_PATH.is_absolute())
+        self.assertEqual(DEFAULT_MODEL_PATH, Path(__file__).resolve().parents[1] / "models/piper/cori-med.onnx")
         self.assertEqual(DEFAULT_VOICE_MODEL, DEFAULT_MODEL_PATH)
         self.assertEqual(run_agent.DEFAULT_PIPER_MODEL, DEFAULT_MODEL_PATH)
         self.assertEqual(run_benchmark.DEFAULT_PIPER_MODEL, DEFAULT_MODEL_PATH)
+
+    def test_live_default(self):
+        with patch.object(sys, "argv", ["agent", "--live"]), patch.object(
+            run_agent, "VoiceAgentCoordinator"
+        ) as coordinator:
+            run_agent.main()
+            self.assertEqual(coordinator.call_args.kwargs["piper_model_path"], DEFAULT_MODEL_PATH)
 
     def test_live_override(self):
         with patch.object(sys, "argv", ["agent", "--live", "--piper-model", "other.onnx"]), \

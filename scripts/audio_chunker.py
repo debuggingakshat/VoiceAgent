@@ -412,7 +412,7 @@ def extract_wav_segment(wav_path: Path, start_sample: int, end_sample: int) -> n
 
 def run_self_tests() -> bool:
     """Verify pause splitting, dead-silence skipping, >28s forced fallback, and 30-min VAD speed."""
-    from piper.voice import PiperVoice
+    from piper_loader import load_piper_voice
     from audio_backend import _resample_float32_linear
     from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
@@ -421,10 +421,7 @@ def run_self_tests() -> bool:
     print("=" * 72)
 
     vad = SileroVAD(DEFAULT_VAD_MODEL, intra_op_num_threads=DEFAULT_OFFLINE_VAD_THREADS)
-    if not DEFAULT_PIPER_MODEL.exists():
-        print(f"Error: Piper model missing at {DEFAULT_PIPER_MODEL}")
-        return False
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    voice = load_piper_voice(DEFAULT_PIPER_MODEL)
 
     def synth_16k(txt: str) -> np.ndarray:
         chunks = list(voice.synthesize(txt))

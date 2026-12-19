@@ -23,10 +23,10 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import numpy as np
 
-from piper.voice import PiperVoice
 
 from audio_backend import CoreAudioVPIOBackend, get_audio_backend
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SileroVAD
+from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 
@@ -43,7 +43,7 @@ def test_acoustic_isolation_and_erle() -> bool:
         print(f"Error: Piper model not found at {piper_path}")
         return False
 
-    voice = PiperVoice.load(str(piper_path))
+    voice = load_piper_voice(piper_path)
     chunks = list(voice.synthesize(test_phrase))
     audio_samples = np.concatenate([c.audio_float_array for c in chunks])
     sample_rate = voice.config.sample_rate

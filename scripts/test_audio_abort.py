@@ -27,7 +27,8 @@ import numpy as np
 import sounddevice as sd
 
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMPLE_RATE, SileroVAD
-from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL, PiperVoice
+from piper_loader import load_piper_voice
+from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 TONE_SAMPLE_RATE = 22050
 
@@ -157,7 +158,7 @@ def run_queue_purge_test(voice_model_path: Path) -> bool:
     print("\n[Test 3/3] Verifying atomic queue purging and thread cancellation...")
     from streaming_pipeline import StreamingPipeline
 
-    voice = PiperVoice.load(str(voice_model_path))
+    voice = load_piper_voice(voice_model_path)
     pipeline = StreamingPipeline(piper_voice=voice, play_audio=False)
 
     # Pre-fill queues with simulated pending sentences and audio blocks
@@ -223,7 +224,7 @@ def run_live_interruption_test(voice_model_path: Path, vad_model_path: Path) -> 
     print("Speak into your microphone at any time (e.g. 'Wait!' or 'Stop!') to trigger immediate abort.\n")
 
     print("Loading models...")
-    voice = PiperVoice.load(str(voice_model_path))
+    voice = load_piper_voice(voice_model_path)
     vad = SileroVAD(vad_model_path)
 
     long_text = (
