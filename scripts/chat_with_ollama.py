@@ -107,10 +107,9 @@ def is_ollama_reachable(
     """Return True when the Ollama HTTP API responds on `/api/tags`."""
     try:
         req = Request(_tags_url_for_endpoint(endpoint), method="GET")
-        with urlopen(req, timeout=timeout_sec):
-            return True
-    except HTTPError:
-        return True
+        with urlopen(req, timeout=timeout_sec) as response:
+            body = json.load(response)
+        return isinstance(body, dict) and isinstance(body.get("models"), list)
     except Exception:
         return False
 
@@ -135,26 +134,30 @@ class OllamaServerManager:
         if not autostart or not _can_autostart_local_ollama(self.endpoint):
             return False, False
 
-        ollama_bin = shutil.which("ollama")
-        if not ollama_bin:
-            return False, False
+        # A previous probe may have timed out while our server was still starting.
+        started = False
+        if self.process is None or self.process.poll() is not None:
+            ollama_bin = shutil.which("ollama")
+            if not ollama_bin:
+                return False, False
 
-        try:
-            self.process = subprocess.Popen(
-                [ollama_bin, "serve"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self._owns_process = True
-        except OSError:
-            self.process = None
-            self._owns_process = False
-            return False, False
+            try:
+                self.process = subprocess.Popen(
+                    [ollama_bin, "serve"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._owns_process = True
+                started = True
+            except OSError:
+                self.process = None
+                self._owns_process = False
+                return False, False
 
         deadline = time.perf_counter() + timeout_sec
         while time.perf_counter() < deadline:
             if is_ollama_reachable(self.endpoint, timeout_sec=0.5):
-                return True, True
+                return True, started
             if self.process.poll() is not None:
                 # Exited early (e.g., another instance raced to bind port 11434)
                 is_up = is_ollama_reachable(self.endpoint, timeout_sec=0.5)
@@ -165,7 +168,8 @@ class OllamaServerManager:
                 break
             time.sleep(0.10)
 
-        return is_ollama_reachable(self.endpoint, timeout_sec=0.5), False
+        ready = is_ollama_reachable(self.endpoint, timeout_sec=0.5)
+        return ready, ready and started
 
     def shutdown(self) -> None:
         """Terminate `ollama serve` only if this manager spawned it."""
@@ -220,7 +224,7 @@ def warm_ollama_model(
     t0 = time.perf_counter()
     reachable, started_server = ensure_ollama_running(
         endpoint=endpoint,
-        timeout_sec=5.0,
+        timeout_sec=min(15.0, timeout_sec),
         autostart=autostart,
     )
     if not reachable:
@@ -256,6 +260,8 @@ def warm_ollama_model(
     try:
         with urlopen(req, timeout=timeout_sec) as resp:
             body = json.loads(resp.read().decode("utf-8"))
+        if body.get("error") or body.get("done") is not True:
+            raise RuntimeError(body.get("error") or "Incomplete Ollama warm-up response")
         return OllamaWarmupStatus(
             reachable=True,
             started_server=started_server,
