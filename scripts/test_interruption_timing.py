@@ -56,6 +56,78 @@ class TimingTests(unittest.TestCase):
             )
             return pipeline.execute_text_turn("Test.", vad=vad, audio_backend=backend)
 
+    def sustained(self, frames, answers, *, delay_preview=False):
+        backend = Mock(spec=AudioBackend)
+        backend.is_running.return_value = True
+        backend.write_speaker.return_value = 743
+        voice = Mock()
+        voice.config.sample_rate = 22050
+        detector = BackchannelDetector()
+        pipeline = StreamingPipeline(voice, backchannel_detector=detector)
+        vad = Mock()
+        stream = iter(frames + [0] * 5)
+        done = threading.Event()
+
+        def step(_):
+            if pipeline.playback_state not in ("PLAYING", "EVALUATING_INTERRUPTION"):
+                return 0
+            value = next(stream, None)
+            if value is None:
+                done.set()
+                return 0
+            return value
+
+        def read(*args, **kwargs):
+            time.sleep(0.005)
+            return np.zeros(512, dtype=np.float32)
+
+        def synthesize(metrics):
+            pipeline.audio_queue.put(("Test.", np.ones(1024, dtype=np.float32), 0, 0))
+            pipeline.audio_queue.put(None)
+
+        vad.step.side_effect = step
+        backend.read_mic.side_effect = read
+        pipeline._tts_worker = synthesize
+        deadline = time.monotonic() + 3
+        backend.playback_queued.side_effect = lambda: int(
+            not done.is_set() and time.monotonic() < deadline
+        )
+        replies = iter(answers)
+
+        def classify(*args, **kwargs):
+            if delay_preview:
+                pipeline.cancel_event.wait(timeout=0.5)
+            return detector.classify_text(next(replies))
+
+        with patch.object(detector, "classify_audio", side_effect=classify), patch("streaming_pipeline.is_impulsive_transient", return_value=(False, {})):
+            result = pipeline.execute_text_turn("Test.", vad=vad, audio_backend=backend)
+        self.assertFalse(result["classification_error"])
+        return result
+
+    def test_long_acknowledgement_finishes(self):
+        m = self.sustained([1] * 28, ["yeah", "yeah"])
+        self.assertTrue(m["backchannel_detected"])
+        self.assertFalse(m["interrupted"])
+        self.assertIsNotNone(m["t_restore_requested"])
+
+    def test_late_preview_does_not_block_acoustic_abort(self):
+        m = self.sustained([1] * 25, ["yeah"], delay_preview=True)
+        self.assertEqual(m["interruption_sustained_ms"], 640)
+
+    def test_continuer_extension_has_hard_limit(self):
+        m = self.sustained([1] * 35, ["yeah"])
+        self.assertEqual(m["interruption_sustained_ms"], 960)
+
+    def test_next_burst_keeps_original_limit(self):
+        m = self.sustained([1] * 28 + [0] * 4 + [1] * 25, ["yeah", "yeah", "we"])
+        self.assertTrue(m["backchannel_detected"])
+        self.assertEqual(m["interruption_sustained_ms"], 640)
+
+    def test_stop_after_long_acknowledgement(self):
+        m = self.sustained([1] * 28 + [0] * 4 + [1] * 15, ["yeah", "yeah", "stop"])
+        self.assertEqual(m["interruption_type"], "lexical_barge_in")
+        self.assertEqual(m["interruption_transcript"], "stop")
+
     def test_stop_preserves_detection_time(self):
         m = self.burst("stop")
         self.assertTrue(m["interrupted"])

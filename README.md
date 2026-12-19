@@ -97,9 +97,9 @@ A high-performance, **100% local, zero-cost, full-duplex conversational voice ag
 - **Dynamic Sidechain Ducking**: Instantaneous speech detection ducks assistant audio to **25% volume** in 50 ms via an S-curve, providing natural auditory feedback without aggressively cutting off speech.
 
 ### 4. Two-Tier Semantic Backchannel vs. Barge-In Discrimination
-- Solves the *"Uh-huh"* problem:
-  - **Tier 1 (Continuer / Aizuchi)**: When the user nods along with subconscious agreements (*"yeah"*, *"uh-huh"*, *"right"*, *"hmm"*, *"gotcha"*, *"makes sense"*), audio ducks smoothly to 25% (`0.62` Silero threshold trims soft breathy tails), a `150 ms`-padded micro-STT burst classifies the token as a continuer, volume restores to 100% with **0 dropped syllables**, and a `carryover` guard keeps late acknowledgments from spawning phantom turns.
-  - **Tier 2 (True Barge-In)**: Abort commands (*"wait"*, *"stop"*, *"hold on"*) are caught early by a `320 ms` progressive micro-STT peek (or cleanly capped at the `650 ms` sustained ceiling), triggering immediate click-free termination, yielding the floor, and preserving spoken context.
+- During playback, detected speech lowers the volume to 25%. A local transcription of the first 320 ms can trigger an early interruption.
+- The default sustained-speech threshold rounds to 20 frames (640 ms). If the preview recognizes an acknowledgement such as “yeah” before that cutoff, the same burst gets up to 10 more frames (960 ms total). A completed burst can still trigger a lexical interruption. The next burst starts with the original threshold.
+- Short acknowledgements can be mistranscribed. A late or missing preview leaves the ordinary threshold in effect.
 
 ### 5. Zero-LLM Conversational Resumption & Overlap Rewind
 - When interrupted accidentally, saying *"continue"*, *"go on"*, or *"what were you saying?"* triggers an instant fast-path:
@@ -341,7 +341,7 @@ uv run python scripts/run_agent.py [OPTIONS]
 | `--ducking` / `--no-ducking` | `True` | Begin lowering volume after one detected speech frame (32 ms) during playback. CoreAudio VPIO also attenuates queued audio. Other backends apply gain to future writes. |
 | `--ducking-gain` | `0.25` | Playback volume multiplier while ducked (0.25 = 25% gain). |
 | `--interruption-threshold` | `0.62` | Silero VAD probability threshold for barge-in detection during playback. |
-| `--barge-in-watermark-ms` | `650.0` | Maximum sustained speech ceiling (ms) before acoustic barge-in abort (paired with `320 ms` progressive peek). |
+| `--barge-in-watermark-ms` | `650.0` | Base sustained speech threshold in ms, rounded to 32 ms frames. A recognized acknowledgement can extend it by 320 ms. |
 | `--max-history-turns` | `3` | Maximum conversation turns retained in working memory. |
 | `--listen-timeout-sec` | `20.0` | Inactivity timeout (seconds) before ending an idle listening loop. |
 | `--lexical-backchannel` | `True` | Micro-STT burst classification for continuers vs aborts. |

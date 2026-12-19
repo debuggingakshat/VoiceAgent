@@ -623,7 +623,12 @@ class StreamingPipeline:
                                         return
 
                                     if res.is_backchannel:
-                                        if not is_peek:
+                                        if is_peek:
+                                            # A late result must never protect the next burst.
+                                            with state_lock:
+                                                if interruption_data["t_onset"] == onset:
+                                                    interruption_data["continuer_onset"] = onset
+                                        else:
                                             with state_lock:
                                                 if interruption_data["detected"]:
                                                     return
@@ -778,6 +783,12 @@ class StreamingPipeline:
                                             if sustained_frames >= target_watermark_frames:
                                                 should_sustained = False
                                                 with state_lock:
+                                                    # Allow one extra preview window for a recognized
+                                                    # continuer. Keep a hard limit for "yeah, but ...".
+                                                    if (interruption_data.get("continuer_onset") is not None
+                                                            and interruption_data["continuer_onset"] == interruption_data["t_onset"]
+                                                            and sustained_frames < target_watermark_frames + peek_frames):
+                                                        continue
                                                     if not interruption_data["detected"] and not self.cancel_event.is_set():
                                                         interruption_data["detected"] = True
                                                         interruption_data["pre_playback_collision"] = False

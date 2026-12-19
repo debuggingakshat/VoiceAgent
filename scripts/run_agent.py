@@ -1326,7 +1326,7 @@ class VoiceAgentCoordinator:
                     if self.verbose:
                         print(f"[Collision Carryover] Preserved {len(self.carryover_audio_frames)} audio frames for next turn pre-roll.")
 
-            if stream_metrics.get("backchannel_detected"):
+            if stream_metrics.get("backchannel_detected") and not stream_metrics.get("interrupted"):
                 bc_tx = stream_metrics.get("backchannel_transcript", "continuer")
                 duck_ms = stream_metrics.get("ducking_duration_ms", 0.0)
                 print(
