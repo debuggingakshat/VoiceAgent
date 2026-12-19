@@ -180,6 +180,7 @@ class OllamaServerManager:
             except Exception:
                 try:
                     self.process.kill()
+                    self.process.wait(timeout=2.0)
                 except Exception:
                     pass
             finally:

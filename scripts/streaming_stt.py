@@ -60,6 +60,7 @@ class StreamingSTT:
 
         self.pending_audio: np.ndarray | None = None
         self.pending_sample_count: int = 0
+        self._generation = 0
         self.running: bool = True
 
         self.worker_thread = threading.Thread(
@@ -78,6 +79,7 @@ class StreamingSTT:
                 if not self.running:
                     break
 
+                generation = self._generation
                 audio_to_transcribe = self.pending_audio
                 sample_count = self.pending_sample_count
                 self.pending_audio = None
@@ -93,6 +95,9 @@ class StreamingSTT:
                     allow_cli_fallback=False,
                 )
             except Exception:
+                with self.cv:
+                    if not self.running or generation != self._generation:
+                        continue
                 # If server fails, try with CLI fallback
                 text, _, _ = transcribe(
                     audio_to_transcribe,
@@ -101,6 +106,8 @@ class StreamingSTT:
                 )
 
             with self.cv:
+                if not self.running or generation != self._generation:
+                    continue
                 self.latest_transcript = text
                 sec = sample_count / 16000.0
                 self.partials.append((sec, text))
@@ -118,6 +125,8 @@ class StreamingSTT:
         """Feed one 512-sample (32 ms) audio frame into the accumulator."""
         flat = frame.flatten().astype(np.float32)
         with self.cv:
+            if not self.running:
+                return
             self.buffer.append(flat)
             self.total_samples += len(flat)
 
@@ -129,7 +138,7 @@ class StreamingSTT:
     def trigger_pause(self) -> None:
         """Trigger an eager pre-dispatch when VAD detects initial pause."""
         with self.cv:
-            if self.samples_completed < self.total_samples:
+            if self.running and self.samples_completed < self.total_samples:
                 self._dispatch_locked()
 
     def _dispatch_locked(self) -> None:
@@ -151,13 +160,15 @@ class StreamingSTT:
         t0 = time.perf_counter()
         with self.cv:
             # If the complete speech buffer has not been dispatched yet, dispatch it now
-            if self.samples_completed < self.total_samples:
+            if self.running and self.samples_completed < self.total_samples:
                 if self.pending_audio is None or self.pending_sample_count < self.total_samples:
                     self._dispatch_locked()
 
                 # Block until worker completes up to total_samples or timeout occurs
                 deadline = time.perf_counter() + timeout_sec
-                while self.samples_completed < self.total_samples and time.perf_counter() < deadline:
+                generation = self._generation
+                while (self.running and generation == self._generation
+                       and self.samples_completed < self.total_samples and time.perf_counter() < deadline):
                     remaining = deadline - time.perf_counter()
                     if remaining <= 0:
                         break
@@ -169,6 +180,8 @@ class StreamingSTT:
     def reset(self) -> None:
         """Reset internal buffers for a new conversational turn."""
         with self.cv:
+            self._generation += 1
+            self.cv.notify_all()
             self.buffer.clear()
             self.total_samples = 0
             self.last_dispatched_samples = 0
@@ -183,7 +196,8 @@ class StreamingSTT:
         with self.cv:
             self.running = False
             self.cv.notify_all()
-        if self.worker_thread.is_alive():
+        self.reset()
+        if self.worker_thread is not threading.current_thread() and self.worker_thread.is_alive():
             self.worker_thread.join(timeout=1.0)
 
 
