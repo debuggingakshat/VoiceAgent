@@ -5,10 +5,9 @@
 
 Demonstrates Optimization 3 of Stage 17:
 - Compares sentence chunking vs 3-5 word phrase chunking.
-- Measures token streaming time to Chunk 1 dispatch.
+- Simulates the delay to first dispatch using alternating words and whitespace.
 - Measures Piper TTS synthesis latency for Chunk 1.
-- Computes end-to-end Time to First Audio (TTFA).
-- Verifies that subsequent chunks overlap smoothly during active playback.
+- Estimates first-chunk readiness without an LLM or speaker playback.
 - Saves structured dataset to logs/benchmark_phrase_tts.jsonl.
 """
 
@@ -66,7 +65,6 @@ def benchmark_chunker_mode(
     chunker = TextChunker(enable_phrase_streaming=enable_phrase)
 
     # 1. Stream tokens until Chunk 1 is produced
-    t_tokens_start = time.perf_counter()
     tokens_fed = 0
     first_chunk = ""
 
@@ -85,11 +83,16 @@ def benchmark_chunker_mode(
 
     llm_tokens_delay_ms = tokens_fed * token_interval_ms
 
+    if not first_chunk:
+        raise ValueError("No speakable first chunk")
+
     # 2. Measure Piper synthesis latency for Chunk 1
     t_synth_start = time.perf_counter()
     raw_chunks = list(voice.synthesize(first_chunk))
     audio_float = np.concatenate([c.audio_float_array for c in raw_chunks]) if raw_chunks else np.zeros(0, dtype=np.float32)
     tts_synth_ms = (time.perf_counter() - t_synth_start) * 1000.0
+    if not len(audio_float):
+        raise ValueError("Piper returned no audio for the first chunk")
     audio_duration_sec = len(audio_float) / voice.config.sample_rate
 
     # Total TTFA = time to generate Chunk 1 tokens + TTS synthesis latency
@@ -114,9 +117,13 @@ def run_phrase_benchmark(voice: PiperVoice) -> list[dict[str, Any]]:
     print(f"{'ID':<10} | {'Category':<14} | {'Sentence TTFA':<14} | {'Phrase TTFA':<12} | {'Savings (ms)':<13} | {'Speedup':<9} | {'Phrase 1'}")
     print("-" * 96)
 
-    for prompt_id, category, response_text in BENCHMARK_RESPONSES:
-        sent_res = benchmark_chunker_mode(response_text, voice, enable_phrase=False)
-        phr_res = benchmark_chunker_mode(response_text, voice, enable_phrase=True)
+    # Exclude initialization and alternate which mode runs first in each pair.
+    list(voice.synthesize("Warm up."))
+    for i, (prompt_id, category, response_text) in enumerate(BENCHMARK_RESPONSES):
+        order = (False, True) if i % 2 == 0 else (True, False)
+        results = {mode: benchmark_chunker_mode(response_text, voice, enable_phrase=mode)
+                   for mode in order}
+        sent_res, phr_res = results[False], results[True]
 
         delta_ms = sent_res["total_ttfa_ms"] - phr_res["total_ttfa_ms"]
         speedup_pct = (delta_ms / sent_res["total_ttfa_ms"]) * 100.0 if sent_res["total_ttfa_ms"] > 0 else 0.0
@@ -131,6 +138,8 @@ def run_phrase_benchmark(voice: PiperVoice) -> list[dict[str, Any]]:
 
         records.append({
             "prompt_id": prompt_id,
+            "timing_basis": "simulated_33ms_per_text_fragment_plus_measured_synthesis",
+            "first_mode": "phrase" if order[0] else "sentence",
             "category": category,
             "response_text": response_text,
             "sentence_chunk_1": sent_res["first_chunk"],
@@ -172,6 +181,7 @@ def print_statistical_summary(records: list[dict[str, Any]]) -> None:
     print("\n" + "=" * 76)
     print("      STAGE 17: PHRASE-LEVEL TTS STREAMING BENCHMARK REPORT      ")
     print("=" * 76)
+    print("Estimated TTFA = 33 ms per word or whitespace fragment + measured synthesis. No playback.")
     print(f"Total Test Interactions:     {n}")
     print(f"Average Phrase 1 Words:      {sum(r['phrase_chunk_words'] for r in records) / n:.1f} words (vs {sum(r['sentence_chunk_words'] for r in records) / n:.1f} in sentence mode)")
     print("-" * 76)
@@ -197,6 +207,7 @@ def main() -> None:
     records = run_phrase_benchmark(voice)
 
     # Save structured JSONL records
+    args.log_file.parent.mkdir(parents=True, exist_ok=True)
     with open(args.log_file, "w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
