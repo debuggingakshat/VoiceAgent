@@ -20,6 +20,10 @@ Verifies end-to-end:
 from __future__ import annotations
 
 import ast
+from contextlib import chdir
+from functools import wraps
+from unittest.mock import patch
+from piper.config import SynthesisConfig
 from glob import glob
 import json
 from pathlib import Path
@@ -43,7 +47,7 @@ from builtin_tools import (
     ADD_REMINDER_APPLESCRIPT,
     create_builtin_tool_registry,
 )
-from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
+from chat_with_ollama import GENERATION_OPTIONS, DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from detect_speech import FRAME_SIZE
 from local_tools import RiskTier, ToolParamSpec, ToolRegistry, ToolSpec
 from run_agent import (
@@ -81,6 +85,7 @@ class ScriptedTurnBackend(AudioBackend):
         post_silence_frames: int,
     ) -> list[np.ndarray]:
         sil_pre = [np.zeros(FRAME_SIZE, dtype=np.float32) for _ in range(pre_silence_frames)]
+        pcm_16k = np.pad(pcm_16k, (0, -len(pcm_16k) % FRAME_SIZE))
         speech = [
             pcm_16k[i : i + FRAME_SIZE].astype(np.float32)
             for i in range(0, len(pcm_16k) - FRAME_SIZE + 1, FRAME_SIZE)
@@ -136,10 +141,25 @@ class ScriptedTurnBackend(AudioBackend):
 
 def _synthesize_16k(voice: PiperVoice, text: str) -> np.ndarray:
     """Synthesize spoken phrase with Piper and resample native rate -> 16,000 Hz float32."""
-    raw = np.concatenate([c.audio_float_array for c in voice.synthesize(text)])
+    # Keep the simulated user consistent across runs. Replies use normal Cori settings.
+    config = SynthesisConfig(noise_scale=0.0, noise_w_scale=0.0)
+    raw = np.concatenate([c.audio_float_array for c in voice.synthesize(text, syn_config=config)])
     return resample_to_16k(raw, voice.config.sample_rate)
 
 
+def isolated_turns(test):
+    """Keep simulated turns away from user recordings and session logs."""
+    @wraps(test)
+    def run():
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("models", "external"):
+                (Path(tmp) / name).symlink_to(SCRIPTS_DIR.parent / name, target_is_directory=True)
+            with chdir(tmp), patch.dict(GENERATION_OPTIONS, temperature=0.0, seed=42):
+                return test()
+    return run
+
+
+@isolated_turns
 def test_1_disfluency_repaired_timer_dispatch() -> bool:
     """Test 1: Spoken self-correction creates 15-min timer (pruning retracted 10-min parameter)."""
     print("\n--- Test 1: End-to-End Disfluency-Aware Spoken Timer Dispatch ---")
@@ -166,7 +186,9 @@ def test_1_disfluency_repaired_timer_dispatch() -> bool:
     try:
         spoken_query = _synthesize_16k(
             coord.piper_voice,
-            "Set a timer for ten minutes. Wait, no, fifteen minutes.",
+            # Cori/base.en can render "Set a timer" as "Set a time".
+            # Keep the correction test explicit about the intended tool.
+            "Start a timer for ten minutes. Wait, no, fifteen minutes.",
         )
         backend.load_utterance_16k(spoken_query)
         cont = coord.run_turn()
@@ -182,11 +204,10 @@ def test_1_disfluency_repaired_timer_dispatch() -> bool:
         print("  [PASS] Disfluent 10 -> 15 min request pruned cleanly and scheduled 900s timer!")
     finally:
         coord.close()
-        Path(f"recordings/processed/turn_{coord.turn_counter}_user.wav").unlink(missing_ok=True)
-        Path(f"recordings/derived/turn_{coord.turn_counter}_assistant.wav").unlink(missing_ok=True)
     return True
 
 
+@isolated_turns
 def test_2_disfluency_side_effect_confirm_and_abort() -> bool:
     """Test 2: Disfluent side-effect confirmation (`Yes` launches repaired app; `No` aborts cleanly)."""
     print("\n--- Test 2: Disfluency Side-Effect Dispatch, Spoken Yes Confirm & Emergency Cancel ---")
@@ -212,7 +233,7 @@ def test_2_disfluency_side_effect_confirm_and_abort() -> bool:
     )
     try:
         # Part A: Open Notes, wait no, Safari -> confirm with "Yes, go ahead."
-        q_open = _synthesize_16k(coord.piper_voice, "Open Notes. Wait, no, open Safari.")
+        q_open = _synthesize_16k(coord.piper_voice, "Open Notes, wait, no, open Safari.")
         r_yes = _synthesize_16k(coord.piper_voice, "Yes, go ahead.")
         backend.load_utterance_16k(q_open)
         backend.arm_confirmation_reply_16k(r_yes)
@@ -245,7 +266,7 @@ def test_2_disfluency_side_effect_confirm_and_abort() -> bool:
         timed_out = coord.request_side_effect_confirmation(
             "open_macos_app",
             {"app_name": "Safari"},
-            active_backend=None,
+            active_backend=backend,
             listen_fn=lambda **_kw: None,
         )
         assert timed_out is False, "Silent confirmation timeout must fail closed (False)"
@@ -257,9 +278,6 @@ def test_2_disfluency_side_effect_confirm_and_abort() -> bool:
         print("  [PASS] Side-effect approval, emergency cancel & fail-closed guards verified!")
     finally:
         coord.close()
-        for t_idx in range(1, coord.turn_counter + 1):
-            Path(f"recordings/processed/turn_{t_idx}_user.wav").unlink(missing_ok=True)
-            Path(f"recordings/derived/turn_{t_idx}_assistant.wav").unlink(missing_ok=True)
     return True
 
 
