@@ -24,6 +24,8 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from audio_dsp import resample_to_16k
+from benchmark_fixtures import FixtureError, fixture_names, inspect_inputs, voice_identity
+from piper_loader import PiperModelError, load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL, sanitize_text_for_tts
 
 
@@ -65,9 +67,14 @@ def generate_benchmark_audio(
     with manifest_path.open("r", encoding="utf-8") as f:
         prompts = json.load(f)
 
+    names = fixture_names(prompts)
+    record = output_dir / "fixtures.json"
+    if record.exists() or any((output_dir / name).exists() for name in names):
+        raise FixtureError("Existing benchmark inputs protected. Choose a fresh --output-dir.")
+
     print(f"Loading Piper voice from {model_path}...")
     t0 = time.perf_counter()
-    voice = PiperVoice.load(str(model_path))
+    voice = load_piper_voice(model_path)
     print(f"Voice loaded in {(time.perf_counter() - t0)*1000:.1f} ms.")
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -77,10 +84,8 @@ def generate_benchmark_audio(
     pre_roll_silence = np.zeros(int(0.200 * TARGET_SAMPLE_RATE), dtype=np.float32)
     post_roll_silence = np.zeros(int(1.200 * TARGET_SAMPLE_RATE), dtype=np.float32)
 
-    for item in prompts:
+    for item, filename in zip(prompts, names, strict=True):
         item_id = item["id"]
-        name = item["name"]
-        filename = f"prompt_{item_id:02d}_{name}.wav"
         target_path = output_dir / filename
 
         t_gen_start = time.perf_counter()
@@ -99,9 +104,13 @@ def generate_benchmark_audio(
         save_pcm16_wav(target_path, audio, TARGET_SAMPLE_RATE)
         dur = len(audio) / TARGET_SAMPLE_RATE
         gen_time = (time.perf_counter() - t_gen_start) * 1000.0
-        print(f"  [{item_id:02d}/20] {filename:35s} | {dur:5.2f}s audio | generated in {gen_time:5.1f} ms{pause_info}")
+        print(f"  [{item_id:02d}/{len(prompts)}] {filename:35s} | {dur:5.2f}s audio | generated in {gen_time:5.1f} ms{pause_info}")
 
-    print(f"\nAll 20 benchmark audio files generated successfully in {output_dir}/")
+    metadata = inspect_inputs(output_dir, manifest_path, names)
+    metadata["input_voice"] = voice_identity(model_path)
+    with record.open("x", encoding="utf-8") as out:
+        json.dump(metadata, out, indent=2)
+    print(f"\nAll {len(prompts)} benchmark audio files generated successfully in {output_dir}/")
 
 
 if __name__ == "__main__":
@@ -111,4 +120,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, default=DEFAULT_PIPER_MODEL)
     args = parser.parse_args()
 
-    generate_benchmark_audio(args.manifest, args.output_dir, args.model)
+    try:
+        generate_benchmark_audio(args.manifest, args.output_dir, args.model)
+    except (PiperModelError, FixtureError) as exc:
+        parser.error(str(exc))

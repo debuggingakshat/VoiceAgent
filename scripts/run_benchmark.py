@@ -40,9 +40,10 @@ from detect_speech import (
 )
 from latency_logger import EventName, LatencyLogger, TurnCollector
 from streaming_pipeline import StreamingPipeline
+from benchmark_fixtures import FixtureError, fixture_names, inspect_inputs, voice_identity
+from piper_loader import PiperModelError, load_piper_voice
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
-    PiperVoice,
     sanitize_text_for_tts,
     synthesize_and_play,
 )
@@ -185,6 +186,9 @@ def run_benchmark(
     with manifest_path.open("r", encoding="utf-8") as f:
         prompts = json.load(f)
 
+    names = fixture_names(prompts)
+    fixtures = inspect_inputs(audio_dir, manifest_path, names)
+    print(f"Input voice: {fixtures['input_voice']['model']}")
     mode_title = (
         "VoiceAgent Optimized Streaming Benchmark (Stage 11)"
         if stream_tts
@@ -200,9 +204,10 @@ def run_benchmark(
 
     # 1. Initialize models
     print(f"Initializing {'optimized' if stream_tts else 'baseline'} components...")
-    vad = SileroVAD(DEFAULT_VAD_MODEL)
     print(f"Reply voice: {piper_model.name}")
-    voice = PiperVoice.load(str(piper_model))
+    voice = load_piper_voice(piper_model)
+    reply_voice = voice_identity(piper_model)
+    vad = SileroVAD(DEFAULT_VAD_MODEL)
     logger = LatencyLogger(log_file=log_path)
 
     streaming_pipeline: StreamingPipeline | None = None
@@ -220,7 +225,7 @@ def run_benchmark(
     history: list[dict[str, str]] = []
     results: list[dict[str, Any]] = []
 
-    for item in prompts:
+    for item, filename in zip(prompts, names, strict=True):
         item_id = item["id"]
         name = item["name"]
         category = item["category"]
@@ -230,13 +235,13 @@ def run_benchmark(
         if reset_history:
             history.clear()
 
-        audio_file = audio_dir / f"prompt_{item_id:02d}_{name}.wav"
-        if not audio_file.is_file():
-            print(f"[ERROR] Audio file not found: {audio_file}")
-            continue
-
+        audio_file = audio_dir / filename
         raw_samples, sr = load_pcm16_wav(audio_file)
         collector = logger.new_turn(item_id)
+        collector.set_metadata("input_voice", fixtures["input_voice"])
+        collector.set_metadata("input_sha256", fixtures["files"][filename])
+        collector.set_metadata("manifest_sha256", fixtures["manifest_sha256"])
+        collector.set_metadata("reply_voice", reply_voice)
         collector.set_metadata("category", category)
         collector.set_metadata("expected_prompt", expected_text)
 
@@ -295,15 +300,7 @@ def run_benchmark(
             llm_meta = stream_metrics.get("llm_meta", {})
 
             # Record telemetry events
-            collector.record_event(EventName.LLM_REQUEST_START, stream_metrics["t_llm_start"])
-            if stream_metrics.get("t_llm_first_token"):
-                collector.record_event(EventName.LLM_FIRST_TOKEN, stream_metrics["t_llm_first_token"])
-            collector.record_event(EventName.LLM_STREAM_END, stream_metrics["t_llm_stream_end"])
-            collector.record_event(EventName.TTS_REQUEST_START, stream_metrics["t_tts_request_start"])
-            collector.record_event(EventName.TTS_FIRST_CHUNK, stream_metrics["t_tts_first_chunk"])
-            collector.record_event(EventName.TTS_SYNTH_END, stream_metrics["t_tts_synth_end"])
-            collector.record_event(EventName.PLAYBACK_ONSET, stream_metrics["t_playback_onset"])
-            collector.record_event(EventName.PLAYBACK_FINISHED, stream_metrics["t_playback_finished"])
+            collector.record_stream_timing(stream_metrics)
 
             collector.set_metadata("pipeline_mode", "streaming_pipelined")
             collector.set_metadata("prompt_tokens", llm_meta.get("prompt_tokens"))
@@ -579,4 +576,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (PiperModelError, FixtureError) as exc:
+        raise SystemExit(str(exc)) from None
