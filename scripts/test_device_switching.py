@@ -7,7 +7,7 @@ Verifies:
 1. Out-of-bounds device index fallback: resolve_audio_device(999) refreshes cache and resolves system default.
 2. Non-existent device name fallback: resolve_audio_device("NonExistentXYZ") falls back safely without crashing.
 3. Mid-turn microphone disconnect resilience: Simulated mic detachment preserves pre-disconnect speech frames.
-4. Mid-turn speaker output disconnect recovery: StandardSoundDeviceBackend catches error, refreshes cache, and re-binds.
+4. Mid-turn speaker output disconnect recovery: StandardSoundDeviceBackend detects an inactive stream and re-binds.
 5. Audio driver defensive boundaries: CoreAudio VPIO and SoundDevice backends handle hardware faults without process crashes.
 """
 
@@ -182,26 +182,9 @@ def test_4_mid_stream_speaker_disconnect() -> bool:
 
     backend = StandardSoundDeviceBackend(sample_rate=16000)
     backend.start()
-
-    class DisconnectingOutputStream:
-        """Mock output stream that raises PortAudioError on first write."""
-
-        def __init__(self) -> None:
-            self.write_attempts = 0
-            self.closed = False
-
-        def write(self, data: np.ndarray) -> None:
-            self.write_attempts += 1
-            if self.write_attempts == 1:
-                raise sd.PortAudioError("PaErrorCode -9996: Output device detached mid-stream")
-
-        def stop(self) -> None:
-            pass
-
-        def close(self) -> None:
-            self.closed = True
-
-    mock_out = DisconnectingOutputStream()
+    # Simulate a callback stream becoming inactive after a device disconnect.
+    backend._stream.close()
+    mock_out = MagicMock(active=False)
     backend._stream = mock_out
 
     # Write synthetic audio chunk
@@ -211,19 +194,17 @@ def test_4_mid_stream_speaker_disconnect() -> bool:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     print(f"  • Re-routing latency: {elapsed_ms:.1f} ms")
-    print(f"  • Initial stream write attempts: {mock_out.write_attempts}")
-    print(f"  • Initial stream closed: {mock_out.closed}")
     print(f"  • Samples written: {written}")
 
-    assert mock_out.write_attempts == 1, "Expected initial stream to receive exactly 1 failing write attempt"
-    assert mock_out.closed, "Failed stream was not cleanly closed during re-routing!"
+    mock_out.close.assert_called_once()
+    assert backend._stream.active
     assert written == len(test_chunk), f"Expected {len(test_chunk)} samples written, got {written}"
     assert backend._stream is not mock_out, "Backend failed to replace disconnected stream with new stream!"
 
     backend.stop()
     backend.close()
 
-    print("  [PASS] Speaker disconnect trapped and re-bound to system default output with zero audio pipeline stalls!")
+    print("  [PASS] Inactive stream replaced with system default output.")
     return True
 
 

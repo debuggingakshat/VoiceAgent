@@ -6,15 +6,17 @@
 Decouples high-level conversational orchestration from OS-specific audio drivers:
 - macOS (Apple Silicon): Hardware-accelerated Apple CoreAudio AUVoiceProcessing (VPIO).
 - Linux / Windows / --force-webrtc: Cross-platform native WebRTC AEC3 + miniaudio bridge.
-- Fallback: Standard full-duplex sounddevice stream.
+- Fallback: Standard output-only sounddevice stream.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Generator
 from contextlib import contextmanager
 import sys
+from threading import Lock
 from typing import Any
 
 import numpy as np
@@ -278,31 +280,80 @@ class StandardSoundDeviceBackend(AudioBackend):
         self.device = device
         self._is_running = False
         self._stream: Any = None
+        self._lock = Lock()
+        self._blocks: deque[np.ndarray] = deque()
+        self._pending = 0
+
+    def _render(self, out: np.ndarray, frames: int, timing: Any, status: Any) -> None:
+        # Only copy ready samples here. Never wait for synthesis or perform device I/O.
+        out.fill(0)
+        with self._lock:
+            self._consume(out[:, 0])
+
+    def _consume(self, dst: np.ndarray) -> None:
+        """Copy queued samples into dst while holding the queue lock."""
+        offset = 0
+        while self._blocks and offset < len(dst):
+            block = self._blocks[0]
+            count = min(len(block), len(dst) - offset)
+            dst[offset:offset + count] = block[:count]
+            offset += count
+            self._pending -= count
+            if count == len(block):
+                self._blocks.popleft()
+            else:
+                self._blocks[0] = block[count:]
+
+    def _open(self, device: str | int | None) -> None:
+        import sounddevice as sd
+
+        index, _ = resolve_audio_device(device, kind="output")
+        stream = sd.OutputStream(
+            samplerate=self.sample_rate,
+            channels=1,
+            dtype="float32",
+            device=index,
+            latency="low",
+            callback=self._render,
+        )
+        try:
+            stream.start()
+        except Exception:
+            stream.close()
+            raise
+        self._stream = stream
 
     def start(self) -> None:
-        self._is_running = True
-        try:
-            import sounddevice as sd
-            dev_idx, _ = resolve_audio_device(self.device, kind="output")
-            self._stream = sd.OutputStream(
-                samplerate=self.sample_rate,
-                channels=1,
-                dtype="float32",
-                device=dev_idx,
-            )
-            self._stream.start()
-        except Exception:
-            self._stream = None
+        if not self._is_running:
+            self._open(self.device)
+            self._is_running = True
 
-    def stop(self) -> None:
-        self._is_running = False
+    def _ensure_active(self) -> None:
+        try:
+            if self._stream is not None and self._stream.active:
+                return
+        except Exception:
+            pass
+        # Reconnect outside the queue lock so a device change cannot block the callback.
         if self._stream is not None:
             try:
-                self._stream.stop()
                 self._stream.close()
             except Exception:
                 pass
             self._stream = None
+        self._open(None)
+
+    def stop(self) -> None:
+        self._is_running = False
+        stream, self._stream = self._stream, None
+        try:
+            if stream is not None:
+                try:
+                    stream.stop()
+                finally:
+                    stream.close()
+        finally:
+            self.clear_playback(0)
 
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
         if not self._is_running or len(audio) == 0:
@@ -310,37 +361,12 @@ class StandardSoundDeviceBackend(AudioBackend):
         audio = _resample_float32_linear(audio, source_rate=source_rate, target_rate=self.sample_rate)
         if len(audio) == 0:
             return 0
-
-        if self._stream is not None:
-            try:
-                self._stream.write(audio)
-            except Exception as stream_err:
-                print(
-                    f"\n\033[1;93m⚠️ [AUDIO DISCONNECT] Speaker output disconnected mid-turn ({stream_err}). "
-                    f"Re-binding to system default output...\033[0m"
-                )
-                try:
-                    self._stream.stop()
-                    self._stream.close()
-                except Exception:
-                    pass
-                try:
-                    import sounddevice as sd
-                    dev_idx, dev_name = resolve_audio_device(None, kind="output")
-                    print(f"\033[1;92m✓ [AUDIO ROUTING] Output re-bound to: '{dev_name}' (index {dev_idx})\033[0m")
-                    self._stream = sd.OutputStream(
-                        samplerate=self.sample_rate,
-                        channels=1,
-                        dtype="float32",
-                        device=dev_idx,
-                    )
-                    self._stream.start()
-                    self._stream.write(audio)
-                except Exception as retry_err:
-                    print(f"\033[1;91m❌ [AUDIO ROUTING] Failed to write after re-binding: {retry_err}\033[0m")
-                    self._stream = None
-
-        return len(audio)
+        self._ensure_active()
+        block = audio.reshape(-1).copy()
+        with self._lock:
+            self._blocks.append(block)
+            self._pending += len(block)
+        return len(block)
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         return np.zeros(num_samples, dtype=np.float32)
@@ -349,19 +375,28 @@ class StandardSoundDeviceBackend(AudioBackend):
         return 0
 
     def clear_playback(self, fade_ms: float = 12.0) -> None:
-        if self._stream is not None and self._is_running:
-            fade_samples = max(4, round(self.sample_rate * (fade_ms / 1000.0)))
-            fade_buf = np.zeros(fade_samples, dtype=np.float32)
-            try:
-                self._stream.write(fade_buf)
-            except Exception:
-                pass
+        # Samples already handed to the OS cannot be recalled.
+        with self._lock:
+            count = min(self._pending, max(0, round(self.sample_rate * fade_ms / 1000)))
+            if count > 1:
+                tail = np.empty(count, dtype=np.float32)
+                self._consume(tail)
+                tail *= 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, count))
+                self._blocks.clear()
+                self._blocks.append(tail)
+                self._pending = count
+            else:
+                self._blocks.clear()
+                self._pending = 0
 
     def clear_capture(self) -> None:
         pass
 
     def playback_queued(self) -> int:
-        return 0
+        if self._is_running and self._pending:
+            self._ensure_active()
+        with self._lock:
+            return self._pending
 
     def is_running(self) -> bool:
         return self._is_running
