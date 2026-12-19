@@ -32,6 +32,7 @@ from chat_with_ollama import (
     DEFAULT_SYSTEM_PROMPT,
     stream_chat,
 )
+from analyze_waveform_timing import analyze_acoustic_speech_end
 from detect_speech import (
     DEFAULT_VAD_MODEL,
     FRAME_SIZE,
@@ -59,6 +60,8 @@ BENCHMARK_OPTIMIZED_LOG_PATH = Path("logs/benchmark_optimized.jsonl")
 def load_pcm16_wav(path: Path) -> tuple[np.ndarray, int]:
     """Load a 16-bit PCM mono WAV file into float32 samples (-1.0 to +1.0)."""
     with wave.open(str(path), "rb") as wf:
+        if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+            raise ValueError("Expected mono PCM16")
         sample_rate = wf.getframerate()
         n_frames = wf.getnframes()
         raw_bytes = wf.readframes(n_frames)
@@ -74,9 +77,9 @@ def simulate_vad_stream(
     pre_roll_ms: float = 300.0,
     min_speech_ms: float = 250.0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Stream audio frames through Silero VAD to detect turn endpointing identically to live mic."""
+    """Stream audio frames through Silero VAD on a simulated frame clock."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
-    silence_frames_needed = int(silence_threshold_ms / 32.0)
+    silence_frames_needed = max(1, int(np.ceil(silence_threshold_ms / 32.0)))
     min_speech_frames = int(min_speech_ms / 32.0)
 
     pre_roll_buffer: deque[np.ndarray] = deque(maxlen=pre_roll_frames)
@@ -91,18 +94,19 @@ def simulate_vad_stream(
     turn_start_time_sec = 0.0
     endpoint_decision_time_sec = 0.0
 
+    samples = np.pad(samples, (0, -len(samples) % FRAME_SIZE))
     n_chunks = len(samples) // FRAME_SIZE
 
     for i in range(n_chunks):
         chunk = samples[i * FRAME_SIZE : (i + 1) * FRAME_SIZE]
-        t_now = i * (FRAME_SIZE / SAMPLE_RATE)
+        t_now = (i + 1) * (FRAME_SIZE / SAMPLE_RATE)
         prob = vad.step(chunk)
 
         if state == "LISTENING":
             pre_roll_buffer.append(chunk)
             if prob >= threshold:
                 state = "IN_SPEECH"
-                turn_start_time_sec = t_now
+                turn_start_time_sec = t_now - FRAME_SIZE / SAMPLE_RATE
                 last_speech_time_sec = t_now
                 speech_frame_count = 1
                 silence_counter = 0
@@ -129,7 +133,7 @@ def simulate_vad_stream(
                         "endpoint_delay_ms": endpoint_delay_ms,
                         "speech_frames": speech_frame_count,
                         "audio_duration_sec": len(captured) / SAMPLE_RATE,
-                        "truncated_early": (i < n_chunks - silence_frames_needed - 1),
+                        "truncated_early": endpoint_decision_time_sec < analyze_acoustic_speech_end(samples)["ground_truth_speech_end_sec"],
                     }
                 else:
                     state = "LISTENING"
@@ -237,12 +241,15 @@ def run_benchmark(
 
         audio_file = audio_dir / filename
         raw_samples, sr = load_pcm16_wav(audio_file)
+        if sr != SAMPLE_RATE:
+            raise ValueError("Expected 16 kHz audio")
         collector = logger.new_turn(item_id)
         collector.set_metadata("input_voice", fixtures["input_voice"])
         collector.set_metadata("input_sha256", fixtures["files"][filename])
         collector.set_metadata("manifest_sha256", fixtures["manifest_sha256"])
         collector.set_metadata("reply_voice", reply_voice)
         collector.set_metadata("category", category)
+        collector.set_metadata("replay_endpoint", True)
         collector.set_metadata("expected_prompt", expected_text)
 
         print(f"\n--- Interaction [{item_id:02d}/20]: {name} ({category}) ---")
@@ -251,18 +258,20 @@ def run_benchmark(
         # -----------------------------------------------------------------
         # Stage 1: VAD & Endpointing
         # -----------------------------------------------------------------
-        t_ref_start = time.perf_counter()
         captured_audio, vad_meta = simulate_vad_stream(
             vad,
             raw_samples,
             silence_threshold_ms=silence_threshold_ms,
         )
 
+        if not captured_audio.size or vad_meta["endpoint_delay_ms"] + .01 < silence_threshold_ms:
+            raise ValueError(f"No complete endpoint for prompt {item_id}")
+
         # Map simulated VAD timing realistically relative to STT start
         endpoint_delay_sec = vad_meta["endpoint_delay_ms"] / 1000.0
         t_endpoint = time.perf_counter()
         t_last_speech = t_endpoint - endpoint_delay_sec
-        t_speech_start = t_last_speech - vad_meta["audio_duration_sec"]
+        t_speech_start = t_endpoint - (vad_meta["t_decision_sec"] - vad_meta["t_speech_start_sec"])
 
         collector.record_event(EventName.SPEECH_START, t_speech_start)
         collector.record_event(EventName.LAST_SPEECH_SAMPLE, t_last_speech)
@@ -279,7 +288,7 @@ def run_benchmark(
         # -----------------------------------------------------------------
         t_stt_start = time.perf_counter()
         collector.record_event(EventName.STT_START, t_stt_start)
-        transcript, stt_latency_ms, stt_engine = transcribe(captured_audio)
+        transcript, stt_latency_ms, stt_engine = transcribe(captured_audio, speech_confirmed=True)
         t_stt_end = time.perf_counter()
 
         collector.record_event(EventName.STT_END, t_stt_end)
@@ -289,7 +298,11 @@ def run_benchmark(
         # -----------------------------------------------------------------
         # Stage 3: Ollama Qwen LLM
         # -----------------------------------------------------------------
-        messages = [*history, {"role": "user", "content": transcript or expected_text}]
+        if not transcript.strip():
+            collector.set_metadata("error", "empty_transcript")
+            collector.finish()
+            raise RuntimeError(f"Empty transcription on prompt {item_id}")
+        messages = [*history, {"role": "user", "content": transcript}]
 
         if stream_tts and streaming_pipeline is not None:
             output_wav = Path(f"recordings/derived/benchmark_turn_{item_id:02d}_assistant.wav")
@@ -310,34 +323,16 @@ def run_benchmark(
             collector.set_metadata("chunks_synthesized", stream_metrics.get("chunks_synthesized"))
             collector.set_metadata("chunks_played", stream_metrics.get("chunks_played"))
 
-            t_first_audio = stream_metrics.get("t_playback_onset")
-            t_last_speech = t_ref_start + vad_meta["t_last_speech_sec"]
-            total_latency = (t_first_audio - t_last_speech) * 1000.0 if t_first_audio else 0.0
-
-            llm_ttft = (stream_metrics["t_llm_first_token"] - stream_metrics["t_llm_start"]) * 1000.0 if (stream_metrics.get("t_llm_first_token") and stream_metrics.get("t_llm_start")) else 0.0
-            llm_total = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_llm_start"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_llm_start")) else 0.0
-            tts_ttfa = stream_metrics.get("ttfa_ms", 0.0) or 0.0
-            overlap_ms = (stream_metrics["t_llm_stream_end"] - stream_metrics["t_playback_onset"]) * 1000.0 if (stream_metrics.get("t_llm_stream_end") and stream_metrics.get("t_playback_onset")) else 0.0
-            endpoint_delay = vad_meta["endpoint_delay_ms"]
-
+            llm_ttft = llm_meta["ttft_ms"]
+            tts_ttfa = stream_metrics["ttfa_ms"]
             print(f"  Streaming: TTFT: {llm_ttft:.1f}ms | TTFA: {tts_ttfa:.1f}ms | Chunks: {stream_metrics['chunks_played']} | Audio: {stream_metrics['audio_duration_sec']:.2f}s")
 
         else:
             t_llm_start = time.perf_counter()
             collector.record_event(EventName.LLM_REQUEST_START, t_llm_start)
 
-            try:
-                llm_result = stream_chat(llm_args, messages, return_metadata=True)
-                if isinstance(llm_result, tuple):
-                    reply_text, llm_meta = llm_result
-                else:
-                    reply_text, llm_meta = llm_result, {}
-                reply_text = reply_text.strip()
-            except Exception as err:
-                print(f"  [LLM Error] {err}")
-                reply_text = ""
-                llm_meta = {}
-
+            reply_text, llm_meta = stream_chat(llm_args, messages, return_metadata=True)
+            reply_text = reply_text.strip()
             t_llm_end = time.perf_counter()
             collector.record_event(EventName.LLM_STREAM_END, t_llm_end)
             if llm_meta.get("t_first_token"):
@@ -360,19 +355,23 @@ def run_benchmark(
                 play_audio=play_audio,
             )
 
-            t_tts_end = time.perf_counter()
-            collector.record_event(EventName.TTS_SYNTH_END, t_tts_end)
-            if tts_metrics:
-                collector.record_event(EventName.TTS_FIRST_CHUNK, tts_metrics.get("t_first_chunk"))
-                collector.record_event(EventName.PLAYBACK_ONSET, tts_metrics.get("t_play_start") or (t_tts_start + 0.050))
-                collector.record_event(EventName.PLAYBACK_FINISHED, tts_metrics.get("t_play_end") or (t_tts_end + tts_metrics.get("audio_duration_sec", 1.0)))
-                collector.set_metadata("tts_audio_duration_sec", tts_metrics.get("audio_duration_sec"))
-                collector.set_metadata("tts_rtf", tts_metrics.get("rtf"))
-                print(f"  TTS: TTFA {tts_metrics.get('ttfa_ms', 0):.1f} ms | Synth: {tts_metrics.get('total_synth_ms', 0):.1f} ms | RTF: {tts_metrics.get('rtf', 0):.3f}")
-
+            if not tts_metrics:
+                raise RuntimeError("Missing synthesis output")
+            collector.record_event(EventName.TTS_SYNTH_END, tts_metrics["t_synth_end"])
+            collector.record_event(EventName.TTS_FIRST_CHUNK, tts_metrics["t_first_chunk"])
+            if play_audio:
+                collector.set_metadata("playback_basis", "playback_request")
+                collector.record_event(EventName.PLAYBACK_ONSET, tts_metrics["t_play_start"])
+                collector.record_event(EventName.PLAYBACK_FINISHED, tts_metrics["t_play_end"])
+            else:
+                collector.set_metadata("playback_basis", "synthesis_complete")
+                collector.record_event(EventName.PLAYBACK_ONSET, tts_metrics["t_synth_end"])
+            collector.set_metadata("tts_audio_duration_sec", tts_metrics.get("audio_duration_sec"))
+            collector.set_metadata("tts_rtf", tts_metrics.get("rtf"))
+            print(f"  TTS: TTFA {tts_metrics.get('ttfa_ms', 0):.1f} ms | Synth: {tts_metrics.get('total_synth_ms', 0):.1f} ms | RTF: {tts_metrics.get('rtf', 0):.3f}")
         # Update dialogue history
         history.extend([
-            {"role": "user", "content": transcript or expected_text},
+            {"role": "user", "content": transcript},
             {"role": "assistant", "content": clean_reply},
         ])
         history = history[-6:]  # Bounded 3 turns
@@ -382,24 +381,13 @@ def run_benchmark(
         record = collector.finish(include_transcripts=True)
         durations = record.durations_ms
 
-        endpoint_delay = durations.get("endpointing_delay_ms", 0.0)
-        stt_latency = durations.get("stt_latency_ms", 0.0)
-        llm_ttft = durations.get("llm_ttft_ms", 0.0)
-        llm_total = durations.get("llm_total_ms", 0.0)
-        tts_ttfa = durations.get("tts_ttfa_ms", 0.0)
-
-        if stream_tts:
-            total_latency = durations.get(
-                "total_time_to_audible_speech_ms",
-                endpoint_delay + stt_latency + llm_ttft + tts_ttfa,
-            )
-            overlap_ms = llm_total - (total_latency - endpoint_delay - stt_latency)
-            print(f"  >> Turn [{item_id:02d}] Latency: Endpoint: {endpoint_delay:.1f}ms | STT: {stt_latency:.1f}ms | LLM TTFT: {llm_ttft:.1f}ms | TTS TTFA: {tts_ttfa:.1f}ms | TOTAL: {total_latency:.1f}ms ({total_latency/1000.0:.2f}s)")
-            if overlap_ms > 0:
-                print(f"     [Overlap Advantage: Speech started {overlap_ms:.1f}ms before LLM finished]")
-        else:
-            total_latency = endpoint_delay + stt_latency + llm_total + tts_ttfa
-            print(f"  >> Turn [{item_id:02d}] Latency: Endpoint: {endpoint_delay:.1f}ms | STT: {stt_latency:.1f}ms | LLM: {llm_total:.1f}ms | TTS: {tts_ttfa:.1f}ms | TOTAL: {total_latency:.1f}ms ({total_latency/1000.0:.2f}s)")
+        endpoint_delay = durations["endpointing_delay_ms"]
+        stt_latency = durations["stt_latency_ms"]
+        llm_ttft = durations["llm_ttft_ms"]
+        llm_total = durations["llm_total_ms"]
+        tts_ttfa = durations["tts_ttfa_ms"]
+        total_latency = durations["total_time_to_audible_speech_ms"]
+        print(f"  Turn {item_id} estimated output readiness: {total_latency:.1f} ms")
 
         results.append({
             "id": item_id,
@@ -436,7 +424,7 @@ def print_benchmark_report(results: list[dict[str, Any]], stream_tts: bool = Fal
     print("-" * 105)
 
     for r in results:
-        status = "TRUNCATED" if r["truncated_early"] else ("COLD" if r["cold_start"] else "OK")
+        status = "TRUNCATED" if r["truncated_early"] else ("FIRST" if r["cold_start"] else "OK")
         print(
             f"{r['id']:2d} | "
             f"{r['category'][:20]:20s} | "
@@ -458,16 +446,16 @@ def print_benchmark_report(results: list[dict[str, Any]], stream_tts: bool = Fal
             return 0.0, 0.0, 0.0, 0.0, 0.0
         s_vals = sorted(vals)
         mean_v = sum(vals) / len(vals)
-        med_v = s_vals[len(s_vals) // 2]
+        med_v = float(np.median(s_vals))
         p95_v = nearest_rank_p95(vals)
         return min(vals), med_v, mean_v, max(vals), p95_v
 
     print("\n" + "=" * 80)
-    print("STATISTICAL SUMMARY (Warm Turns N=19, Cold Turn Separated)")
+    print("STATISTICAL SUMMARY (First turn separated)")
     print("=" * 80)
 
     cold_turn = results[0]
-    print(f"Cold Start (Turn 1): Total Latency = {cold_turn['total_ms']:.1f} ms ({cold_turn['total_ms']/1000.0:.2f} s)")
+    print(f"First turn: estimated latency = {cold_turn['total_ms']:.1f} ms ({cold_turn['total_ms']/1000.0:.2f} s)")
     print(f"  Endpoint: {cold_turn['endpoint_delay_ms']:.1f}ms | STT: {cold_turn['stt_ms']:.1f}ms | LLM: {cold_turn['llm_total_ms']:.1f}ms | TTS: {cold_turn['tts_ttfa_ms']:.1f}ms")
 
     metrics = [
@@ -476,7 +464,7 @@ def print_benchmark_report(results: list[dict[str, Any]], stream_tts: bool = Fal
         ("LLM Time to First Token", "llm_ttft_ms"),
         ("LLM Total Stream", "llm_total_ms"),
         ("TTS Time to First Audio", "tts_ttfa_ms"),
-        ("TOTAL TIME TO AUDIBLE SPEECH", "total_ms"),
+        ("TOTAL TO OUTPUT READINESS", "total_ms"),
     ]
 
     print("\nMetric                       |    Min   |  Median  |   Mean   |    Max   |    p95   |")
@@ -489,53 +477,6 @@ def print_benchmark_report(results: list[dict[str, Any]], stream_tts: bool = Fal
         else:
             print(f"{label:28s} | {mn:6.1f}ms | {med:6.1f}ms | {avg:6.1f}ms | {mx:6.1f}ms | {p95:6.1f}ms |")
 
-    # Component Bottleneck Contribution
-    _, med_endpoint, _, _, _ = stats("endpoint_delay_ms")
-    _, med_stt, _, _, _ = stats("stt_ms")
-    _, med_llm, _, _, _ = stats("llm_total_ms")
-    _, med_tts, _, _, _ = stats("tts_ttfa_ms")
-    _, med_total, _, _, _ = stats("total_ms")
-
-    if stream_tts:
-        med_engine = max(0.0, med_total - med_endpoint - med_stt)
-        print("\n" + "=" * 80)
-        print("MEDIAN CRITICAL PATH CONTRIBUTIONS (Streaming Pipelined)")
-        print("=" * 80)
-        print(f"1. Endpointing Silence Delay: {med_endpoint:6.1f} ms  ({(med_endpoint/med_total)*100:4.1f}%)")
-        print(f"2. Speech-to-Text (Whisper):  {med_stt:6.1f} ms  ({(med_stt/med_total)*100:4.1f}%)")
-        print(f"3. First Audio Engine:        {med_engine:6.1f} ms  ({(med_engine/med_total)*100:4.1f}%) [LLM Sentence 1 + TTS TTFA]")
-        print("-" * 40)
-        print(f"Pipelined Median Latency:     {med_total:6.1f} ms  (100.0%)")
-
-        bottleneck_map = {
-            "Endpointing Silence": med_endpoint,
-            "Speech-to-Text": med_stt,
-            "First Audio Engine": med_engine,
-        }
-        primary_bottleneck = max(bottleneck_map, key=lambda k: bottleneck_map[k])
-        print(f"\nPRIMARY LATENCY BOTTLENECK: >>> {primary_bottleneck.upper()} <<<")
-        print("=" * 80 + "\n")
-    else:
-        med_total_sum = med_endpoint + med_stt + med_llm + med_tts
-        print("\n" + "=" * 80)
-        print("MEDIAN CRITICAL PATH CONTRIBUTIONS (Sequential Baseline)")
-        print("=" * 80)
-        print(f"1. Endpointing Delay: {med_endpoint:6.1f} ms  ({(med_endpoint/med_total_sum)*100:4.1f}%)")
-        print(f"2. Speech-to-Text:    {med_stt:6.1f} ms  ({(med_stt/med_total_sum)*100:4.1f}%)")
-        print(f"3. LLM Response:      {med_llm:6.1f} ms  ({(med_llm/med_total_sum)*100:4.1f}%)")
-        print(f"4. TTS TTFA:          {med_tts:6.1f} ms  ({(med_tts/med_total_sum)*100:4.1f}%)")
-        print("-" * 40)
-        print(f"Sequential Total:     {med_total_sum:6.1f} ms  (100.0%)")
-
-        bottleneck_map = {
-            "Endpointing Silence": med_endpoint,
-            "Speech-to-Text": med_stt,
-            "Language Model Generation": med_llm,
-            "Text-to-Speech TTFA": med_tts,
-        }
-        primary_bottleneck = max(bottleneck_map, key=lambda k: bottleneck_map[k])
-        print(f"\nPRIMARY LATENCY BOTTLENECK: >>> {primary_bottleneck.upper()} <<<")
-        print("=" * 80 + "\n")
 
 
 def main() -> None:

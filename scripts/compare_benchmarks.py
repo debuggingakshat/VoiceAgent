@@ -86,6 +86,8 @@ def compare_datasets(baseline_path: Path, optimized_path: Path) -> None:
     def get_latency(rec: dict[str, Any]) -> float:
         d = rec.get("durations_ms", {})
         mode = rec.get("metadata", {}).get("pipeline_mode", "sequential")
+        if rec.get("metadata", {}).get("replay_endpoint"):
+            return d["total_time_to_audible_speech_ms"]
         if mode == "streaming_pipelined":
             return d.get("total_time_to_audible_speech_ms", 0.0)
         # Sequential baseline: audible latency is the sequential sum of all stages

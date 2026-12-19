@@ -224,6 +224,11 @@ class TurnCollector:
             k: EVENT_CERTAINTY.get(k, "observed") for k in self.timestamps
         }
 
+        if self.metadata.get("replay_endpoint"):
+            for key in (EventName.SPEECH_START, EventName.LAST_SPEECH_SAMPLE, EventName.ENDPOINT_DECISION):
+                if key in certainty_map:
+                    certainty_map[key] = "estimated"
+
         record = TurnTimingRecord(
             session_id=self.session_id,
             turn_id=self.turn_id,
