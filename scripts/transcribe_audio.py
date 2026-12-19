@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -372,13 +373,11 @@ def transcribe(
         engine_used = "whisper-cli (subprocess fallback)"
         no_speech_prob = 0.0
         if wav_path is None:
-            # Write temporary WAV for CLI
-            temp_path = Path("recordings/derived/_temp_turn_audio.wav")
-            temp_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(temp_path, "wb") as f:
-                f.write(wav_bytes)
-            raw_text = transcribe_via_cli(temp_path, timeout=max(30.0, timeout))
-            temp_path.unlink(missing_ok=True)
+            # Concurrent burst classifiers must never share a fallback recording.
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete_on_close=False) as temp:
+                temp.write(wav_bytes)
+                temp.close()
+                raw_text = transcribe_via_cli(Path(temp.name), timeout=max(30.0, timeout))
         else:
             raw_text = transcribe_via_cli(wav_path, timeout=max(30.0, timeout))
 
