@@ -47,7 +47,7 @@ uv run python scripts/compare_chunking_modes.py
 uv run python scripts/benchmark_turn_prediction.py
 
 # 4. Task 2: Automated Barge-In & Transient Click Immunity Benchmark (12 Trials)
-uv run python scripts/benchmark_interruption.py
+uv run python scripts/benchmark_interruption.py --volume 0
 ```
 
 ---
@@ -91,16 +91,33 @@ With all four optimizations active plus `[4/4]` startup KV pre-warm (`qwen3:4b-i
 
 ---
 
-## 4. Task 2 Summary — Full-Duplex Barge-In, Click Immunity & Backchannels
+## 4. Task 2 interruption and recovery
 
-File: [`task2_interruption.jsonl`](task2_interruption.jsonl) (`12` trials: `10` spoken interruptions + `2` transient noise clicks @ `64 ms` pink noise)  
+[Current Cori Medium trials](task2_cori_callback.jsonl) use a muted PortAudio callback stream with 1,024-frame output buffers. Two synthesized interruption clips are injected into Silero at 16 kHz across ten passage and timing combinations. Two controls reuse one seeded 64 ms uniform noise burst at different offsets. The public log omits text estimates.
+
+| Measure | Result |
+|---|---:|
+| Expected aborts | 10/10 |
+| Noise bursts ignored | 2/2 |
+| First qualifying VAD decision to abort return, median | 266.33 ms |
+| Same interval, nearest-rank p95 (maximum of ten) | 275.13 ms |
+| Mean qualification interval | 145.59 ms |
+| Mean abort call | 119.32 ms |
+
+This isolated test requires five consecutive 32 ms frames at probability ≥ 0.80. Timing starts after the first positive frame in the qualifying run, so the interval spans four further frame arrivals plus scheduling and abort time. It excludes speech before detection and cannot establish when a listener hears silence. The ten successful trials averaged 264.91 ms, above the earlier 250 ms target. One of ten interruptions in an earlier blocking-write run failed worker cleanup. The callback run uses a different output method and is reported separately.
+
+The agent uses a different decision path with a 0.62 threshold, volume ducking and speech classification. In a separate six-clip replay through that path, four commands interrupted and two acknowledgements restored volume. Output was simulated. Five cancellation cycles left no queued speech. Three warm direct resumption trials produced a median first synthesis chunk in 28.8 ms with playback disabled. These small checks do not estimate population accuracy or audible cutoff latency.
+
+### Historical blocking-write results
+
+File: [`task2_interruption.jsonl`](task2_interruption.jsonl) (`12` trials: `10` spoken interruptions + `2` transient noise clicks @ `64 ms` uniform noise)
 Executed against live PortAudio / CoreAudio output stream using `PiperVoice` passages + resampled `16 kHz` interruption stimuli (`5`-frame `160.0 ms` sustained Silero watermark @ `prob >= 0.80`).
 
 | Metric | Value | Notes |
 |---|---:|---|
 | **Barge-In Detection Rate** | **`10 / 10 (100.0%)`** | Short, medium, and long passages at early/mid/late injection offsets |
 | **Transient Noise Rejection** | **`2 / 2 (100.0%)`** | Both `64 ms` noise bursts rejected without false abort |
-| **Minimum $T_{\text{interrupt}}$** | **`244.32 ms`** | Measured end-to-end ($t_{\text{playback\_silence}} - t_{\text{interruption\_onset}}$) |
+| **Minimum $T_{\text{interrupt}}$** | **`244.32 ms`** | First qualifying VAD decision to abort return |
 | **Median $T_{\text{interrupt}}$ ($p50$)** | **`255.23 ms`** | Sustained watermark (`141.11 ms` med) + CoreAudio HAL abort (`112.14 ms` med) |
 | **Mean $T_{\text{interrupt}}$** | **`254.36 ms`** | Watermark `141.04 ms` + HAL abort `113.31 ms` |
 | **95th Percentile / Max $T_{\text{interrupt}}$** | **`264.19 ms`** | $N=10$ nearest-rank $p95$ equals max |
