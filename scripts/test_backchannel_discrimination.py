@@ -45,7 +45,8 @@ def synthesize_speech_frames(voice: PiperVoice, text: str, vad: SileroVAD | None
     chunks = list(voice.synthesize(text))
     raw = np.concatenate([c.audio_float_array for c in chunks])
     resampled = resample_to_16k(raw, voice.config.sample_rate)
-    frames = [resampled[i : i + 512] for i in range(0, len(resampled) - 512, 512)]
+    resampled = np.pad(resampled, (0, -len(resampled) % 512))
+    frames = list(resampled.reshape(-1, 512))
     if vad is not None:
         vad.reset()
         speech_frames = [f for f in frames if vad.step(f) >= 0.50]
@@ -179,7 +180,8 @@ def test_1_continuation_flow() -> bool:
     assert metrics.get("backchannel_detected") is True, "Must classify 'yeah' as continuer!"
     assert metrics.get("interrupted") is False, "Must NOT abort on continuer!"
     assert metrics.get("playback_state") == "COMPLETED", "Speech must complete normally!"
-    assert int(metrics.get("chunks_played") or 0) > 0, "All sentences must play without drops!"
+    assert metrics.get("t_restore_requested") is not None
+    assert metrics["played_chunks"] and all(c["completed"] for c in metrics["played_chunks"])
 
     print("  [PASS] Continuation test verified: continuers keep speaking with 0 dropped words!")
     return True
@@ -219,7 +221,8 @@ def test_2_interruption_and_envelope_capture() -> tuple[bool, InterruptionEnvelo
         audio_backend=mock_backend,
     )
 
-    int_lat = float(metrics.get("interruption_latency_ms") or 0.0)
+    assert metrics.get("interruption_latency_ms") is not None
+    int_lat = float(metrics["interruption_latency_ms"])
     int_type = metrics.get("interruption_type")
     full_reply = metrics.get("assistant_reply", "")
     spoken_reply = metrics.get("spoken_reply", "")
@@ -232,7 +235,7 @@ def test_2_interruption_and_envelope_capture() -> tuple[bool, InterruptionEnvelo
     print(f"  • Interruption type:                 '{int_type}' (Expected: 'lexical_barge_in')")
     print(f"  • Interruption transcript:           '{metrics.get('interruption_transcript')}'")
     print(f"  • Immediate ducking reaction time:   {ducking_reaction_ms:.1f} ms (Target: < 50.0 ms)")
-    print(f"  • Total end-to-end abort latency:    {int_lat:.1f} ms (Speech duration + micro-STT inference)")
+    print(f"  • Detected speech to abort decision:    {int_lat:.1f} ms (Speech duration + micro-STT inference)")
     print(f"  • Playback state:                    '{metrics.get('playback_state')}' (Expected: 'ABORTED')")
     print(f"  • Fade-out acoustic safety window:   {mock_backend.cleared_fade_ms} ms (Expected: 12.0 ms)")
 
@@ -298,7 +301,8 @@ def test_3_conversational_resumption_benchmark(envelope: InterruptionEnvelope) -
             enable_ducking=False,
         )
         total_ms = (time.perf_counter() - t0) * 1000.0
-        ttfa_ms = float(metrics.get("ttfa_ms") or 0.0)
+        assert metrics.get("ttfa_ms") is not None and metrics["ttfa_ms"] > 0
+        ttfa_ms = float(metrics["ttfa_ms"])
         trials_ttfa.append(ttfa_ms)
         trials_total.append(total_ms)
         print(f"    - Trial {i+1}: TTFA = {ttfa_ms:.1f} ms | Total Turn = {total_ms:.1f} ms")
@@ -308,7 +312,7 @@ def test_3_conversational_resumption_benchmark(envelope: InterruptionEnvelope) -
 
     median_ttfa = float(np.median(trials_ttfa))
     print(f"  • Measured TTFA: min={min(trials_ttfa):.1f} ms, median={median_ttfa:.1f} ms (Target: < 80.0 ms)")
-    print(f"  • LLM Latency Saved: ~1,200 ms (100% LLM bypass)")
+    print(f"  • LLM bypassed. Playback disabled.")
 
     assert median_ttfa < 80.0, f"Resumption TTFA {median_ttfa:.1f} ms exceeded 80 ms target!"
     print("  [PASS] Resumption test verified: 3-word overlap rewind executed in sub-80ms with 0ms LLM overhead!")

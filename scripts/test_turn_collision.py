@@ -38,23 +38,24 @@ from detect_speech import (
     SileroVAD,
     listen_and_endpoint,
 )
+from piper.config import SynthesisConfig
 from piper.voice import PiperVoice
 from streaming_pipeline import StreamingPipeline
 from piper_loader import load_piper_voice
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
-from transcribe_audio import WhisperServerManager, clean_transcript, transcribe
+from transcribe_audio import get_default_server_manager, clean_transcript, transcribe
 
 
 def synthesize_audio_16k(voice: PiperVoice, text: str) -> np.ndarray:
     """Synthesize text using Piper and resample to 16,000 Hz float32 array."""
-    chunks = list(voice.synthesize(text))
+    chunks = list(voice.synthesize(text, syn_config=SynthesisConfig(noise_scale=0, noise_w_scale=0)))
     raw = np.concatenate([c.audio_float_array for c in chunks])
     return resample_to_16k(raw, voice.config.sample_rate)
 
 
 def synthesize_native_audio(voice: PiperVoice, text: str) -> np.ndarray:
     """Synthesize float32 samples at the voice’s native rate."""
-    chunks = list(voice.synthesize(text))
+    chunks = list(voice.synthesize(text, syn_config=SynthesisConfig(noise_scale=0, noise_w_scale=0)))
     return np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32)
 
 
@@ -236,7 +237,7 @@ def test_2_sub50ms_early_playback_abort() -> bool:
     audio_pcm = synthesize_native_audio(voice, "Testing rapid hardware abort.")
 
     backend.start()
-    backend.write_speaker(audio_pcm, source_rate=voice.config.sample_rate)
+    assert backend.write_speaker(np.zeros_like(audio_pcm), source_rate=voice.config.sample_rate) > 0
 
     # Let audio enter the hardware ring buffer for only 25 ms (sub-50ms)
     time.sleep(0.025)
@@ -249,8 +250,9 @@ def test_2_sub50ms_early_playback_abort() -> bool:
 
     queued_remaining = backend.playback_queued()
     is_active = backend.is_running()
+    backend.close()
 
-    print(f"  • Abort execution latency: {t_abort_ms:.2f} ms (Target: < 20.0 ms)")
+    print(f"  • Abort execution latency: {t_abort_ms:.2f} ms (Target: < 50.0 ms)")
     print(f"  • Playback samples remaining queued: {queued_remaining} (Expected: 0)")
     print(f"  • Backend active state: {is_active} (Expected: False)")
 
@@ -267,8 +269,8 @@ def test_3_pre_roll_carryover_whisper() -> bool:
     print("\n--- Test 3: Zero-Syllable Loss Pre-Roll Carryover (Whisper STT) ---")
 
     # Ensure Whisper Server is online
-    manager = WhisperServerManager()
-    manager.ensure_running()
+    manager = get_default_server_manager()
+    assert manager.ensure_running()
 
     voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     vad = SileroVAD(DEFAULT_VAD_MODEL)
@@ -281,6 +283,7 @@ def test_3_pre_roll_carryover_whisper() -> bool:
     # 1. Collision frames (first ~256 ms, covering the opening word "Wait")
     # 2. Tail frames (the rest of the utterance + trailing silence)
     frame_samples = FRAME_SIZE
+    speech_16k = np.pad(speech_16k, (0, -len(speech_16k) % frame_samples))
     total_frames = len(speech_16k) // frame_samples
     all_frames = [speech_16k[i * frame_samples : (i + 1) * frame_samples] for i in range(total_frames)]
 
@@ -295,12 +298,8 @@ def test_3_pre_roll_carryover_whisper() -> bool:
     mock_stream = MockAudioStream(tail_stream_frames)
 
     # Execute listen_and_endpoint with carryover frames
-    output_wav = Path("recordings/processed/test_carryover_turn.wav")
-    output_wav.parent.mkdir(parents=True, exist_ok=True)
-
     result = listen_and_endpoint(
         vad=vad,
-        output_path=output_wav,
         threshold=0.50,
         silence_threshold_ms=500.0,
         pre_roll_ms=300.0,
@@ -318,8 +317,15 @@ def test_3_pre_roll_carryover_whisper() -> bool:
     print(f"  • Endpointed audio duration: {total_duration_sec:.2f} s ({total_samples} samples)")
     print(f"  • Seeded frames from collision: {len(collision_frames)} ({len(collision_frames) * 32.0:.1f} ms)")
 
+    # Distinguish a handoff gap from a recognition error on intact audio.
+    reference = np.concatenate(all_frames + silence_frames)
+    assert len(audio_data) >= len(speech_16k)
+    np.testing.assert_array_equal(audio_data, reference[:len(audio_data)])
+    print("  • All source samples preserved in sequence.")
+    original_text, _, _ = transcribe(speech_16k)
+    print("  • Whisper on original stimulus:", original_text)
     # Transcribe endpointed audio with Whisper STT
-    transcript, t_whisper_ms, _ = transcribe(output_wav)
+    transcript, t_whisper_ms, _ = transcribe(audio_data)
     cleaned = clean_transcript(transcript)
 
     print(f"  • Whisper Transcript: '{cleaned}' ({t_whisper_ms:.1f} ms)")
@@ -332,7 +338,7 @@ def test_3_pre_roll_carryover_whisper() -> bool:
     print(f"  • Opening word 'Wait' preserved: {has_opening_word} (Zero-syllable loss check)")
     print(f"  • Trailing speech preserved: {has_topic}")
 
-    assert has_opening_word, f"CRITICAL: Opening word 'Wait' was dropped from collision! Got: '{cleaned}'"
+    assert has_opening_word, f"CRITICAL: Whisper did not recognize Wait in the intact handoff! Got: '{cleaned}'"
     assert has_topic, f"CRITICAL: Speech tail was dropped! Got: '{cleaned}'"
 
     print("  [PASS] Pre-roll carryover verified with zero syllable loss! Whisper captured opening word intact.")
@@ -378,6 +384,8 @@ def test_4_state_machine_stress() -> bool:
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
+        kill_thread.join(timeout=1)
+        assert not kill_thread.is_alive() and pipeline.cancel_event.is_set()
         # Verify that all audio items were discarded (only unblocking sentinel None allowed)
         unconsumed_audio = []
         while not pipeline.audio_queue.empty():

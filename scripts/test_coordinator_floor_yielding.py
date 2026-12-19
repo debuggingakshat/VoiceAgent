@@ -34,6 +34,7 @@ def test_1_coordinator_initialization() -> bool:
     """Verify coordinator initializes full-duplex floor management attributes."""
     print("\n--- Test 1: Coordinator Full-Duplex Parameter Initialization ---")
     agent = VoiceAgentCoordinator(
+        stream_stt=False, enable_tools=False,
         stream_tts=True,
         enable_ducking=True,
         ducking_gain=0.25,
@@ -44,7 +45,7 @@ def test_1_coordinator_initialization() -> bool:
         anchor_word_count=3,
     )
 
-    agent_defaults = VoiceAgentCoordinator(stream_tts=True)
+    agent_defaults = VoiceAgentCoordinator(stream_tts=True, stream_stt=False, enable_tools=False)
     assert agent_defaults.barge_in_watermark_ms == 650.0, (
         f"Default barge_in_watermark_ms should be 650.0, got {agent_defaults.barge_in_watermark_ms}"
     )
@@ -68,6 +69,7 @@ def test_2_interruption_envelope_capture_and_resumption_dispatch() -> bool:
     """Verify simulated turn interruption captures envelope and routes 'continue' to Zero-LLM Fast Path."""
     print("\n--- Test 2: Interruption Capture & Resumption Dispatch Verification ---")
     agent = VoiceAgentCoordinator(
+        stream_stt=False, enable_tools=False,
         stream_tts=True,
         anchor_word_count=3,
     )
@@ -122,7 +124,7 @@ def test_2_interruption_envelope_capture_and_resumption_dispatch() -> bool:
 def test_3_topic_shift_and_history_reset_clearing() -> bool:
     """Verify that unrelated user turns or reset_history() discard the interruption envelope."""
     print("\n--- Test 3: Topic Shift & History Reset Clearing ---")
-    agent = VoiceAgentCoordinator(stream_tts=True)
+    agent = VoiceAgentCoordinator(stream_tts=True, stream_stt=False, enable_tools=False)
 
     # Capture an active envelope
     agent.resumption_engine.capture_interruption(
@@ -163,7 +165,7 @@ def test_3_topic_shift_and_history_reset_clearing() -> bool:
 def test_4_coordinator_zero_llm_execution_benchmark() -> bool:
     """Benchmark end-to-end execute_text_turn through coordinator's pipeline (sub-80ms TTFA)."""
     print("\n--- Test 4: End-to-End Zero-LLM Fast Path Execution Benchmark ---")
-    agent = VoiceAgentCoordinator(stream_tts=True)
+    agent = VoiceAgentCoordinator(stream_tts=True, stream_stt=False, enable_tools=False)
     agent.streaming_pipeline.play_audio = False
 
     # Warmup execution to prime ONNX runtime threads
@@ -183,7 +185,8 @@ def test_4_coordinator_zero_llm_execution_benchmark() -> bool:
             enable_ducking=False,
         )
         total_ms = (time.perf_counter() - t0) * 1000.0
-        ttfa_ms = float(metrics.get("ttfa_ms") or 0.0)
+        assert metrics.get("ttfa_ms") is not None and metrics["ttfa_ms"] > 0
+        ttfa_ms = float(metrics["ttfa_ms"])
         latencies_ttfa.append(ttfa_ms)
         total_durations.append(total_ms)
         print(f"  • Trial {i+1}: TTFA = {ttfa_ms:.1f} ms | Total Turn = {total_ms:.1f} ms | Chunks = {metrics['chunks_played']}")

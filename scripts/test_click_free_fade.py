@@ -162,7 +162,7 @@ def test_3_coreaudio_ring_buffer_taper() -> bool:
     assert queued_final == 0, f"Expected 0 queued samples after stop, got {queued_final}"
 
     vpio.close()
-    print("  [PASS] Native C CoreAudio ring buffer tapered and truncated with sub-microsecond precision!")
+    print("  [PASS] Native C CoreAudio ring buffer tapered and truncated with sub-millisecond execution!")
     return True
 
 
@@ -181,8 +181,9 @@ def test_4_streaming_pipeline_abort_latency(voice: PiperVoice) -> bool:
 
     # Write initial samples to simulate active speaker playback
     backend.start()
-    backend.write_speaker(raw_audio[:2048], source_rate=voice.config.sample_rate)
+    assert backend.write_speaker(np.zeros_like(raw_audio[:2048]), source_rate=voice.config.sample_rate) > 0
     initial_queued = backend.playback_queued()
+    assert initial_queued > 192
     print(f"  • Initial active playback queue: {initial_queued} samples")
 
     # Measure cancel execution latency
@@ -193,7 +194,9 @@ def test_4_streaming_pipeline_abort_latency(voice: PiperVoice) -> bool:
     post_cancel_queued = backend.playback_queued()
     print(f"  • Click-free cancel() execution latency: {abort_latency_ms:.2f} ms (Target: <= 15.0 ms)")
     print(f"  • Hardware queue tapered to:             {post_cancel_queued} samples")
-    print(f"  • Sentence queue empty:                  {pipeline.sentence_queue.empty() or pipeline.sentence_queue.get_nowait() is None}")
+    for pending in (pipeline.sentence_queue, pipeline.audio_queue):
+        while not pending.empty():
+            assert pending.get_nowait() is None, "Stale content survived cancellation"
 
     assert abort_latency_ms <= 15.0, f"Abort latency {abort_latency_ms:.2f} ms exceeded 15.0 ms target!"
     assert post_cancel_queued <= 192, f"Expected <= 192 samples remaining in queue, got {post_cancel_queued}"
@@ -202,7 +205,7 @@ def test_4_streaming_pipeline_abort_latency(voice: PiperVoice) -> bool:
     backend.stop()
     backend.close()
 
-    print("  [PASS] Pipeline cancellation achieved sub-15ms abort latency with zero acoustic pops!")
+    print("  [PASS] Pipeline cancellation achieved sub-15ms abort latency with a bounded fade queue!")
     return True
 
 

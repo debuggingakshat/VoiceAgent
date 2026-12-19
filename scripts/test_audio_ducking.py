@@ -11,7 +11,6 @@ Tests:
 
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 import sys
 import time
@@ -27,7 +26,7 @@ from audio_dsp import resample_to_16k
 
 from audio_backend import AudioBackend
 from audio_dsp import apply_gain_ramp, apply_audio_ducking, measure_step_discontinuity
-from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
+from piper.config import SynthesisConfig
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SileroVAD
 from streaming_pipeline import StreamingPipeline
 from piper_loader import load_piper_voice
@@ -36,10 +35,11 @@ from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 
 def synthesize_speech_frames(voice: PiperVoice, text: str, vad: SileroVAD | None = None) -> list[np.ndarray]:
     """Synthesize speech audio into 512-sample frames at 16,000 Hz, filtering for active speech frames."""
-    chunks = list(voice.synthesize(text))
+    chunks = list(voice.synthesize(text, syn_config=SynthesisConfig(noise_scale=0, noise_w_scale=0)))
     raw = np.concatenate([c.audio_float_array for c in chunks])
     resampled = resample_to_16k(raw, voice.config.sample_rate)
-    frames = [resampled[i : i + 512] for i in range(0, len(resampled) - 512, 512)]
+    resampled = np.pad(resampled, (0, -len(resampled) % 512))
+    frames = list(resampled.reshape(-1, 512))
     if vad is not None:
         vad.reset()
         speech_frames = [f for f in frames if vad.step(f) >= 0.50]
@@ -62,6 +62,7 @@ class MockDuckingAudioBackend(AudioBackend):
             self.speech_frames = self.speech_frames[:max_speech_frames]
         self.speech_delay_sec = speech_delay_sec
         self.t_playback_start: float | None = None
+        self._until = 0.0
         self.running = False
         self.played_audio: list[np.ndarray] = []
         self.played_chunks_count = 0
@@ -72,6 +73,7 @@ class MockDuckingAudioBackend(AudioBackend):
         self.running = True
 
     def stop(self) -> None:
+        self._until = 0.0
         self.running = False
 
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
@@ -79,6 +81,7 @@ class MockDuckingAudioBackend(AudioBackend):
             return 0
         if self.t_playback_start is None:
             self.t_playback_start = time.perf_counter()
+        self._until = max(time.perf_counter(), self._until) + len(audio) / source_rate
         self.played_audio.append(audio.copy())
         self.played_chunks_count += 1
         return len(audio)
@@ -107,13 +110,14 @@ class MockDuckingAudioBackend(AudioBackend):
 
     def clear_playback(self, fade_ms: float = 12.0) -> None:
         self.cleared_fade_ms = fade_ms
+        self._until = 0.0
         self.played_audio.clear()
 
     def clear_capture(self) -> None:
         pass
 
     def playback_queued(self) -> int:
-        return 0
+        return max(0, int((self._until - time.perf_counter()) * 16000))
 
     def is_running(self) -> bool:
         return self.running
@@ -199,20 +203,9 @@ def test_2_two_tier_brief_continuer_speech() -> bool:
         enable_phrase_streaming=True,
     )
 
-    llm_args = argparse.Namespace(
-        model=DEFAULT_MODEL,
-        system="You are a helpful assistant.",
-        keep_alive="10m",
-        endpoint=DEFAULT_ENDPOINT,
-        timeout=10.0,
-        verbose=False,
-    )
-    messages = [{"role": "user", "content": "Tell me two facts about the planet Mars in 15 words."}]
-
     t0 = time.perf_counter()
-    metrics = pipeline.execute_turn(
-        llm_args=llm_args,
-        messages=messages,
+    metrics = pipeline.execute_text_turn(
+        "The meeting starts at ten tomorrow and we will review the schedule.",
         vad=vad,
         enable_barge_in=True,
         enable_ducking=True,
@@ -238,6 +231,7 @@ def test_2_two_tier_brief_continuer_speech() -> bool:
     print(f"  • Assistant chunks played: {chunks_played} (Expected: > 0)")
 
     assert was_ducked, "Pipeline must engage audio ducking upon initial speech detection!"
+    assert metrics.get("t_restore_requested") is not None
     assert is_backchannel, "Pipeline must flag short continuer utterance as backchannel candidate!"
     assert not was_interrupted, "Brief continuer must NOT abort assistant speech!"
     assert playback_state == "COMPLETED", "Assistant must complete full response!"
@@ -273,20 +267,9 @@ def test_3_two_tier_sustained_barge_in_abort() -> bool:
         enable_phrase_streaming=True,
     )
 
-    llm_args = argparse.Namespace(
-        model=DEFAULT_MODEL,
-        system="You are a helpful assistant.",
-        keep_alive="10m",
-        endpoint=DEFAULT_ENDPOINT,
-        timeout=10.0,
-        verbose=False,
-    )
-    messages = [{"role": "user", "content": "Explain the concept of quantum computing in 3 long paragraphs."}]
-
     t0 = time.perf_counter()
-    metrics = pipeline.execute_turn(
-        llm_args=llm_args,
-        messages=messages,
+    metrics = pipeline.execute_text_turn(
+        "The meeting starts at ten tomorrow and we will review the schedule.",
         vad=vad,
         enable_barge_in=True,
         enable_ducking=True,
@@ -301,7 +284,8 @@ def test_3_two_tier_sustained_barge_in_abort() -> bool:
     was_ducked = metrics.get("ducked", False)
     was_interrupted = metrics.get("interrupted", False)
     playback_state = metrics.get("playback_state")
-    sustained_ms = metrics.get("interruption_sustained_ms", 0.0)
+    sustained_ms = metrics.get("interruption_sustained_ms")
+    assert sustained_ms is not None, "No sustained interruption detected"
 
     print(f"  • Execution duration: {duration_ms:.1f} ms")
     print(f"  • Ducking engaged on frame 1: {was_ducked} (Expected: True)")
@@ -324,9 +308,6 @@ def main() -> None:
     print("=" * 70)
     print(" Stage 20.1: Dynamic Audio Ducking & Two-Tier Interruption Battery")
     print("=" * 70)
-
-    warm = warm_ollama_model(model=DEFAULT_MODEL, endpoint=DEFAULT_ENDPOINT, autostart=True, timeout_sec=30.0)
-    assert warm.reachable, f"Local Ollama server unreachable: {warm.error}"
 
     t_start = time.perf_counter()
     p1 = test_1_dsp_ducking_mechanics()
