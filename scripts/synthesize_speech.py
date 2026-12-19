@@ -18,7 +18,7 @@ import sounddevice as sd
 from piper.voice import PiperVoice
 
 
-DEFAULT_MODEL_PATH = Path("models/piper/en_US-lessac-medium.onnx")
+DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[1] / "models/piper/en_US-lessac-medium.onnx"
 
 
 def sanitize_text_for_tts(text: str) -> str:

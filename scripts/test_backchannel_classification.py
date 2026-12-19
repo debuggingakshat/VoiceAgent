@@ -25,7 +25,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import numpy as np
 from piper import PiperVoice
-from scipy.signal import resample_poly
+from audio_dsp import resample_to_16k
 
 from audio_backend import AudioBackend
 from backchannel_detector import BackchannelDetector
@@ -39,7 +39,7 @@ def synthesize_speech_frames(voice: PiperVoice, text: str, vad: SileroVAD | None
     """Synthesize speech audio into 512-sample frames at 16,000 Hz, filtering for active speech frames."""
     chunks = list(voice.synthesize(text))
     raw = np.concatenate([c.audio_float_array for c in chunks])
-    resampled = resample_poly(raw, 320, 441).astype(np.float32)
+    resampled = resample_to_16k(raw, voice.config.sample_rate)
     frames = [resampled[i : i + 512] for i in range(0, len(resampled) - 512, 512)]
     if vad is not None:
         vad.reset()
@@ -188,7 +188,7 @@ def test_2_micro_stt_burst_audio_classification() -> bool:
     for phrase, expected_bc in test_phrases:
         chunks = list(voice.synthesize(phrase))
         raw = np.concatenate([c.audio_float_array for c in chunks])
-        audio_16k = resample_poly(raw, 320, 441).astype(np.float32)
+        audio_16k = resample_to_16k(raw, voice.config.sample_rate)
 
         res = detector.classify_audio(audio_16k, sample_rate=16000)
         latencies.append(res.latency_ms)

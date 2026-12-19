@@ -19,6 +19,20 @@ from typing import Any
 import numpy as np
 
 
+def resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
+    """Resample float32 audio from original sample rate to 16000 Hz."""
+    from math import gcd
+    from scipy.signal import resample_poly
+
+    if orig_sr == 16_000:
+        return audio
+    g = gcd(16_000, orig_sr)
+    up = 16_000 // g
+    down = orig_sr // g
+    resampled = resample_poly(audio, up, down).astype(np.float32)
+    return resampled
+
+
 @lru_cache(maxsize=32)
 def get_raised_cosine_fade_out_window(num_samples: int) -> np.ndarray:
     """Generate and cache a half-Hanning raised-cosine fade-out window tapering from 1.0 to 0.0.

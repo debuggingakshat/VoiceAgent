@@ -24,7 +24,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import numpy as np
-from scipy.signal import resample_poly
+from audio_dsp import resample_to_16k
 
 from detect_speech import (
     DEFAULT_VAD_MODEL,
@@ -75,8 +75,7 @@ def synthesize_word_16k(voice: PiperVoice, word: str) -> np.ndarray:
     """Synthesize a short word using Piper and resample to 16,000 Hz."""
     chunks = list(voice.synthesize(word))
     raw = np.concatenate([c.audio_float_array for c in chunks])
-    # Piper outputs 22050 Hz -> resample to 16000 Hz (ratio 320 / 441)
-    resampled = resample_poly(raw, 320, 441).astype(np.float32)
+    resampled = resample_to_16k(raw, voice.config.sample_rate)
     return resampled
 
 

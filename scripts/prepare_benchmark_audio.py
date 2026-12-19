@@ -17,32 +17,19 @@ import wave
 
 import numpy as np
 from piper.voice import PiperVoice
-from scipy.signal import resample_poly
 
 # Ensure scripts directory is in sys.path
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from audio_dsp import resample_to_16k
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL, sanitize_text_for_tts
 
 
 BENCHMARK_PROMPTS_PATH = Path("benchmark/prompts.json")
 OUTPUT_DIR = Path("recordings/benchmark")
 TARGET_SAMPLE_RATE = 16_000
-
-
-def resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
-    """Resample float32 audio from original sample rate to 16000 Hz."""
-    if orig_sr == TARGET_SAMPLE_RATE:
-        return audio
-    # Reduce ratio: 22050 -> 16000: GCD(16000, 22050) = 50 -> 320 / 441
-    from math import gcd
-    g = gcd(TARGET_SAMPLE_RATE, orig_sr)
-    up = TARGET_SAMPLE_RATE // g
-    down = orig_sr // g
-    resampled = resample_poly(audio, up, down).astype(np.float32)
-    return resampled
 
 
 def synthesize_text_segment(voice: PiperVoice, text: str) -> np.ndarray:

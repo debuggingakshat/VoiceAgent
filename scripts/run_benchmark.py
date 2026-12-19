@@ -179,6 +179,7 @@ def run_benchmark(
     play_audio: bool = False,
     silence_threshold_ms: float = 800.0,
     stream_tts: bool = True,
+    piper_model: Path = DEFAULT_PIPER_MODEL,
 ) -> None:
     """Execute the full 20-turn benchmark suite against either streaming or baseline pipeline."""
     with manifest_path.open("r", encoding="utf-8") as f:
@@ -200,7 +201,8 @@ def run_benchmark(
     # 1. Initialize models
     print(f"Initializing {'optimized' if stream_tts else 'baseline'} components...")
     vad = SileroVAD(DEFAULT_VAD_MODEL)
-    voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
+    print(f"Reply voice: {piper_model.name}")
+    voice = PiperVoice.load(str(piper_model))
     logger = LatencyLogger(log_file=log_path)
 
     streaming_pipeline: StreamingPipeline | None = None
@@ -557,6 +559,7 @@ def main() -> None:
     )
     parser.add_argument("--play-audio", action="store_true", help="audibly play TTS responses")
     parser.add_argument("--silence-ms", type=float, default=800.0, help="silence threshold in ms (default: 800 ms)")
+    parser.add_argument("--piper-model", type=Path, default=DEFAULT_PIPER_MODEL, help="Piper ONNX voice for agent replies")
     args = parser.parse_args()
 
     if args.log is not None:
@@ -571,6 +574,7 @@ def main() -> None:
         play_audio=args.play_audio,
         silence_threshold_ms=args.silence_ms,
         stream_tts=args.stream_tts,
+        piper_model=args.piper_model,
     )
 
 

@@ -29,7 +29,7 @@ import sounddevice as sd
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMPLE_RATE, SileroVAD
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL, PiperVoice
 
-PIPER_SAMPLE_RATE = 22050
+TONE_SAMPLE_RATE = 22050
 
 
 def run_abort_timing_test() -> tuple[float, bool]:
@@ -38,7 +38,7 @@ def run_abort_timing_test() -> tuple[float, bool]:
 
     # Generate 4.0 seconds of synthetic audio (sine tone)
     duration_sec = 4.0
-    t = np.linspace(0, duration_sec, int(PIPER_SAMPLE_RATE * duration_sec), endpoint=False, dtype=np.float32)
+    t = np.linspace(0, duration_sec, int(TONE_SAMPLE_RATE * duration_sec), endpoint=False, dtype=np.float32)
     test_audio = 0.15 * np.sin(2 * np.pi * 440.0 * t)
 
     abort_event = threading.Event()
@@ -47,7 +47,7 @@ def run_abort_timing_test() -> tuple[float, bool]:
     chunk_size = 1024  # ~46 ms chunks
 
     stream = sd.OutputStream(
-        samplerate=PIPER_SAMPLE_RATE,
+        samplerate=TONE_SAMPLE_RATE,
         channels=1,
         dtype="float32",
         blocksize=chunk_size,
@@ -99,7 +99,7 @@ def run_full_duplex_test() -> tuple[int, int, bool]:
     print("\n[Test 2/3] Verifying concurrent Full-Duplex audio stability...")
 
     duration_sec = 2.0
-    t = np.linspace(0, duration_sec, int(PIPER_SAMPLE_RATE * duration_sec), endpoint=False, dtype=np.float32)
+    t = np.linspace(0, duration_sec, int(TONE_SAMPLE_RATE * duration_sec), endpoint=False, dtype=np.float32)
     output_audio = 0.10 * np.sin(2 * np.pi * 520.0 * t)
 
     mic_frames_captured = 0
@@ -127,7 +127,7 @@ def run_full_duplex_test() -> tuple[int, int, bool]:
     # While mic is actively recording, write to OutputStream
     output_frames_written = 0
     with sd.OutputStream(
-        samplerate=PIPER_SAMPLE_RATE,
+        samplerate=TONE_SAMPLE_RATE,
         channels=1,
         dtype="float32",
         blocksize=1024,
@@ -236,7 +236,7 @@ def run_live_interruption_test(voice_model_path: Path, vad_model_path: Path) -> 
     print("Synthesizing test speech...")
     audio_chunks = [chunk.audio_float_array for chunk in voice.synthesize(long_text)]
     full_audio = np.concatenate(audio_chunks)
-    audio_dur = len(full_audio) / PIPER_SAMPLE_RATE
+    audio_dur = len(full_audio) / voice.config.sample_rate
     print(f"Synthesized {audio_dur:.2f}s of speech. Beginning full-duplex playback...")
 
     interrupted = False
@@ -246,7 +246,7 @@ def run_live_interruption_test(voice_model_path: Path, vad_model_path: Path) -> 
     samples_played = 0
 
     out_stream = sd.OutputStream(
-        samplerate=PIPER_SAMPLE_RATE,
+        samplerate=voice.config.sample_rate,
         channels=1,
         dtype="float32",
         blocksize=1024,
@@ -308,7 +308,7 @@ def run_live_interruption_test(voice_model_path: Path, vad_model_path: Path) -> 
 
     if interrupted and t_interruption_onset and t_abort_finished:
         stopping_latency_ms = (t_abort_finished - t_interruption_onset) * 1000.0
-        played_sec = samples_played / PIPER_SAMPLE_RATE
+        played_sec = samples_played / voice.config.sample_rate
         print("\n--- Interruption Performance Metrics ---")
         print(f"Audio duration played before abort: {played_sec:.2f}s / {audio_dur:.2f}s")
         print(f"Sustained speech qualification:      {required_frames * FRAME_SIZE / VAD_SAMPLE_RATE * 1000.0:.1f} ms")

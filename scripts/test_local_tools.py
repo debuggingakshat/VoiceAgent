@@ -36,7 +36,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import numpy as np
 from piper.voice import PiperVoice
-from scipy.signal import resample_poly
+from audio_dsp import resample_to_16k
 
 from audio_backend import AudioBackend
 from builtin_tools import (
@@ -135,9 +135,9 @@ class ScriptedTurnBackend(AudioBackend):
 
 
 def _synthesize_16k(voice: PiperVoice, text: str) -> np.ndarray:
-    """Synthesize spoken phrase with Piper and resample 22,050 Hz -> 16,000 Hz float32."""
+    """Synthesize spoken phrase with Piper and resample native rate -> 16,000 Hz float32."""
     raw = np.concatenate([c.audio_float_array for c in voice.synthesize(text)])
-    return resample_poly(raw, 320, 441).astype(np.float32)
+    return resample_to_16k(raw, voice.config.sample_rate)
 
 
 def test_1_disfluency_repaired_timer_dispatch() -> bool:

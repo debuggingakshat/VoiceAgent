@@ -104,8 +104,8 @@ def test_3_mid_turn_microphone_disconnect(vad: SileroVAD, voice: PiperVoice) -> 
     raw_audio = np.concatenate([c.audio_float_array for c in chunks])
 
     # Resample to 16 kHz
-    from scipy.signal import resample_poly
-    speech_16k = resample_poly(raw_audio, 320, 441).astype(np.float32)
+    from audio_dsp import resample_to_16k
+    speech_16k = resample_to_16k(raw_audio, voice.config.sample_rate)
 
     total_frames = len(speech_16k) // FRAME_SIZE
     speech_frames = [speech_16k[i * FRAME_SIZE : (i + 1) * FRAME_SIZE] for i in range(total_frames)]

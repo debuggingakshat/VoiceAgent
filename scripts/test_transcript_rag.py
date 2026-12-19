@@ -42,14 +42,14 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import numpy as np
 from piper.voice import PiperVoice
-from scipy.signal import resample_poly
+from audio_dsp import resample_to_16k
 
 from audio_backend import AudioBackend
 from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
 from detect_speech import FRAME_SIZE
 from latency_logger import LatencyLogger
 from run_agent import VoiceAgentCoordinator
-from synthesize_speech import save_pcm16_wav
+from synthesize_speech import DEFAULT_MODEL_PATH as PIPER_MODEL_PATH, save_pcm16_wav
 from transcribe_file import (
     DEFAULT_LONG_NO_SPEECH_THRESHOLD,
     TranscribedChunk,
@@ -72,7 +72,6 @@ from transcript_rag import (
 )
 
 REPO_ROOT = SCRIPTS_DIR.parent
-PIPER_MODEL_PATH = REPO_ROOT / "models" / "piper" / "en_US-lessac-medium.onnx"
 
 
 class ScriptedTurnBackend(AudioBackend):
@@ -135,9 +134,9 @@ class ScriptedTurnBackend(AudioBackend):
 
 
 def _synthesize_16k(voice: PiperVoice, text: str) -> np.ndarray:
-    """Synthesize spoken phrase with Piper and resample 22,050 Hz -> 16,000 Hz float32."""
+    """Synthesize spoken phrase with Piper and resample native rate -> 16,000 Hz float32."""
     raw = np.concatenate([c.audio_float_array for c in voice.synthesize(text)])
-    return resample_poly(raw, 320, 441).astype(np.float32)
+    return resample_to_16k(raw, voice.config.sample_rate)
 
 
 def _snapshot_transcripts_dir() -> list[str]:

@@ -39,7 +39,6 @@ from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SAMPLE_RATE as VAD_SAMP
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL, PiperVoice
 from text_chunker import truncate_sentence_to_duration
 
-PIPER_SAMPLE_RATE = 22050
 LOGS_DIR = Path("logs")
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_LOG_FILE = LOGS_DIR / "benchmark_interruption.jsonl"
@@ -54,7 +53,7 @@ def resample_array(samples: np.ndarray, source_rate: int, target_rate: int) -> n
 
 
 def synthesize_to_array(voice: PiperVoice, text: str) -> np.ndarray:
-    """Synthesize text to 22.05 kHz float32 NumPy array."""
+    """Synthesize text to native-rate float32 NumPy array."""
     chunks = [c.audio_float_array for c in voice.synthesize(text)]
     if not chunks:
         return np.zeros(1024, dtype=np.float32)
@@ -89,12 +88,12 @@ def prepare_stimuli(voice: PiperVoice) -> dict[str, Any]:
         ),
     }
 
-    # Interruption speech stimuli (synthesized @ 22.05 kHz and resampled to 16 kHz for Silero VAD)
-    raw_wait_22k = synthesize_to_array(voice, "Wait, stop!")
-    stimulus_wait_16k = resample_array(raw_wait_22k, PIPER_SAMPLE_RATE, VAD_SAMPLE_RATE)
+    # Interruption speech stimuli (synthesized at the native voice rate and resampled to 16 kHz for Silero VAD)
+    raw_wait = synthesize_to_array(voice, "Wait, stop!")
+    stimulus_wait_16k = resample_array(raw_wait, voice.config.sample_rate, VAD_SAMPLE_RATE)
 
-    raw_monday_22k = synthesize_to_array(voice, "Wait, can we move it to Monday?")
-    stimulus_monday_16k = resample_array(raw_monday_22k, PIPER_SAMPLE_RATE, VAD_SAMPLE_RATE)
+    raw_monday = synthesize_to_array(voice, "Wait, can we move it to Monday?")
+    stimulus_monday_16k = resample_array(raw_monday, voice.config.sample_rate, VAD_SAMPLE_RATE)
 
     # Transient noise stimulus: 64 ms (2 frames) burst of pink noise, followed by silence
     noise_frames = 2 * FRAME_SIZE
@@ -117,6 +116,7 @@ def run_interruption_trial(
     stimulus_audio_16k: np.ndarray,
     inject_delay_sec: float,
     vad: SileroVAD,
+    sample_rate: int,
     watermark_ms: float = 160.0,
     prob_threshold: float = 0.80,
     volume: float = 0.05,
@@ -127,7 +127,7 @@ def run_interruption_trial(
 
     # Scale playback volume so tests run quietly
     test_audio = (agent_audio * volume).astype(np.float32)
-    audio_dur_sec = len(test_audio) / PIPER_SAMPLE_RATE
+    audio_dur_sec = len(test_audio) / sample_rate
 
     abort_event = threading.Event()
     samples_written = 0
@@ -140,7 +140,7 @@ def run_interruption_trial(
 
     # Open persistent CoreAudio hardware output stream
     stream = sd.OutputStream(
-        samplerate=PIPER_SAMPLE_RATE,
+        samplerate=sample_rate,
         channels=1,
         dtype="float32",
         blocksize=1024,
@@ -212,7 +212,7 @@ def run_interruption_trial(
     stream.close()
 
     # Calculate metrics
-    played_sec = samples_written / PIPER_SAMPLE_RATE
+    played_sec = samples_written / sample_rate
     discarded_sec = max(0.0, audio_dur_sec - played_sec)
 
     if interrupted and t_speech_onset and t_silence and t_qualified and t_abort_call:
@@ -308,6 +308,7 @@ def main() -> None:
             trial_id=trial_id,
             agent_text=text,
             agent_audio=audio,
+            sample_rate=voice.config.sample_rate,
             stimulus_audio_16k=stim_audio,
             inject_delay_sec=inject_delay,
             vad=vad,

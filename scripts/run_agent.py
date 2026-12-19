@@ -72,6 +72,7 @@ from streaming_pipeline import (
 from streaming_stt import StreamingSTT
 from text_chunker import is_stall_phrase
 from turn_predictor import TurnPredictor
+from audio_dsp import resample_to_16k
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
     sanitize_text_for_tts,
@@ -1979,6 +1980,7 @@ def _create_coordinator_from_args(
     kb_target = active_kb_source if active_kb_source is not None else getattr(args, "kb", None)
     use_last = False if kb_target is not None else bool(getattr(args, "use_last_transcript", False))
     return VoiceAgentCoordinator(
+        piper_model_path=getattr(args, "piper_model", DEFAULT_PIPER_MODEL),
         silence_threshold_ms=args.silence_ms,
         pre_roll_ms=args.pre_roll_ms,
         max_history_turns=args.max_history_turns,
@@ -2316,8 +2318,7 @@ def run_menu_self_tests() -> bool:
     cap_voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
     cap_chunks = list(cap_voice.synthesize("Hello there."))
     cap_pcm = np.concatenate([c.audio_float_array for c in cap_chunks])
-    from scipy.signal import resample_poly
-    cap_16k = resample_poly(cap_pcm, 320, 441).astype(np.float32)
+    cap_16k = resample_to_16k(cap_pcm, cap_voice.config.sample_rate)
     cap_frames = [cap_16k[i : i + FRAME_SIZE] for i in range(0, len(cap_16k) - FRAME_SIZE, FRAME_SIZE)]
     cap_frames.extend([np.zeros(FRAME_SIZE, dtype=np.float32) for _ in range(25)])
     spy_cap = _SpyCaptureBackend(cap_frames)
@@ -2470,7 +2471,6 @@ def run_menu_self_tests() -> bool:
     print("  [Pass 12/13] Negation-safe voice exit & reset command classifier verified.")
 
     # Test 13: Carryover Continuer Filter (late "Yeah." in carryover must not spawn an LLM turn)
-    from scipy.signal import resample_poly as _resample_poly
 
     class _CarryoverSpyBackend(AudioBackend):
         def __init__(self) -> None:
@@ -2518,7 +2518,7 @@ def run_menu_self_tests() -> bool:
 
     _pv = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
     _yeah_raw = np.concatenate([c.audio_float_array for c in _pv.synthesize("Yeah.")])
-    _yeah_16k = _resample_poly(_yeah_raw, 320, 441).astype(np.float32)
+    _yeah_16k = resample_to_16k(_yeah_raw, _pv.config.sample_rate)
     _sil_pre = [np.zeros(FRAME_SIZE, dtype=np.float32) for _ in range(3)]
     _sil_tail = [np.zeros(FRAME_SIZE, dtype=np.float32) for _ in range(28)]
     _yeah_speech = [
@@ -2831,6 +2831,7 @@ def main() -> None:
         default=False,
         help="run automated Stage 23.6 launcher menu & CLI bypass verification tests",
     )
+    parser.add_argument("--piper-model", type=Path, default=DEFAULT_PIPER_MODEL, help="Piper ONNX voice for agent replies")
     args = parser.parse_args()
 
     if args.test_menu:

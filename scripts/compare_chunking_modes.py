@@ -89,7 +89,7 @@ def benchmark_chunker_mode(
     raw_chunks = list(voice.synthesize(first_chunk))
     audio_float = np.concatenate([c.audio_float_array for c in raw_chunks]) if raw_chunks else np.zeros(0, dtype=np.float32)
     tts_synth_ms = (time.perf_counter() - t_synth_start) * 1000.0
-    audio_duration_sec = len(audio_float) / 22050.0
+    audio_duration_sec = len(audio_float) / voice.config.sample_rate
 
     # Total TTFA = time to generate Chunk 1 tokens + TTS synthesis latency
     total_ttfa_ms = llm_tokens_delay_ms + tts_synth_ms

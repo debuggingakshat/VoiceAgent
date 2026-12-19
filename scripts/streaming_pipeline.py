@@ -53,11 +53,11 @@ from detect_speech import (
 from audio_backend import AudioBackend, active_audio_session, get_audio_backend
 from audio_dsp import apply_gain_ramp
 from backchannel_detector import ClassificationResult, BackchannelDetector, get_default_backchannel_detector
+from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_VOICE_MODEL
 from repetition_detector import RepetitionDetector
 from text_chunker import TextChunker, truncate_sentence_to_duration
 
 
-DEFAULT_VOICE_MODEL = Path("models/piper/en_US-lessac-medium.onnx")
 DEFAULT_FALLBACK_RECOVERY_PHRASE = "I'm sorry, I had a brief delay processing that. Could you repeat your question?"
 
 

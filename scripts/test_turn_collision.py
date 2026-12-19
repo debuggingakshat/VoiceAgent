@@ -28,7 +28,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import numpy as np
-from scipy.signal import resample_poly
+from audio_dsp import resample_to_16k
 
 from audio_backend import AudioBackend, get_audio_backend
 from chat_with_ollama import DEFAULT_ENDPOINT, DEFAULT_MODEL, warm_ollama_model
@@ -48,11 +48,11 @@ def synthesize_audio_16k(voice: PiperVoice, text: str) -> np.ndarray:
     """Synthesize text using Piper and resample to 16,000 Hz float32 array."""
     chunks = list(voice.synthesize(text))
     raw = np.concatenate([c.audio_float_array for c in chunks])
-    return resample_poly(raw, 320, 441).astype(np.float32)
+    return resample_to_16k(raw, voice.config.sample_rate)
 
 
-def synthesize_audio_22k(voice: PiperVoice, text: str) -> np.ndarray:
-    """Synthesize text using Piper at native 22,050 Hz float32 array."""
+def synthesize_native_audio(voice: PiperVoice, text: str) -> np.ndarray:
+    """Synthesize float32 samples at the voice’s native rate."""
     chunks = list(voice.synthesize(text))
     return np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32)
 
@@ -230,12 +230,12 @@ def test_2_sub50ms_early_playback_abort() -> bool:
     backend = get_audio_backend()
     print(f"  • Active Audio Backend: {backend.get_name()}")
 
-    # Synthesize 1.5 seconds of test audio at 22,050 Hz
+    # Synthesize at the voice’s native sample rate
     voice = PiperVoice.load(str(DEFAULT_PIPER_MODEL))
-    audio_pcm = synthesize_audio_22k(voice, "Testing rapid hardware abort.")
+    audio_pcm = synthesize_native_audio(voice, "Testing rapid hardware abort.")
 
     backend.start()
-    backend.write_speaker(audio_pcm, source_rate=22050)
+    backend.write_speaker(audio_pcm, source_rate=voice.config.sample_rate)
 
     # Let audio enter the hardware ring buffer for only 25 ms (sub-50ms)
     time.sleep(0.025)
