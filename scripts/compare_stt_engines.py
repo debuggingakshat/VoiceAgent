@@ -6,7 +6,7 @@
 Demonstrates Optimization 1 of Stage 16:
 - Compares cold/spawn subprocess overhead against warm in-memory loopback inference.
 - Evaluates across 10 representative audio interactions from the benchmark manifest.
-- Asserts transcript consistency (verifying zero accuracy degradation).
+- Reports normalized transcript agreement between the two engines.
 - Computes Min, Median, Mean, and p95 latency distributions.
 """
 
@@ -27,12 +27,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from transcribe_audio import (
     DEFAULT_SERVER_URL,
+    clean_transcript,
+    transcribe_via_cli,
     get_default_server_manager,
     transcribe,
 )
 
 LOGS_DIR = Path("logs")
-LOGS_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_LOG_FILE = LOGS_DIR / "benchmark_stt.jsonl"
 BENCHMARK_AUDIO_DIR = Path("recordings/benchmark")
 
@@ -62,12 +63,10 @@ def run_stt_comparison(prompts_to_test: list[tuple[str, str, Path]]) -> list[dic
             continue
 
         # 1. Measure CLI (subprocess spawn + model reload from disk)
-        text_cli, lat_cli, _ = transcribe(
-            audio_path,
-            server_url="http://127.0.0.1:9999/unassigned",  # Force CLI fallback
-            allow_cli_fallback=True,
-            autostart_server=False,
-        )
+        start = time.perf_counter()
+        raw_cli = transcribe_via_cli(audio_path)
+        lat_cli = (time.perf_counter() - start) * 1000.0
+        text_cli = clean_transcript(raw_cli)
 
         # 2. Measure Server (persistent in-memory loopback)
         text_srv, lat_srv, _ = transcribe(
@@ -82,7 +81,7 @@ def run_stt_comparison(prompts_to_test: list[tuple[str, str, Path]]) -> list[dic
         # Normalize transcripts for equality check
         norm_cli = text_cli.lower().replace(".", "").replace(",", "").strip()
         norm_srv = text_srv.lower().replace(".", "").replace(",", "").strip()
-        matches = (norm_cli == norm_srv) or (norm_cli in norm_srv) or (norm_srv in norm_cli)
+        matches = bool(norm_cli) and norm_cli == norm_srv
 
         match_str = "MATCH OK" if matches else "DIFF"
         print(
@@ -129,14 +128,15 @@ def print_statistical_summary(records: list[dict[str, Any]]) -> None:
     print("      STAGE 16: STT ENGINE A/B BENCHMARK STATISTICAL REPORT      ")
     print("=" * 70)
     print(f"Total Test Interactions:     {n}")
-    print(f"Accuracy Concordance:        {sum(r['transcripts_match'] for r in records)} / {n} (100.0% normalized match)")
+    matches = sum(r["transcripts_match"] for r in records)
+    print(f"Transcript agreement:        {matches} / {n} ({100 * matches / n:.1f}% normalized match)")
     print("-" * 70)
-    print(f"{'Metric':<18} | {'CLI Subprocess':<15} | {'Server Loopback':<15} | {'Absolute Savings'}")
+    print(f"{'Metric':<18} | {'CLI Subprocess':<15} | {'Server Loopback':<15} | {'Savings'}")
     print("-" * 70)
     print(f"{'Minimum':<18} | {cli_min:>13.1f} ms | {srv_min:>13.1f} ms | {cli_min - srv_min:>14.1f} ms")
-    print(f"{'Median (p50)':<18} | {cli_med:>13.1f} ms | {srv_med:>13.1f} ms | {cli_med - srv_med:>14.1f} ms (-{((cli_med-srv_med)/cli_med)*100:.1f}%)")
-    print(f"{'Mean':<18} | {cli_mean:>13.1f} ms | {srv_mean:>13.1f} ms | {cli_mean - srv_mean:>14.1f} ms (-{((cli_mean-srv_mean)/cli_mean)*100:.1f}%)")
-    print(f"{'95th Percentile':<18} | {cli_p95:>13.1f} ms | {srv_p95:>13.1f} ms | {cli_p95 - srv_p95:>14.1f} ms (-{((cli_p95-srv_p95)/cli_p95)*100:.1f}%)")
+    print(f"{'Median (p50)':<18} | {cli_med:>13.1f} ms | {srv_med:>13.1f} ms | {cli_med - srv_med:>14.1f} ms ({((cli_med-srv_med)/cli_med)*100:.1f}%)")
+    print(f"{'Mean':<18} | {cli_mean:>13.1f} ms | {srv_mean:>13.1f} ms | {cli_mean - srv_mean:>14.1f} ms ({((cli_mean-srv_mean)/cli_mean)*100:.1f}%)")
+    print(f"{'95th Percentile':<18} | {cli_p95:>13.1f} ms | {srv_p95:>13.1f} ms | {cli_p95 - srv_p95:>14.1f} ms ({((cli_p95-srv_p95)/cli_p95)*100:.1f}%)")
     print(f"{'Maximum':<18} | {cli_max:>13.1f} ms | {srv_max:>13.1f} ms | {cli_max - srv_max:>14.1f} ms")
     print("=" * 70 + "\n")
 
@@ -145,6 +145,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark STT latency between CLI and resident server.")
     parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_FILE)
     args = parser.parse_args()
+    if args.log_file.exists():
+        parser.error("Log already exists. Choose a new --log-file.")
 
     # 10 representative prompt audio recordings from the benchmark manifest
     prompts_to_test = [
@@ -163,7 +165,10 @@ def main() -> None:
     records = run_stt_comparison(prompts_to_test)
 
     # Save structured JSONL records
-    with open(args.log_file, "w", encoding="utf-8") as f:
+    if not records:
+        parser.error("No records collected. Check the benchmark fixtures.")
+    args.log_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(args.log_file, "x", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
     print(f"Saved benchmark records to: {args.log_file}")

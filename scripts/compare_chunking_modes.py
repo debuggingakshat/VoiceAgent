@@ -35,7 +35,6 @@ from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL
 from text_chunker import TextChunker
 
 LOGS_DIR = Path("logs")
-LOGS_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_LOG_FILE = LOGS_DIR / "benchmark_phrase_tts.jsonl"
 
 
@@ -188,9 +187,9 @@ def print_statistical_summary(records: list[dict[str, Any]]) -> None:
     print(f"{'Metric':<18} | {'Sentence TTS TTFA':<18} | {'Phrase TTS TTFA':<16} | {'Time Saved'}")
     print("-" * 76)
     print(f"{'Minimum':<18} | {s_min:>15.1f} ms | {p_min:>13.1f} ms | {s_min - p_min:>14.1f} ms")
-    print(f"{'Median (p50)':<18} | {s_med:>15.1f} ms | {p_med:>13.1f} ms | {s_med - p_med:>14.1f} ms (-{((s_med-p_med)/s_med)*100:.1f}%)")
-    print(f"{'Mean':<18} | {s_mean:>15.1f} ms | {p_mean:>13.1f} ms | {s_mean - p_mean:>14.1f} ms (-{((s_mean-p_mean)/s_mean)*100:.1f}%)")
-    print(f"{'95th Percentile':<18} | {s_p95:>15.1f} ms | {p_p95:>13.1f} ms | {s_p95 - p_p95:>14.1f} ms (-{((s_p95-p_p95)/s_p95)*100:.1f}%)")
+    print(f"{'Median (p50)':<18} | {s_med:>15.1f} ms | {p_med:>13.1f} ms | {s_med - p_med:>14.1f} ms ({((s_med-p_med)/s_med)*100:.1f}%)")
+    print(f"{'Mean':<18} | {s_mean:>15.1f} ms | {p_mean:>13.1f} ms | {s_mean - p_mean:>14.1f} ms ({((s_mean-p_mean)/s_mean)*100:.1f}%)")
+    print(f"{'95th Percentile':<18} | {s_p95:>15.1f} ms | {p_p95:>13.1f} ms | {s_p95 - p_p95:>14.1f} ms ({((s_p95-p_p95)/s_p95)*100:.1f}%)")
     print(f"{'Maximum':<18} | {s_max:>15.1f} ms | {p_max:>13.1f} ms | {s_max - p_max:>14.1f} ms")
     print("=" * 76 + "\n")
 
@@ -200,6 +199,8 @@ def main() -> None:
     parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_FILE)
     parser.add_argument("--piper-model", type=Path, default=DEFAULT_PIPER_MODEL)
     args = parser.parse_args()
+    if args.log_file.exists():
+        parser.error("Log already exists. Choose a new --log-file.")
 
     print(f"Loading Piper voice from {args.piper_model}...")
     voice = load_piper_voice(args.piper_model)
@@ -207,8 +208,10 @@ def main() -> None:
     records = run_phrase_benchmark(voice)
 
     # Save structured JSONL records
+    if not records:
+        parser.error("No records collected. Check the benchmark fixtures.")
     args.log_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.log_file, "w", encoding="utf-8") as f:
+    with open(args.log_file, "x", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
     print(f"Saved benchmark records to: {args.log_file}")

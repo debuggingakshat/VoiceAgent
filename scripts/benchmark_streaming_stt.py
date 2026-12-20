@@ -6,13 +6,14 @@
 Demonstrates Optimization 2 of Stage 16:
 - Compares sequential post-endpointing STT latency against streaming overlapped STT.
 - Evaluates across representative audio interactions from the benchmark manifest.
-- Asserts transcript accuracy concordance (verifying zero degradation).
+- Reports nonempty normalized agreement, independent of recognition accuracy.
 - Generates structured JSON Lines dataset in logs/benchmark_streaming_stt.jsonl.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import math
 from pathlib import Path
@@ -32,7 +33,6 @@ from streaming_stt import StreamingSTT
 from transcribe_audio import DEFAULT_SERVER_URL, transcribe
 
 LOGS_DIR = Path("logs")
-LOGS_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_LOG_FILE = LOGS_DIR / "benchmark_streaming_stt.jsonl"
 BENCHMARK_AUDIO_DIR = Path("recordings/benchmark")
 
@@ -53,6 +53,8 @@ def run_comparison(prompts_to_test: list[tuple[str, str, Path]]) -> list[dict[st
         # Load audio samples
         with wave.open(str(audio_path), "rb") as wf:
             sr = wf.getframerate()
+            if (sr, wf.getnchannels(), wf.getsampwidth()) != (16000, 1, 2):
+                raise ValueError("Expected mono 16 kHz PCM16 benchmark input")
             raw = wf.readframes(wf.getnframes())
         speech_samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
@@ -74,25 +76,26 @@ def run_comparison(prompts_to_test: list[tuple[str, str, Path]]) -> list[dict[st
         # ---------------------------------------------------------
         # 2. STREAMING MODE: Progressive chunks + eager pause trigger
         # ---------------------------------------------------------
-        stt = StreamingSTT(chunk_step_sec=0.5, server_url=DEFAULT_SERVER_URL)
+        with closing(StreamingSTT(chunk_step_sec=0.5, server_url=DEFAULT_SERVER_URL)) as stt:
+            # Stream speech frames (512 samples = 32 ms)
+            for i in range(0, len(speech_samples), 512):
+                chunk = speech_samples[i : i + 512]
+                stt.feed_frame(chunk)
+                time.sleep(len(chunk) / sr)
 
-        # Stream speech frames (512 samples = 32 ms)
-        for i in range(0, len(speech_samples), 512):
-            chunk = speech_samples[i : i + 512]
-            stt.feed_frame(chunk)
-            time.sleep(0.015)  # Pace feed so worker processes chunks
+            # Eager pause trigger when speech ends
+            stt.trigger_pause()
 
-        # Eager pause trigger when speech ends
-        stt.trigger_pause()
+            # Simulate VAD 800 ms silence countdown (25 frames of 32 ms each)
+            for i in range(0, len(silence_samples), 512):
+                time.sleep(0.032)
 
-        # Simulate VAD 800 ms silence countdown (25 frames of 32 ms each)
-        for i in range(0, len(silence_samples), 512):
-            time.sleep(0.032)
+            # VAD endpointing confirmed: call finalize()
+            stream_text, stream_lat_ms = stt.finalize_checked()
+            if stream_text is None:
+                raise RuntimeError(f"Incomplete streaming recognition for {prompt_id}")
+            partials_count = len(stt.partials)
 
-        # VAD endpointing confirmed: call finalize()
-        stream_text, stream_lat_ms = stt.finalize()
-        partials_count = len(stt.partials)
-        stt.close()
 
         delta_ms = batch_lat_ms - stream_lat_ms
         speedup_pct = (delta_ms / batch_lat_ms) * 100.0 if batch_lat_ms > 0 else 0.0
@@ -148,14 +151,15 @@ def print_statistical_summary(records: list[dict[str, Any]]) -> None:
     print("      STAGE 16: STREAMING STT BENCHMARK STATISTICAL REPORT      ")
     print("=" * 72)
     print(f"Total Test Interactions:     {n}")
-    print(f"Accuracy Concordance:        {sum(r['transcripts_match'] for r in records)} / {n} (100.0% normalized match)")
+    matches = sum(r["transcripts_match"] for r in records)
+    print(f"Transcript agreement:        {matches} / {n} ({100 * matches / n:.1f}% normalized match)")
     print("-" * 72)
-    print(f"{'Metric':<18} | {'Batch STT':<14} | {'Streaming STT':<14} | {'Critical Path Savings'}")
+    print(f"{'Metric':<18} | {'Batch STT':<14} | {'Streaming STT':<14} | {'Residual wait saved'}")
     print("-" * 72)
     print(f"{'Minimum':<18} | {b_min:>12.1f} ms | {s_min:>12.2f} ms | {b_min - s_min:>13.1f} ms")
-    print(f"{'Median (p50)':<18} | {b_med:>12.1f} ms | {s_med:>12.2f} ms | {b_med - s_med:>13.1f} ms (-{((b_med-s_med)/b_med)*100:.1f}%)")
-    print(f"{'Mean':<18} | {b_mean:>12.1f} ms | {s_mean:>12.2f} ms | {b_mean - s_mean:>13.1f} ms (-{((b_mean-s_mean)/b_mean)*100:.1f}%)")
-    print(f"{'95th Percentile':<18} | {b_p95:>12.1f} ms | {s_p95:>12.2f} ms | {b_p95 - s_p95:>13.1f} ms (-{((b_p95-s_p95)/b_p95)*100:.1f}%)")
+    print(f"{'Median (p50)':<18} | {b_med:>12.1f} ms | {s_med:>12.2f} ms | {b_med - s_med:>13.1f} ms ({((b_med-s_med)/b_med)*100:.1f}%)")
+    print(f"{'Mean':<18} | {b_mean:>12.1f} ms | {s_mean:>12.2f} ms | {b_mean - s_mean:>13.1f} ms ({((b_mean-s_mean)/b_mean)*100:.1f}%)")
+    print(f"{'95th Percentile':<18} | {b_p95:>12.1f} ms | {s_p95:>12.2f} ms | {b_p95 - s_p95:>13.1f} ms ({((b_p95-s_p95)/b_p95)*100:.1f}%)")
     print(f"{'Maximum':<18} | {b_max:>12.1f} ms | {s_max:>12.2f} ms | {b_max - s_max:>13.1f} ms")
     print("=" * 72 + "\n")
 
@@ -164,6 +168,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark Batch vs Streaming STT latency.")
     parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_FILE)
     args = parser.parse_args()
+    if args.log_file.exists():
+        parser.error("Log already exists. Choose a new --log-file.")
 
     prompts_to_test = [
         ("Prompt-01", "Short Snappy", BENCHMARK_AUDIO_DIR / "prompt_01_01_hello.wav"),
@@ -181,7 +187,10 @@ def main() -> None:
     records = run_comparison(prompts_to_test)
 
     # Save structured JSONL records
-    with open(args.log_file, "w", encoding="utf-8") as f:
+    if not records:
+        parser.error("No records collected. Check the benchmark fixtures.")
+    args.log_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(args.log_file, "x", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
     print(f"Saved streaming benchmark records to: {args.log_file}")
