@@ -33,6 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import numpy as np
 from piper import PiperVoice
 from piper_adapters import DirectPiper, HTTPPiper, PhraseSynthesizer
+from piper_subprocess import SubprocessPiper
 from piper_http_client import PiperClient, PiperHTTPError
 import sounddevice as sd
 
@@ -283,7 +284,10 @@ class StreamingPipeline:
                 metrics["t_tts_request_start"] = t_synth_start
 
             try:
-                audio_float = self.synthesizer.render(sentence)
+                if isinstance(self.synthesizer, SubprocessPiper):
+                    audio_float = self.synthesizer.render_interruptible(sentence, self.cancel_event)
+                else:
+                    audio_float = self.synthesizer.render(sentence)
                 if (audio_float.ndim != 1 or audio_float.dtype != np.float32
                         or not audio_float.size or not np.isfinite(audio_float).all()):
                     raise ValueError("Expected finite, non-empty mono float32 audio")
@@ -304,11 +308,16 @@ class StreamingPipeline:
                 metrics["t_tts_first_chunk"] = t_first_sent_synth
                 metrics["ttfa_ms"] = (t_synth_end - metrics["t_tts_request_start"]) * 1000.0
             while not self.cancel_event.is_set():
-                try:
-                    self.audio_queue.put((sentence, audio_float, synth_dur_ms, t_synth_end), timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
+                # Serialize publication with cancel(). Never block while holding the lock.
+                with self._speaker_lock:
+                    if self.cancel_event.is_set():
+                        break
+                    try:
+                        self.audio_queue.put_nowait((sentence, audio_float, synth_dur_ms, t_synth_end))
+                        break
+                    except queue.Full:
+                        pass
+                self.cancel_event.wait(0.005)
         metrics["t_tts_synth_end"] = time.perf_counter()
 
     def execute_turn(
