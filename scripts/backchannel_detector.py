@@ -173,9 +173,10 @@ class BackchannelDetector:
     @staticmethod
     def normalize_text(text: str) -> str:
         """Strip punctuation, normalize whitespace, and convert to lower case."""
-        # Replace non-word/non-hyphen characters with space
+        # Preserve contractions as one token so "don't" matches "dont".
+        text = re.sub(r"(?<=\w)['’](?=\w)", "", text)
         cleaned = re.sub(r"[^\w\s-]", " ", text.lower())
-        # Collapse multiple spaces and hyphens
+        # Keep hyphenated acknowledgements such as uh-huh intact.
         return re.sub(r"\s+", " ", cleaned).strip()
 
     def classify_text(self, text: str, latency_ms: float = 0.0) -> ClassificationResult:

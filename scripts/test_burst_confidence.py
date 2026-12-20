@@ -23,6 +23,15 @@ class BurstConfidenceTests(unittest.TestCase):
         self.assertEqual(server.call_args.kwargs["extra_fields"]["no_language_probabilities"], "true")
         return result
 
+    def test_contracted_stop_commands(self):
+        for text in ("Don't.", "DON’T", "Yeah, don’t!", "dont"):
+            result = self.classify(text, [0.0002])
+            self.assertEqual(result.intent, "abort_command")
+            self.assertEqual(result.transcript, text)
+        detector = BackchannelDetector()
+        self.assertTrue(detector.classify_text("That's right").is_backchannel)
+        self.assertNotEqual(detector.classify_text("donation").intent, "abort_command")
+
     def test_weak_single_token_is_neither_agreement_nor_interruption(self):
         for text in ("foreign", "random"):
             result = self.classify(text, [0.0002], 3072)
