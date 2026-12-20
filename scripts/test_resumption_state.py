@@ -45,6 +45,7 @@ class ResumptionStateTests(unittest.TestCase):
         pipeline = pipeline_cls.return_value
         engine = a.resumption_engine
         saved = engine.capture_interruption(1, "We will review the schedule.", "We will review")
+        a._append_history_turn("What will we review?", "We will review")
         text = engine.build_resumption_text()
         pipeline.execute_text_turn.side_effect = [
             {}, RuntimeError("playback unavailable"),
@@ -59,12 +60,18 @@ class ResumptionStateTests(unittest.TestCase):
         a.carryover_audio_frames = [np.zeros(512)]
         turn("Yeah, but hold on.")
         self.assertIs(engine.active_envelope, saved)
+        self.assertEqual(len(a.history), 2)
         turn("Continue.")
+        self.assertEqual(a.history[-1]["content"], "We will review")
         self.assertIs(engine.active_envelope, saved)
         turn("Go on.")
         self.assertIsNone(engine.active_envelope)
         self.assertEqual(pipeline.execute_text_turn.call_args.kwargs["text"], text)
         pipeline.execute_turn.assert_not_called()
+        self.assertEqual(a.history, [
+            {"role": "user", "content": "What will we review?"},
+            {"role": "assistant", "content": "We will review the schedule."},
+        ])
         engine.capture_interruption(5, "Back to the meeting.", "Back")
         pipeline.execute_turn.side_effect = RuntimeError("offline")
         turn("What is the weather?")

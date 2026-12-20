@@ -1143,7 +1143,7 @@ class VoiceAgentCoordinator:
                     active_session_backend.clear_capture()
             collector.set_transcripts(transcript, ack_text)
             collector.finish(include_transcripts=False)
-            self._append_history_turn(effective_transcript, ack_text)
+            # Playback controls should not evict substantive conversation turns.
             print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
             return True
 
@@ -1163,8 +1163,8 @@ class VoiceAgentCoordinator:
         llm_meta: dict[str, Any] = {}
         rag_meta: dict[str, Any] | None = None
 
+        envelope = self.resumption_engine.active_envelope
         if is_resumption:
-            envelope = self.resumption_engine.active_envelope
             assert envelope is not None
             resumption_text = self.resumption_engine.build_resumption_text()
             assert resumption_text is not None
@@ -1364,9 +1364,14 @@ class VoiceAgentCoordinator:
             if stream_metrics.get("backchannel_detected") and not stream_metrics.get("interrupted"):
                 bc_tx = stream_metrics.get("backchannel_transcript", "continuer")
                 duck_ms = stream_metrics.get("ducking_duration_ms", 0.0)
+                recovery = (
+                    f"Requested volume restoration {duck_ms:.0f} ms after ducking began."
+                    if stream_metrics.get("t_restore_requested") is not None
+                    else "No volume restoration requested."
+                )
                 print(
                     f"\n\033[1;96m💬 [BACKCHANNEL CONTINUER DETECTED] User vocalized: \"{bc_tx}\"\033[0m\n"
-                    f"\033[2m[Floor Yielding] Requested volume restoration {duck_ms:.0f} ms after ducking began.\033[0m\n"
+                    f"\033[2m[Floor Yielding] {recovery}\033[0m\n"
                 )
 
             if stream_metrics.get("loop_detected"):
@@ -1561,7 +1566,15 @@ class VoiceAgentCoordinator:
 
         # Update bounded conversational history using sanitized assistant text (never leak `[interrupted]` tags)
         history_assistant_text = strip_interruption_markers(recorded_reply)
-        if transcript and history_assistant_text:
+        if (is_resumption and envelope is not None and envelope.spoken_reply
+                and self.history and self.history[-1].get("role") == "assistant"
+                and self.history[-1].get("content") == strip_interruption_markers(envelope.spoken_reply)
+                and self.resumption_engine.active_envelope is None
+                and history_assistant_text):
+            # A completed continuation belongs to the original question. Keep
+            # the spoken overlap and resumption preamble out of model history.
+            self.history[-1]["content"] = strip_interruption_markers(envelope.full_assistant_reply)
+        elif transcript and history_assistant_text:
             history_user_text = (
                 str(disfluency_meta.get("normalized_text", transcript))
                 if (disfluency_meta and disfluency_meta.get("is_disfluent"))
