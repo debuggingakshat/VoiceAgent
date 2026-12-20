@@ -104,29 +104,49 @@ Use [`--kb`](docs/usage.md) to choose a different source. See [how transcript re
 
 ## Performance benchmarks
 
-On an Apple M3, streaming reached the first output signal earlier in **19 of 20** warm paired replays. Each pair used the same recorded input and a fixed 1,216 ms silence threshold. The sequential path waited for a complete response before playback. The streaming path overlapped generation and synthesis.
+Phrase streaming produced the first output signal earlier in **19 of 20** paired replays on an Apple M3. The median time saved per prompt was **316.6 ms**.
 
-| Estimated response onset | Median | p95 |
-|---|---:|---:|
-| Sequential | 2,119 ms | 2,443 ms |
-| Phrase streaming | 1,765 ms | 1,875 ms |
+### Response latency
 
-In this recorded run the median saving **within a pair** was 316.6 ms. Individual runs vary with model load, caching and generated reply length. Timing starts at the last active input window and ends at the first signal in a muted output callback. Speaker latency is excluded. Live mode uses adaptive endpointing and rolling recognition, so these numbers describe the replay configuration only.
+The sequential pipeline sends Qwen’s complete reply to Piper. Phrase streaming sends a shorter first request, so Piper can start speaking while Qwen generates the rest.
 
-The [initial 800 ms run](benchmark/results/task1_cori_800.jsonl) yielded 17 usable pairs. Two endpoints cut speech short and one transcript was rejected. Both runs and their exclusions are in the [methodology and results](benchmark/results/SUMMARY.md).
+| Metric | Sequential | Phrase streaming | Reduction |
+|---|---:|---:|---:|
+| Response onset · median | 2,119 ms | 1,765 ms | **16.7%** |
+| Response onset · p95 | 2,443 ms | 1,875 ms | **23.3%** |
+| Transcription end to synthesis request · median | 528.42 ms | 253.68 ms | **52.0%** |
+| Synthesis request to first audio chunk · median | 109.19 ms | 48.20 ms | **55.9%** |
 
-In a [separate interruption test](benchmark/results/task2_cori_callback.jsonl), all ten scripted interruptions triggered an abort and both noise bursts were ignored. Median time from the first qualifying speech decision to the abort call returning was **266 ms**. Physical silence can occur later.
+In each [warm replay pair](benchmark/results/task1_cori_1216.jsonl), both pipelines used the same recording and a fixed 1,216 ms silence threshold. Response onset measures time from the estimated end of speech to the first signal in a muted audio callback. It excludes speaker delay. Live conversations use adaptive timing and rolling speech recognition.
+
+### Interruption handling
+
+| Measure | Result |
+|---|---:|
+| Scripted interruptions that triggered an abort | **10/10** |
+| Noise bursts ignored | **2/2** |
+| Interruption handling · median | **266 ms** |
+| Interruption handling · p95 (slowest of 10) | 275 ms |
+
+The [isolated playback test](benchmark/results/task2_cori_callback.jsonl) injected two speech clips at different points during playback and repeated one noise burst at two offsets. Timing runs from the first qualifying speech detection until the playback abort call returns. Audible silence can follow later. The [live agent](docs/architecture.md#4-acknowledgements-and-interruptions) also classifies acknowledgements before deciding whether to stop.
+
+### Speech recognition and file transcription
+
+- **Whisper transcription.** In a [separate 10-clip comparison](benchmark/results/ablation_stt_cli_vs_server.jsonl), a warm local Whisper server reduced median transcription time by **59.5%** (507.51 ms to 205.42 ms) versus launching the CLI for each clip.
+- **Long recordings.** The [file transcription pipeline](docs/usage.md#file-transcription) processed a **30-minute synthetic WAV** end to end. Longer files may need more time, memory and temporary storage.
 
 ### Verify the published numbers
 
-From the project root, Python 3.13 can summarize the checked-in records without models or audio hardware.
+Run these commands with Python 3.13 to recompute the response latency percentiles from the saved records without models or audio hardware.
 
 ```bash
 python3 scripts/report_pairs.py benchmark/results/task1_cori_1216.jsonl
 python3 scripts/report_pairs.py benchmark/results/task1_cori_800.jsonl
 ```
 
-For a new run, follow the [replay instructions](docs/testing.md). New fixtures use Cori by default. The original input voice was unrecorded, so new audio will differ.
+The [initial 800 ms run](benchmark/results/task1_cori_800.jsonl) yielded 17 usable pairs. The detector ended two turns early and one transcript was rejected. See [methodology and exclusions](benchmark/results/SUMMARY.md) for details.
+
+For a new run, follow the [replay instructions](docs/testing.md). New fixtures use Cori by default. The original fixture metadata did not identify the input voice, so new audio may differ.
 
 ## Privacy and operational limits
 
