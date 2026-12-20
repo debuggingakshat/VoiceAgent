@@ -146,7 +146,11 @@ uv run python scripts/benchmark_turn_prediction.py
 uv run python scripts/benchmark_interruption.py --volume 0
 ```
 
-A paired run reserves a new log for each attempt. Use a different filename on subsequent runs. Check the complete pair count and exclusions before comparing timings. The interruption test uses synthetic input and a muted output stream at `--volume 0`. Other tests may produce sound.
+The paired runner and the five component and interruption commands above refuse to overwrite a log. Use a new `--log` for paired runs or a new `--log-file` for each component and interruption rerun. The older `run_benchmark.py` appends telemetry, so choose a fresh `--log` for each session. Its comparison requires a single session per file with matching ordered turn IDs, prompts and settings. Check the reported early cutoffs before interpreting the historical totals.
+
+On private paired logs the report lists prompt IDs with differing transcripts or replies without printing the text. These pairs stay in the timing sample. A difference can affect later turns that share history. Sanitized logs cannot establish text parity. Do not concatenate independent runs, even if they have the same settings.
+
+Check the complete pair count and exclusions before comparing timings. The interruption test uses synthetic input and a muted output stream at `--volume 0`. Other tests may produce sound.
 
 ### Review a paired export
 

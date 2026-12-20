@@ -81,7 +81,7 @@ On an Apple M3, streaming reached the first output signal earlier in **19 of 20*
 | Sequential | 2,119 ms | 2,443 ms |
 | Phrase streaming | 1,765 ms | 1,875 ms |
 
-The median saving **within a pair** was 316.6 ms. Timing starts at the last active input window and ends at the first signal in a muted output callback. Speaker latency is excluded. Live mode uses adaptive endpointing and rolling recognition, so these numbers describe the replay configuration only.
+In this recorded run the median saving **within a pair** was 316.6 ms. Individual runs vary with model load, caching and generated reply length. Timing starts at the last active input window and ends at the first signal in a muted output callback. Speaker latency is excluded. Live mode uses adaptive endpointing and rolling recognition, so these numbers describe the replay configuration only.
 
 The [initial 800 ms run](benchmark/results/task1_cori_800.jsonl) yielded 17 usable pairs. Two endpoints cut speech short and one transcript was rejected. Both runs and their exclusions are in the [methodology and results](benchmark/results/SUMMARY.md).
 

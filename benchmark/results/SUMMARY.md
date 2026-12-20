@@ -67,6 +67,8 @@ Dataset: `20` scripted prompts (`benchmark/prompts.json`) spanning Short Snappy,
 | **Streaming Pipelined** | `1,497.8 ms` (`1.50 s`) | `1,268.8 ms` (`1.27 s`) | `1,723.5 ms` (`1.72 s`) | `1,681.5 ms` (`1.68 s`) | `1,863.2 ms` (`1.86 s`) |
 | **Delta ($\Delta$)** | **`-3,104.8 ms` (`-67.5%`)** | **`-232.5 ms` (`-15.5%`)** | **`-37.6 ms` (`-2.1%`)** | **`-85.1 ms` (`-4.8%`)** | **`-350.0 ms` (`-15.8%`)** |
 
+Both historical logs flag turns 12 and 13 as truncated. The table retains them to reproduce the original report. Excluding those two from turns 2–20 leaves 17 pairs with medians of 1,813.01 ms sequential and 1,763.55 ms streaming. Neither p95 changes. The legacy sequential estimate adds endpoint delay, recognition, full generation and first-chunk synthesis. It cannot be compared directly with the Cori callback measurement. These files lack input hashes.
+
 **Warm Component Medians (800 ms Static Cutoff):**
 - Endpointing silence delay: `800.0 ms` vs `800.0 ms` (`+0.0 ms`)
 - Whisper STT (`base.en`): `289.0 ms` vs `252.7 ms`
@@ -78,12 +80,14 @@ Streaming can overlap generation and synthesis on longer replies. With 19 subseq
 
 ### 3.2 Historical component experiments
 
-Streaming STT measures residual wait after endpointing. Whisper already processed audio while the user was speaking. The phrase experiment adds modeled token arrival time to measured first-chunk synthesis. Neither metric is directly comparable to the paired Cori request timings. Keeping the full silence wait does not establish that all speech was captured.
+The two archived STT logs record 10 affirmative match flags each. The original checks could accept substrings or empty text. The sanitized records omit the transcripts, so exact agreement cannot be reconstructed. The current scripts require nonempty normalized equality and report the observed percentage. Agreement between two outputs cannot establish correctness against the spoken words.
 
-| Optimization Module | Sanitized Log | Sample Size | Baseline Metric | Optimized Metric | Measured Gain | Accuracy / Safety |
+Streaming STT measures residual wait after endpointing. Whisper already processed audio while the user was speaking. The phrase experiment adds modeled token arrival time to measured first-chunk synthesis. Neither metric is directly comparable to the paired Cori request timings. Keeping the full silence wait does not establish that all speech was captured. The older streaming test fed 32 ms speech frames every 15 ms. Current runs pace them by sample count. The turn-prediction experiment still accelerates speech and counts simulated silence frames. It now ignores leading silence and resets its decision when speech resumes.
+
+| Optimization Module | Sanitized Log | Sample Size | Baseline Metric | Optimized Metric | Measured Gain | Recorded observations |
 |---|---|---:|---|---|---|---:|
-| **1. Persistent `whisper-server`** | [`ablation_stt_cli_vs_server.jsonl`](ablation_stt_cli_vs_server.jsonl) | `10` | `507.51 ms` $p50$ (`979.22 ms` $p95$) | `205.42 ms` $p50$ (`434.27 ms` $p95$) | **`-302.1 ms` ($-59.5\%$ $p50$)** | `10 / 10` (`100%`) match |
-| **2. Overlapped `StreamingSTT`** | [`ablation_streaming_stt.jsonl`](ablation_streaming_stt.jsonl) | `10` | `146.36 ms` $p50$ (`357.97 ms` $p95$) | `0.01 ms` $p50$ (`0.02 ms` $p95$) | **`-146.3 ms` (over 99.9% less residual wait)** | `10 / 10` (`100%`) match |
+| **1. Persistent `whisper-server`** | [`ablation_stt_cli_vs_server.jsonl`](ablation_stt_cli_vs_server.jsonl) | `10` | `507.51 ms` $p50$ (`979.22 ms` $p95$) | `205.42 ms` $p50$ (`434.27 ms` $p95$) | **`-302.1 ms` ($-59.5\%$ $p50$)** | 10/10 historical flags |
+| **2. Overlapped `StreamingSTT`** | [`ablation_streaming_stt.jsonl`](ablation_streaming_stt.jsonl) | `10` | `146.36 ms` $p50$ (`357.97 ms` $p95$) | `0.01 ms` $p50$ (`0.02 ms` $p95$) | **`-146.3 ms` (over 99.9% less residual wait)** | 10/10 historical flags |
 | **3. Phrase-Level TTS Chunk 1** | [`ablation_phrase_tts.jsonl`](ablation_phrase_tts.jsonl) | `10` | `877.35 ms` $p50$ (`1,585.12 ms` $p95$) | `353.25 ms` $p50$ (`401.97 ms` $p95$) | **`-524.1 ms` ($-59.7\%$ TTFA)** | `3.2` vs `10.8` words chunk 1 |
 | **4. Dynamic `TurnPredictor`** | [`ablation_turn_prediction.jsonl`](ablation_turn_prediction.jsonl) | `20` | `800.0 ms` $p50$ (`800.0 ms` mean) | `288.0 ms` $p50$ (`430.4 ms` mean) | **`-512.0 ms` ($-64.0\%$ $p50$)** | `15/20` fast; `5/20` retained full wait |
 
