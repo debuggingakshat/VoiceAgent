@@ -44,7 +44,7 @@ Streaming won 19/20 pairs. The one-word greeting was 1.8 ms slower. Median withi
 
 ## 2. Historical Lessac report
 
-Compare the sanitized Task 1 baseline and streaming-optimized datasets directly without needing microphone hardware or re-synthesizing audio:
+VoiceAgent now uses Cori Medium. You can compare the saved results below without installing Lessac or generating audio.
 
 ```bash
 uv run python scripts/compare_benchmarks.py \
@@ -53,6 +53,12 @@ uv run python scripts/compare_benchmarks.py \
 ```
 
 For new Cori measurements follow the [paired replay instructions](../../docs/testing.md#compare-saved-runs-and-generate-a-fresh-replay). New fixtures use the current voice and cannot recreate the historical inputs exactly. The older comparison uses a reconstructed sequential estimate, detailed in section 5.
+
+### Historical voice and licensing
+
+These historical runs used `en_US-lessac-medium` from `piper-voices` v1.0.0. The [voice-specific model card](https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/en/en_US/lessac/medium/MODEL_CARD) links to the [Blizzard 2013 agreement](https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html). Section 1.1 limits use of the original recordings and associated materials to research and excludes commercial use.
+
+The collection’s MIT label and the dataset agreement leave the terms for redistributing this trained model or publishing synthesized audio unclear. Verify permissions for your intended use before sharing either. VoiceAgent’s GPL grant covers its own code.
 
 ## 3. Historical Lessac Task 1 Summary — Turn-Taking Latency (20-Turn Frozen Audio Suite)
 
