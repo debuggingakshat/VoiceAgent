@@ -38,6 +38,18 @@ if(NOT (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"))
     list(FILTER WEBRTC_AEC3_SRC EXCLUDE REGEX ".*_neon\\.cc$")
 endif()
 
+# WebRTC compiles specialized kernels separately. Keep the rest of the
+# library usable on machines without AVX2 and FMA.
+foreach(source IN LISTS WEBRTC_AEC3_SRC)
+    if(source MATCHES "_avx2[.]cc$")
+        if(MSVC)
+            set_source_files_properties("${source}" PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        else()
+            set_source_files_properties("${source}" PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+        endif()
+    endif()
+endforeach()
+
 add_library(webrtc_aec3_core OBJECT ${WEBRTC_AEC3_SRC})
 
 target_include_directories(webrtc_aec3_core PRIVATE
@@ -68,7 +80,7 @@ elseif(WIN32)
 endif()
 
 if(MSVC)
-    target_compile_options(webrtc_aec3_core PRIVATE /W1 /O2)
+    target_compile_options(webrtc_aec3_core PRIVATE /W1)
 else()
     target_compile_options(webrtc_aec3_core PRIVATE -O3 -Wno-deprecated -fexceptions)
 endif()
@@ -112,11 +124,13 @@ elseif(UNIX AND NOT APPLE)
     target_compile_definitions(webrtc_aec3 PRIVATE WEBRTC_LINUX WEBRTC_POSIX)
     target_link_libraries(webrtc_aec3 PRIVATE dl pthread m)
 elseif(WIN32)
+    set_target_properties(webrtc_aec3 PROPERTIES PREFIX "")
+    target_link_libraries(webrtc_aec3 PRIVATE winmm)  # timeGetTime in rtc_base
     target_compile_definitions(webrtc_aec3 PRIVATE WEBRTC_WIN _USE_MATH_DEFINES NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
 if(MSVC)
-    target_compile_options(webrtc_aec3 PRIVATE /W2 /O2)
+    target_compile_options(webrtc_aec3 PRIVATE /W2)
 else()
     target_compile_options(webrtc_aec3 PRIVATE -O3 -Wall -Wno-unused-function -Wno-deprecated-declarations -fvisibility=hidden)
 endif()

@@ -41,6 +41,10 @@ dist/
 
 # Compiled binaries and native libraries
 *.dylib
+/src/audio/*.dll
+/src/audio/*.pdb
+/src/audio/*.exp
+/src/audio/*.lib
 *.so
 *.o
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from unittest.mock import patch
 import sys
 import time
 
@@ -25,6 +26,7 @@ import numpy as np
 from piper.voice import PiperVoice
 
 from audio_backend import WebRTCAEC3Backend, _resample_float32_linear, get_audio_backend
+from webrtc_aec3 import WebRTCAEC3
 from detect_speech import DEFAULT_VAD_MODEL, FRAME_SIZE, SileroVAD
 from streaming_pipeline import StreamingPipeline
 from piper_loader import load_piper_voice
@@ -163,7 +165,13 @@ def test_3_ring_buffer_fade_and_hal_contract(voice: PiperVoice) -> bool:
     print("\n--- Test 3: Ring Buffer Fade-Out, Resampling & HAL Contract Parity ---")
 
     # 1. Verify HAL routing with force_webrtc=True
-    routed = get_audio_backend(force_webrtc=True)
+    # Exercise the factory with a real AEC instance but no hardware device.
+    def offline_bridge(**options) -> WebRTCAEC3:
+        options["offline"] = True
+        return WebRTCAEC3(**options)
+
+    with patch("audio_backend.WebRTCAEC3", side_effect=offline_bridge):
+        routed = get_audio_backend(force_webrtc=True)
     assert isinstance(routed, WebRTCAEC3Backend), f"Expected WebRTCAEC3Backend, got {type(routed)}"
     assert "WebRTC APM" in routed.get_name()
     routed.close()
@@ -223,6 +231,10 @@ def test_4_live_speaker_room(voice: PiperVoice, vad: SileroVAD) -> bool:
     backend = get_audio_backend(force_webrtc=True)
     print(f"  • Active Live Backend: {backend.get_name()}")
 
+    if not isinstance(backend, WebRTCAEC3Backend):
+        backend.close()
+        raise RuntimeError("WebRTC failed to initialize. Cannot validate AEC with fallback audio.")
+
     captured: list[np.ndarray] = []
     probs: list[float] = []
     vad.reset()
@@ -232,18 +244,20 @@ def test_4_live_speaker_room(voice: PiperVoice, vad: SileroVAD) -> bool:
         while offset < len(audio_16k) or backend.playback_queued() > 0:
             if offset < len(audio_16k) and backend.playback_queued() < 4096:
                 blk = audio_16k[offset : offset + chunk_size]
-                backend.write_speaker(blk, source_rate=16000)
+                if backend.write_speaker(blk, source_rate=16000) != len(blk):
+                    raise RuntimeError("Incomplete WebRTC speaker write during live test.")
                 offset += len(blk)
             mic_frame = backend.read_mic(FRAME_SIZE, blocking=True)
             captured.append(mic_frame)
             probs.append(vad.step(mic_frame))
 
-        if isinstance(backend, WebRTCAEC3Backend):
-            erl, erle, dly = backend.get_metrics()
-            print(f"  • Live AEC3 APM telemetry: ERL={erl:.1f} dB | ERLE={erle:.1f} dB | Delay={dly} ms")
+        erl, erle, dly = backend.get_metrics()
+        print(f"  • Live AEC3 APM telemetry: ERL={erl:.1f} dB | ERLE={erle:.1f} dB | Delay={dly} ms")
 
     all_mic = np.concatenate(captured) if captured else np.zeros(0, dtype=np.float32)
     rms = float(np.sqrt(np.mean(all_mic**2))) if len(all_mic) > 0 else 0.0
+    if not np.isfinite(rms) or rms == 0:
+        raise RuntimeError("No usable microphone signal. Check the input device and permissions.")
     max_p = max(probs) if probs else 0.0
     print(f"  • Live mic frames={len(probs)}, RMS={rms:.6f}, peak VAD prob={max_p:.4f}")
     return True

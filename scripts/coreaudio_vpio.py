@@ -33,6 +33,8 @@ C_SOURCE_PATH = Path(__file__).resolve().parent.parent / "src" / "audio" / "core
 
 def ensure_dylib_built() -> Path:
     """Ensure the native dylib is built from C source using Apple clang."""
+    if sys.platform != "darwin":
+        raise OSError("CoreAudioVPIO is only supported on macOS (Darwin).")
     needs_rebuild = not DYLIB_PATH.exists()
     if not needs_rebuild and C_SOURCE_PATH.exists() and DYLIB_PATH.exists():
         if C_SOURCE_PATH.stat().st_mtime > DYLIB_PATH.stat().st_mtime:
@@ -68,8 +70,6 @@ class CoreAudioVPIO:
         self._is_open = False
         if sample_rate <= 0:
             raise ValueError("Expected a positive sample rate")
-        if sys.platform != "darwin":
-            raise OSError("CoreAudioVPIO is only supported on macOS (Darwin).")
 
         self.sample_rate = sample_rate
         dylib_file = ensure_dylib_built()

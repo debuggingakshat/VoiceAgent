@@ -275,6 +275,15 @@ void ma_duplex_callback(
     }
 }
 
+// Device periods count frames at the negotiated hardware rate, even when
+// miniaudio resamples to the 16 kHz callback format.
+constexpr int period_ms(ma_uint32 frames, ma_uint32 device_rate, int callback_rate) {
+    return static_cast<int>(frames * 1000ULL / (device_rate ? device_rate : callback_rate));
+}
+static_assert(period_ms(480, 48000, 16000) == 10);
+static_assert(period_ms(441, 44100, 16000) == 10);
+static_assert(period_ms(160, 0, 16000) == 10);
+
 Aec3Context* create_common(int sample_rate, int enable_hpf, int initial_delay_ms, bool offline_only) {
     int rate = sample_rate > 0 ? sample_rate : kDefaultSampleRate;
     if (rate != 16000 && rate != 32000 && rate != 48000) {
@@ -334,12 +343,10 @@ Aec3Context* create_common(int sample_rate, int enable_hpf, int initial_delay_ms
 
         // Estimate nominal audio buffer delay from miniaudio negotiated period sizes
         if (initial_delay_ms <= 0) {
-            int cap_ms = static_cast<int>(
-                (ctx->device.capture.internalPeriodSizeInFrames * 1000U) / static_cast<ma_uint32>(rate)
-            );
-            int pb_ms = static_cast<int>(
-                (ctx->device.playback.internalPeriodSizeInFrames * 1000U) / static_cast<ma_uint32>(rate)
-            );
+            const auto& capture = ctx->device.capture;
+            const auto& playback = ctx->device.playback;
+            const int cap_ms = period_ms(capture.internalPeriodSizeInFrames, capture.internalSampleRate, rate);
+            const int pb_ms = period_ms(playback.internalPeriodSizeInFrames, playback.internalSampleRate, rate);
             int est_delay = std::max(10, cap_ms + pb_ms);
             ctx->echo_control->SetAudioBufferDelay(est_delay);
         }
