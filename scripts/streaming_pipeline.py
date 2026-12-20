@@ -53,7 +53,7 @@ from detect_speech import (
 from audio_backend import AudioBackend, active_audio_session, get_audio_backend
 from audio_dsp import apply_gain_ramp
 from backchannel_detector import ClassificationResult, BackchannelDetector, get_default_backchannel_detector
-from piper_loader import PiperModelError, load_piper_voice
+from piper_loader import PiperModelError, load_piper_voice, speech_text
 from synthesize_speech import DEFAULT_MODEL_PATH as DEFAULT_VOICE_MODEL
 from repetition_detector import RepetitionDetector
 from text_chunker import TextChunker, truncate_sentence_to_duration
@@ -267,7 +267,7 @@ class StreamingPipeline:
             if metrics.get("t_tts_request_start") is None:
                 metrics["t_tts_request_start"] = t_synth_start
 
-            chunks = list(self.voice.synthesize(sentence))
+            chunks = list(self.voice.synthesize(speech_text(self.voice, sentence)))
             t_synth_end = time.perf_counter()
             synth_dur_ms = (t_synth_end - t_synth_start) * 1000.0
 
@@ -281,13 +281,17 @@ class StreamingPipeline:
                     metrics["t_tts_first_chunk"] = t_first_sent_synth
                     metrics["ttfa_ms"] = (t_synth_end - metrics["t_tts_request_start"]) * 1000.0
 
-                if not self.cancel_event.is_set():
-                    while not self.cancel_event.is_set():
+                # Publish under the same lock as cancel, without waiting for space inside it.
+                while not self.cancel_event.is_set():
+                    with self._speaker_lock:
+                        if self.cancel_event.is_set():
+                            break
                         try:
-                            self.audio_queue.put((sentence, audio_float, synth_dur_ms, t_synth_end), timeout=0.1)
+                            self.audio_queue.put_nowait((sentence, audio_float, synth_dur_ms, t_synth_end))
                             break
                         except queue.Full:
-                            continue
+                            pass
+                    self.cancel_event.wait(0.005)
 
         metrics["t_tts_synth_end"] = time.perf_counter()
 

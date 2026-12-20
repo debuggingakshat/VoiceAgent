@@ -72,7 +72,7 @@ from streaming_stt import StreamingSTT
 from text_chunker import is_stall_phrase
 from turn_predictor import TurnPredictor
 from audio_dsp import resample_to_16k
-from piper_loader import PiperModelError, load_piper_voice
+from piper_loader import PiperModelError, load_piper_voice, speech_text
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
     sanitize_text_for_tts,
@@ -775,7 +775,7 @@ class VoiceAgentCoordinator:
         print(f"\n\033[1;93m🛡️  [Confirmation Required] {prompt_text}\033[0m", flush=True)
 
         try:
-            chunks = list(self.piper_voice.synthesize(prompt_text))
+            chunks = list(self.piper_voice.synthesize(speech_text(self.piper_voice, prompt_text)))
             if not chunks or not self._play_pcm_clip(
                 np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32),
                 self.piper_voice.config.sample_rate,

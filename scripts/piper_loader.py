@@ -93,4 +93,14 @@ def load_piper_voice(model_path: Path | str) -> PiperVoice:
         expected.add("sid")
     if names != expected:
         raise PiperModelError(f"Incompatible Piper inputs for {model} and {config} (check speaker count). {hint}")
+    if weights_hash == CORI_MODEL:
+        setattr(voice, "_voiceagent_cori", True)
     return voice
+
+
+def speech_text(voice: PiperVoice, text: str) -> str:
+    """Avoid unstable duration for standalone Yes. only with verified Cori."""
+    stripped = text.strip()
+    if getattr(voice, "_voiceagent_cori", False) is True and stripped.lower() == "yes.":
+        return stripped[:-1]
+    return text
