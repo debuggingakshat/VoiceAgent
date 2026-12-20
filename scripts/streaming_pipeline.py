@@ -649,9 +649,11 @@ class StreamingPipeline:
                         last_start = 0
 
                         def _spawn_classifier(
-                            frames: list[np.ndarray], onset: float, *, is_peek: bool
+                            frames: list[np.ndarray], onset: float | None, *, is_peek: bool
                         ) -> None:
                             nonlocal pending_decisions, preview, previous_empty, latest_end, last_start
+                            if onset is None:
+                                raise RuntimeError("Missing speech onset for classification")
                             # Snapshot the samples now. The burst list can grow until
                             # silence, so a late winning preview retains its full audio.
                             frame_count = len(frames)

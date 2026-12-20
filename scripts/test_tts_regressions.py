@@ -32,7 +32,9 @@ class TTSRegressionTests(unittest.TestCase):
             p.sentence_queue.put(None)
             p._tts_worker({})
             self.voice.synthesize.assert_called_with(expected)
-            self.assertEqual(p.audio_queue.get_nowait()[0], source)
+            entry = p.audio_queue.get_nowait()
+            assert entry is not None
+            self.assertEqual(entry[0], source)
             self.assertIsNone(p.audio_queue.get_nowait())
 
     def test_full_queue_cannot_publish_after_cancel(self):

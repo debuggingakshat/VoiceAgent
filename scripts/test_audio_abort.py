@@ -4,9 +4,9 @@
 """Micro-benchmark and verification tool for PortAudio stream abort and full-duplex operation.
 
 Tests:
-1. Raw hardware abort latency: measures elapsed time for stream.abort() to silence CoreAudio rings.
-2. Concurrent full-duplex stability: verifies simultaneous 16 kHz InputStream (VAD) and 22.05 kHz OutputStream (Piper).
-3. Graceful exception handling: ensures PaErrorCode -9986 (stream aborted while writing) is safely trapped.
+1. Abort call duration measures software return, excluding physical speaker cutoff.
+2. Verify simultaneous 16 kHz input and 22.05 kHz tone output.
+3. Check queue cancellation and estimated spoken context.
 4. Optional live acoustic test: plays synthetic speech and aborts immediately when user speaks into microphone.
 """
 
@@ -35,7 +35,7 @@ TONE_SAMPLE_RATE = 22050
 
 def run_abort_timing_test() -> tuple[float, bool]:
     """Test 1: Measure raw hardware abort execution latency and clean thread join."""
-    print("\n[Test 1/3] Measuring PortAudio stream.abort() hardware latency...")
+    print("\n[Test 1/4] Measuring PortAudio stream.abort() call duration...")
 
     # Generate 4.0 seconds of synthetic audio (sine tone)
     duration_sec = 4.0
@@ -66,7 +66,7 @@ def run_abort_timing_test() -> tuple[float, bool]:
                 stream.write(chunk)
                 chunks_written += 1
                 offset += chunk_size
-        except (sd.PortAudioError, Exception) as err:
+        except Exception as err:
             # When abort() is called, PortAudio halts the stream, causing concurrent write to exit
             if not abort_event.is_set():
                 worker_error = err
@@ -74,22 +74,21 @@ def run_abort_timing_test() -> tuple[float, bool]:
     thread = threading.Thread(target=playback_worker, daemon=True)
     thread.start()
 
-    # Let audio play for 400 ms
-    time.sleep(0.40)
+    try:
+        time.sleep(0.40)
+        abort_event.set()
+        t0 = time.perf_counter()
+        stream.abort()
+        abort_latency_ms = (time.perf_counter() - t0) * 1000.0
+        active = stream.active
+    finally:
+        abort_event.set()
+        thread.join(timeout=1.0)
+        stream.close()
+    is_clean = worker_error is None and not active and not thread.is_alive() and chunks_written > 0
 
-    # Trigger abort
-    t0 = time.perf_counter()
-    abort_event.set()
-    stream.abort()
-    t1 = time.perf_counter()
-
-    abort_latency_ms = (t1 - t0) * 1000.0
-    thread.join(timeout=1.0)
-    is_clean = (worker_error is None) and (not stream.active)
-    stream.close()
-
-    print(f"  -> Hardware stream.abort() completed in {abort_latency_ms:.2f} ms")
-    print(f"  -> Stream active state after abort: {stream.active} (Expected: False)")
+    print(f"  -> Software stream.abort() completed in {abort_latency_ms:.2f} ms")
+    print(f"  -> Stream active state after abort: {active} (Expected: False)")
     print(f"  -> Worker thread joined cleanly: {is_clean} (Error: {worker_error})")
 
     return abort_latency_ms, is_clean
@@ -97,14 +96,14 @@ def run_abort_timing_test() -> tuple[float, bool]:
 
 def run_full_duplex_test() -> tuple[int, int, bool]:
     """Test 2: Verify simultaneous 16 kHz microphone input and 22.05 kHz speaker output."""
-    print("\n[Test 2/3] Verifying concurrent Full-Duplex audio stability...")
+    print("\n[Test 2/4] Verifying concurrent Full-Duplex audio stability...")
 
     duration_sec = 2.0
     t = np.linspace(0, duration_sec, int(TONE_SAMPLE_RATE * duration_sec), endpoint=False, dtype=np.float32)
     output_audio = 0.10 * np.sin(2 * np.pi * 520.0 * t)
 
     mic_frames_captured = 0
-    playback_active = True
+    stop_mic = threading.Event()
     mic_error: Exception | None = None
 
     def mic_listener() -> None:
@@ -116,7 +115,7 @@ def run_full_duplex_test() -> tuple[int, int, bool]:
                 dtype="float32",
                 blocksize=FRAME_SIZE,
             ) as in_stream:
-                while playback_active:
+                while not stop_mic.is_set():
                     data, overflow = in_stream.read(FRAME_SIZE)
                     mic_frames_captured += 1
         except Exception as e:
@@ -127,25 +126,26 @@ def run_full_duplex_test() -> tuple[int, int, bool]:
 
     # While mic is actively recording, write to OutputStream
     output_frames_written = 0
-    with sd.OutputStream(
-        samplerate=TONE_SAMPLE_RATE,
-        channels=1,
-        dtype="float32",
-        blocksize=1024,
-    ) as out_stream:
-        offset = 0
-        while offset < len(output_audio):
-            chunk = output_audio[offset : offset + 1024]
-            if len(chunk) < 1024:
-                chunk = np.pad(chunk, (0, 1024 - len(chunk)))
-            out_stream.write(chunk)
-            output_frames_written += 1
-            offset += 1024
+    try:
+        with sd.OutputStream(
+            samplerate=TONE_SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=1024,
+        ) as out_stream:
+            offset = 0
+            while offset < len(output_audio):
+                chunk = output_audio[offset : offset + 1024]
+                if len(chunk) < 1024:
+                    chunk = np.pad(chunk, (0, 1024 - len(chunk)))
+                out_stream.write(chunk)
+                output_frames_written += 1
+                offset += 1024
+    finally:
+        stop_mic.set()
+        mic_thread.join(timeout=1.0)
 
-    playback_active = False
-    mic_thread.join(timeout=1.0)
-
-    is_stable = (mic_error is None) and (mic_frames_captured > 30)
+    is_stable = not mic_thread.is_alive() and mic_error is None and mic_frames_captured > 30
     print(f"  -> Captured {mic_frames_captured} input frames @ 16 kHz during active playback")
     print(f"  -> Delivered {output_frames_written} output blocks @ 22.05 kHz to hardware")
     print(f"  -> Full-duplex stability verified: {is_stable} (Error: {mic_error})")
@@ -155,7 +155,7 @@ def run_full_duplex_test() -> tuple[int, int, bool]:
 
 def run_queue_purge_test(voice_model_path: Path) -> bool:
     """Test 3: Verify atomic queue purging, thread cancellation, and drain safety."""
-    print("\n[Test 3/3] Verifying atomic queue purging and thread cancellation...")
+    print("\n[Test 3/4] Verifying atomic queue purging and thread cancellation...")
     from streaming_pipeline import StreamingPipeline
 
     voice = load_piper_voice(voice_model_path)
@@ -195,8 +195,8 @@ def run_queue_purge_test(voice_model_path: Path) -> bool:
 
 
 def run_partial_context_test() -> bool:
-    """Test 4: Verify sample-accurate audio-to-text mapping and partial context preservation."""
-    print("\n[Test 4/4] Verifying sample-accurate partial context preservation...")
+    """Test 4: Verify sample-based estimated audio-to-text mapping and partial context preservation."""
+    print("\n[Test 4/4] Verifying sample-based estimated partial context preservation...")
     from text_chunker import is_stall_phrase, truncate_sentence_to_duration
 
     sent = "Your appointment is currently scheduled for Friday at three PM."

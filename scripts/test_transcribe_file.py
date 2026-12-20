@@ -308,7 +308,7 @@ def test_4_opt_in_txt_save_policy(voice: PiperVoice) -> bool:
             input_fn=lambda _p: "y",
             output_fn=lambda _s: None,
         )
-        assert saved_y == expected_path and saved_y.is_file()
+        assert saved_y is not None and saved_y == expected_path and saved_y.is_file()
         disk_content = saved_y.read_text(encoding="utf-8")
         assert disk_content.strip() == res.plain_text.strip()
         assert "\n\n" in disk_content

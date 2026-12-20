@@ -69,7 +69,7 @@ class CompactTests(unittest.TestCase):
         backend = Mock()
         backend.is_running.return_value = True
         with redirect_stdout(StringIO()) as out, patch.object(agent, "load_piper_voice"), \
-                patch.object(agent, "SileroVAD"), patch.object(agent, "LatencyLogger"), \
+                patch.object(agent, "SileroVAD"), patch.object(agent, "LatencyLogger") as logger, \
                 patch.object(agent, "transcribe", return_value=("", 0, "stub")), \
                 patch.object(agent, "StreamingPipeline") as factory:
             a = agent.VoiceAgentCoordinator(audio_backend=backend, calibrate_ambient=False,
@@ -94,9 +94,9 @@ class CompactTests(unittest.TestCase):
             self.assertIn("Resuming saved reply", out.getvalue())
             self.assertIn("garden", out.getvalue())
             self.assertNotIn("Scorecard", out.getvalue())
-            self.assertEqual(a.logger.new_turn.return_value.finish.call_count, 2)
+            self.assertEqual(logger.return_value.new_turn.return_value.finish.call_count, 2)
             meta = dict(stream_text="Goodbye.", audio_duration_sec=1, endpoint_delay_ms=300)
             with patch.object(agent, "listen_and_endpoint", return_value=(Mock(), meta)):
                 self.assertFalse(a.run_turn())
             self.assertNotIn("Exit command detected", out.getvalue())
-            self.assertEqual(a.logger.new_turn.return_value.finish.call_count, 3)
+            self.assertEqual(logger.return_value.new_turn.return_value.finish.call_count, 3)

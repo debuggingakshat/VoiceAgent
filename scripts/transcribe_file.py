@@ -1371,7 +1371,7 @@ def run_self_tests() -> bool:
             input_fn=lambda _p: "y",
             output_fn=lambda _s: None,
         )
-        assert saved_path == expected_out and saved_path.is_file()
+        assert saved_path is not None and saved_path == expected_out and saved_path.is_file()
         disk_text = saved_path.read_text(encoding="utf-8")
         assert disk_text.strip() == res.plain_text.strip()
         assert saved_path.name == f"{res.source_path.stem}_transcript.txt"

@@ -11,6 +11,12 @@ uv run --offline --frozen python -m unittest discover -s scripts
 ```
 
 ```bash
+# PortAudio abort and duplex checks (plays tones and opens the microphone)
+uv run python scripts/test_audio_abort.py
+
+# Device selection and simulated disconnects
+uv run python scripts/test_device_switching.py
+
 # Acoustic ducking & two-tier interruption state machine
 uv run python scripts/test_audio_ducking.py
 
@@ -59,6 +65,20 @@ uv run python scripts/test_transcript_rag.py
 ```
 
 ---
+
+## Additional checks
+
+Discovery runs unittest cases. Standalone scripts above exercise additional paths. The PortAudio abort timer measures how long the call takes to return. Physical speaker cutoff requires a separate acoustic measurement. The WebRTC test uses a simulated room unless you pass `--live`.
+
+On macOS, exercise the native gain ramp and cancellation without opening an audio device. The optional type checkers run in isolated tool environments and may require a first download. Run from a checkout with the project environment at `.venv`.
+
+```bash
+mkdir -p local-data
+clang scripts/test_vpio_gain.c -framework AudioToolbox -framework CoreAudio -o local-data/test_vpio_gain
+./local-data/test_vpio_gain
+uvx pyright@1.1.414 --pythonpath .venv/bin/python scripts
+uvx pyrefly@1.5.3 check --python-interpreter-path "$PWD/.venv/bin/python" scripts
+```
 
 ## Terminal output
 

@@ -3,6 +3,7 @@
 
 """Verify isolation and cleanup when overlapping bursts fall back to the CLI."""
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from threading import Barrier
 from urllib.error import HTTPError
 import unittest
@@ -24,7 +25,7 @@ class FallbackTests(unittest.TestCase):
             read.return_value = b'{"status":"ok"}'
             self.assertTrue(manager.is_running())
             self.assertEqual(request.call_args.args[0].full_url, "http://127.0.0.1:8080/health")
-            request.side_effect = HTTPError(manager.url, 404, "missing", {}, None)
+            request.side_effect = HTTPError(manager.url, 404, "missing", Message(), None)
             self.assertFalse(manager.is_running())
 
     def test_unready_service_does_not_receive_audio(self):

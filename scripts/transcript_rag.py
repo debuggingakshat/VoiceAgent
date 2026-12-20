@@ -696,7 +696,7 @@ def embed_texts_ollama(
                 f"Ollama /api/embed returned unexpected payload keys: {list(payload.keys())}"
             )
         mat = np.asarray(raw_embs, dtype=np.float32)
-        if mat.ndim != 2 or mat.shape[0] != len(batch_texts) or mat.shape[1] == 0:
+        if mat.ndim != 2 or mat.shape[0] != len(batch_texts) or mat.size == 0:
             raise RuntimeError(f"Invalid /api/embed matrix shape: {mat.shape}")
         if not bool(np.all(np.isfinite(mat))):
             raise RuntimeError("Ollama /api/embed returned non-finite float values.")

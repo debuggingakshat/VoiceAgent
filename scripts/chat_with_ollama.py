@@ -546,7 +546,7 @@ def stream_chat_with_tools(
 ) -> str | tuple[str, dict[str, Any]]:
     """Run streaming Ollama chat supporting multi-step allowlisted tool calls and final TTS summary."""
     tools_payload = tool_registry.ollama_tools() if tool_registry is not None else []
-    if not tools_payload:
+    if tool_registry is None or not tools_payload:
         if return_metadata:
             return stream_chat(
                 args,
