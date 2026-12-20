@@ -96,3 +96,25 @@ uv run python scripts/benchmark_interruption.py --volume 0
 ```
 
 A paired run reserves a new log for each attempt. Use a different filename on subsequent runs. Check the complete pair count and exclusions before comparing timings. The interruption test uses synthetic input and a muted output stream at `--volume 0`. Other tests may produce sound.
+
+## Short-utterance tests
+
+The scripted interruption benchmark measures cancellation under controlled conditions. A separate diagnostic asked how reliably Whisper base.en recognizes brief speech during playback. The recordings came from one speaker and remain private. The following observations cannot be reproduced from the public benchmark fixtures alone.
+
+At one frame alignment, 33 of 43 complete utterances matched the prompt after case and punctuation normalization. Joining transcripts from detected speech bursts gave 24 matches. All five standalone “stop” recordings matched in full and none matched after cropping. Adding 160 ms of preceding audio recovered all five but increased false interruption flags on acknowledgements from 3 to 5 out of 15. Adding silence alone recovered none of the five.
+
+We shifted each recording by 0 through 28 ms in 4 ms steps relative to the 32 ms speech detector frames. Each shift reuses the same speech. The first set contained 43 spoken takes and one silent control. A second set contained 17 new spoken takes and one silent control. The baseline classified each qualifying burst independently. Broad recovery tried every burst again with context and accepted explicit commands. Targeted recovery retried selected short single words and “oh” with 160 ms of preceding audio, or joined an empty fragment to a nearby acknowledgement.
+
+| Set and policy | Exact spoken matches | Missed interruptions | False interruptions on acknowledgements | Median / p95 per burst |
+|---|---:|---:|---:|---:|
+| Initial baseline | 194/344 | 8/224 | 17/120 | 79.5 / 90.6 ms |
+| Initial broad | 238/344 | 1/224 | 17/120 | 159.1 / 179.4 ms |
+| Initial targeted | 222/344 | 0/224 | 17/120 | 81.4 / 158.7 ms |
+| Fresh baseline | 89/136 | 1/64 | 4/40 | 83.2 / 93.2 ms |
+| Fresh targeted | 90/136 | 0/64 | 4/40 | 83.8 / 164.2 ms |
+
+An interruption means at least one burst was classified as taking the floor. A wrong transcript can still trigger that action. Timing sums classifier calls including retries and excludes live scheduling, speaker cutoff and resumption. Both silent controls stayed quiet across all shifts.
+
+Broad recovery overwrote a correct “but hold on” twice. Preserving existing explicit commands avoided those losses but reduced exact matches to 223/344. Targeted recovery retried 72 of 471 initial bursts and 20 of 192 fresh bursts. On the fresh set all three changed decisions came from one “yeah … stop” recording. Both policies heard “shop” as “stop” at five offsets and “weight” as “wait” at all eight. “Uh-huh” accounted for three false interruptions and “oh” for one.
+
+The live policy remains unchanged. The small fresh gain and higher tail latency do not justify expanding retries. These replays omit concurrent playback, echo, asynchronous previews and sustained-speech handling. They cannot establish general accuracy across speakers, devices or rooms. No larger recognition model was compared.

@@ -62,6 +62,8 @@ When the listener speaks, the agent lowers playback gain toward 25% over 50 ms b
 - During playback, an isolated “uh” shorter than 320 ms restores volume without counting as agreement. A longer hesitation or a distinct “huh?” can still interrupt.
 - Short acknowledgements can be mistranscribed. A late or missing preview leaves the ordinary threshold in effect.
 
+The classifier can retry a short “oh” with up to 192 ms of preceding audio when enough history is available. It can also join a previously empty fragment to a nearby burst. Only an explicit command from that retry can replace the fragment decision. Recovery depends on the earlier decision arriving in time. The [160 ms retry experiment](testing.md#short-utterance-tests) remains separate from live playback.
+
 ## 5. Resuming an interrupted reply
 - A short pause request such as “Yeah, but hold on” preserves the interrupted reply. A new question clears it.
 - “Continue” or “Go on” sends the saved remainder directly to Piper, with up to three words of overlap. The cutoff is estimated from playback progress. Only text already generated can be resumed.

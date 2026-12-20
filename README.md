@@ -83,6 +83,7 @@ For a new run, follow the [replay instructions](docs/testing.md). New fixtures u
 
 ## Privacy and operational limits
 
+- Short speech can trigger the wrong action. For example, Whisper sometimes heard “shop” as “stop”. See [short-utterance tests](docs/testing.md#short-utterance-tests) for observed failures and retry costs.
 - Local inference needs no paid API after setup. Initial installation and model downloads require network access. An already-running Ollama server retains its own settings.
 - Live sessions can write audio under `recordings/` and telemetry under `logs/`. Saved transcripts and the local search index live under `transcripts/`. These directories are Git-ignored. Review files before sharing them.
 - Tools are enabled by default. They can read local information, including clipboard contents. Opening URLs or apps and creating reminders require confirmation. Use `--no-tools` to disable them.
