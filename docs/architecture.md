@@ -49,7 +49,7 @@ Live mode uses an 800 ms base silence threshold. When speech patterns and partia
 ## 2. Echo cancellation
 On macOS the default [CoreAudio VPIO bridge](../src/audio/coreaudio_vpio.c) reduces speaker audio captured by the microphone. The standard sounddevice fallback lacks this processing. Use headphones if the agent hears itself.
 
-VPIO requests 48 kHz for both directions. If initialization fails, the factory retries VPIO at 16 kHz. The streaming path resamples each Cori phrase once before splitting it into writes. Playback queues count native frames, while resumption tracks the original Cori samples. At 48 kHz the 256 ms queue threshold is 12,288 frames and a 12 ms fade is 576 frames.
+VPIO requests 48 kHz for both directions. If initialization fails, the factory retries VPIO at 16 kHz. The 48 kHz path converts Cori speech in blocks of 1,029 source samples (2,240 output frames). Each block includes up to 147 neighboring samples on either side for filtering. Discarding that overlap keeps the waveform continuous and lets playback start before the whole phrase is converted. Playback queues count native frames, while resumption tracks the original Cori samples. At 48 kHz the 256 ms queue threshold is 12,288 frames and a 12 ms fade is 576 frames.
 
 The microphone path filters the 48 kHz signal before keeping every third sample. Filter history carries across reads and resets when capture is cleared. This supplies 512 samples per 32 ms to Silero and keeps Whisper input at 16 kHz. The filter adds 1 ms of signal delay.
 

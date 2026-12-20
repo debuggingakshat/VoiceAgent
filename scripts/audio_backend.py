@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Generator
 from contextlib import contextmanager
 import sys
+from functools import lru_cache
 from math import gcd
 from threading import Lock
 from typing import Any
@@ -48,8 +49,28 @@ def _resample_float32_linear(audio: np.ndarray, source_rate: int, target_rate: i
     return np.interp(t_tgt, t_src, audio).astype(np.float32)
 
 
+@lru_cache(maxsize=1)
+def _cori_filter() -> np.ndarray:
+    """Cache the float32 FIR used by resample_poly for 320/147 conversion."""
+    return firwin(6401, 1 / 320, window=("kaiser", 5.0)).astype(np.float32)
+
+
 def playback_blocks(backend: AudioBackend, audio: np.ndarray, rate: int) -> Generator[tuple[np.ndarray, int, int], None, None]:
-    """Convert a complete phrase once, then retain source counts for resumption."""
+    """Yield speaker frames and matching source counts for resumption."""
+    if isinstance(backend, CoreAudioVPIOBackend) and (rate, backend.playback_rate) == (22050, 48000):
+        # Each 147 input samples map exactly to 320 output frames. Align windows
+        # to this grid and discard overlap so the FIR sees real neighbors at seams.
+        stride = 7 * 147
+        for start in range(0, len(audio), stride):
+            end = min(start + stride, len(audio))
+            left = max(0, start - 147)
+            window = audio[left:end + 147]
+            converted = resample_poly(window, 320, 147, window=_cori_filter())
+            offset = (start - left) // 147 * 320
+            block = converted[offset:offset + 7 * 320]
+            yield np.clip(block, -1.0, 1.0, out=block), 48000, end - start
+        return
+
     if isinstance(backend, CoreAudioVPIOBackend):
         samples = backend.prepare_playback(audio, rate)
         output_rate = backend.playback_rate
