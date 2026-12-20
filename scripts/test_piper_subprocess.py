@@ -20,7 +20,11 @@ class InterruptionTests(unittest.TestCase):
         self.engine = SubprocessPiper.__new__(SubprocessPiper)
         self.engine.sample_rate = 22050
         self.engine._pool = Mock()
-        self.engine._current = Mock(value=0)
+        self.engine._request = 0
+        self.engine._process = Mock()
+        self.engine._conn = Mock()
+        self.engine._closed = False
+        self.engine._render_timeout = 2
 
     def test_first_audio_before_remaining_work_and_cancel(self):
         self.engine.render_interruptible = Mock(
@@ -61,7 +65,8 @@ class InterruptionTests(unittest.TestCase):
         old.set_running_or_notify_cancel()
         started = threading.Event()
 
-        def submit(_, text, request):
+        def submit(_, conn, job):
+            request, text = job
             if text == "Old.":
                 started.set()
                 return old

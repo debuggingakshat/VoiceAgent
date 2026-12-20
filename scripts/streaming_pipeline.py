@@ -33,7 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import numpy as np
 from piper import PiperVoice
 from piper_adapters import DirectPiper, HTTPPiper, PhraseSynthesizer
-from piper_subprocess import SubprocessPiper, stream_phrases
+from piper_subprocess import PiperWorkerError, SubprocessPiper, stream_phrases
 from piper_http_client import PiperClient, PiperHTTPError
 import sounddevice as sd
 
@@ -1450,8 +1450,10 @@ def main() -> None:
         return
 
     client = PiperClient() if args.tts == "http" else None
-    worker = SubprocessPiper() if args.tts == "subprocess" else None
+    worker = None
     try:
+        if args.tts == "subprocess":
+            worker = SubprocessPiper()
         adapter = worker or (HTTPPiper(client) if client else DirectPiper(load_piper_voice(DEFAULT_VOICE_MODEL)))
         pipeline = StreamingPipeline(synthesizer=adapter, play_audio=args.play)
         if args.text is not None:
@@ -1462,6 +1464,8 @@ def main() -> None:
                   f"{result['audio_duration_sec']:.3f} s, first phrase ready {result['ttfa_ms']:.2f} ms")
             return
         run_prompt(args, pipeline)
+    except PiperWorkerError as exc:
+        parser.exit(1, f"Piper subprocess: {exc}\n")
     except PiperHTTPError as exc:
         parser.exit(1, f"Piper HTTP: {exc}\n")
     finally:
