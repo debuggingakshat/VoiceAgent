@@ -75,6 +75,12 @@ The rule-based parser handles patterns such as “Paris ... wait no, Tokyo” be
 ## 7. Persistent audio
 The default session reuses the audio backend across turns. Startup calibration estimates the room noise floor. Use `--min-rms` to override it, or choose wake-word or push-to-talk activation.
 
+The native bridges serialize access to each handle and release the lock between capture polls. A blocking read has the requested audio duration plus 400 ms to collect samples. The standard output backend invalidates writes still resampling when a queue is cleared. Device startup and shutdown use a separate lock from the render callback.
+
+The streaming pipeline stops waiting after two seconds without playback queue progress. Cancellation attempts to clear pending audio and wakes waiting workers even if the device disconnects. A new turn cannot reuse the queues while an earlier worker is alive. These checks bound application waits. Driver calls and samples already submitted to the device can still affect physical cutoff.
+
+Streaming recognition distinguishes a completed empty result from an incomplete one. If the final segment fails or times out, the coordinator can transcribe the full captured turn. Resetting a turn invalidates earlier recognition work.
+
 ## 8. Tools and timers
 The [tool registry](../scripts/local_tools.py) checks arguments before dispatch. Read operations can access the clipboard and workspace notes. Opening an application or URL and adding a reminder require spoken confirmation. Use `--no-tools` to disable tools.
 

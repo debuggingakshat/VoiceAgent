@@ -70,11 +70,20 @@ uv run python scripts/test_transcript_rag.py
 
 Discovery runs unittest cases. Standalone scripts above exercise additional paths. The PortAudio abort timer measures how long the call takes to return. Physical speaker cutoff requires a separate acoustic measurement. The WebRTC test uses a simulated room unless you pass `--live`.
 
+For a focused check without hardware or model inference, run the following commands.
+
+```bash
+uv run --offline --frozen python -m unittest discover -s scripts -p test_audio_concurrency.py
+uv run --offline --frozen python -m unittest discover -s scripts -p test_standard_playback.py
+```
+
+These inject capture and decoder timeouts, stalled playback, device loss during cancellation, recognition failures and a stop during resampling. The separate persistent audio test checks sample continuity from the opening word through the capture handoff. It reports a missing “Wait” with the uncut Whisper result for comparison. Inspect that diagnostic when evaluating recognition accuracy. A passing transport test alone cannot establish word accuracy.
+
 On macOS, exercise the native gain ramp and cancellation without opening an audio device. The optional type checkers run in isolated tool environments and may require a first download. Run from a checkout with the project environment at `.venv`.
 
 ```bash
 mkdir -p local-data
-clang scripts/test_vpio_gain.c -framework AudioToolbox -framework CoreAudio -o local-data/test_vpio_gain
+clang -fsanitize=address,undefined scripts/test_vpio_gain.c -framework AudioToolbox -framework CoreAudio -o local-data/test_vpio_gain
 ./local-data/test_vpio_gain
 uvx pyright@1.1.414 --pythonpath .venv/bin/python scripts
 uvx pyrefly@1.5.3 check --python-interpreter-path "$PWD/.venv/bin/python" scripts
