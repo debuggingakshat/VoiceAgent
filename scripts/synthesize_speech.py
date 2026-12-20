@@ -18,9 +18,9 @@ import sounddevice as sd
 from piper.voice import PiperVoice
 
 if __package__:
-    from .piper_loader import DEFAULT_MODEL_PATH, PiperModelError, load_piper_voice
+    from .piper_loader import DEFAULT_MODEL_PATH, PiperModelError, load_piper_voice, speech_text
 else:
-    from piper_loader import DEFAULT_MODEL_PATH, PiperModelError, load_piper_voice
+    from piper_loader import DEFAULT_MODEL_PATH, PiperModelError, load_piper_voice, speech_text
 
 
 def sanitize_text_for_tts(text: str) -> str:
@@ -64,7 +64,7 @@ def synthesize_and_play(
     chunks = []
     first_chunk_time: float | None = None
 
-    for chunk in voice.synthesize(cleaned_text):
+    for chunk in voice.synthesize(speech_text(voice, cleaned_text)):
         if first_chunk_time is None:
             first_chunk_time = (time.perf_counter() - t_synth_start) * 1000.0
         chunks.append(chunk)

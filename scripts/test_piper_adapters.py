@@ -37,6 +37,18 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(result["chunks_played"], 2)
         self.assertEqual(self.voice.synthesize.call_args_list, self.client.synthesize.call_args_list)
 
+    def test_cori_standalone_yes_only(self):
+        direct = DirectPiper(self.voice)
+        direct.render("Yes.")
+        self.voice.synthesize.assert_called_once_with("Yes.")
+        self.voice._voiceagent_cori = True
+        for source, expected in [("Yes.", "Yes"), ("YES.", "YES"), ("Yes?", "Yes?"),
+                                 ("Yes. Continue.", "Yes. Continue."), ("No.", "No.")]:
+            direct.render(source)
+            HTTPPiper(self.client).render(source)
+            self.voice.synthesize.assert_called_with(expected)
+            self.client.synthesize.assert_called_with(expected)
+
     def test_legacy_constructor(self):
         pipe = StreamingPipeline(self.voice, play_audio=False)
         self.assertIsInstance(pipe.synthesizer, DirectPiper)

@@ -9,6 +9,7 @@ import numpy as np
 from piper import PiperVoice
 
 from piper_http_client import RATE, PiperClient
+from piper_loader import cori_speech_text, speech_text
 
 
 class PhraseSynthesizer(Protocol):
@@ -28,7 +29,7 @@ class DirectPiper:
     def render(self, text: str) -> np.ndarray:
         if not text.strip():
             raise ValueError("Provide non-empty text")
-        parts = [chunk.audio_float_array for chunk in self.voice.synthesize(text.strip())]
+        parts = [chunk.audio_float_array for chunk in self.voice.synthesize(speech_text(self.voice, text.strip()))]
         if not parts:
             raise ValueError("Piper generated no audio")
         return np.concatenate(parts, dtype=np.float32)
@@ -41,4 +42,4 @@ class HTTPPiper:
         self.client = client
 
     def render(self, text: str) -> np.ndarray:
-        return self.client.synthesize(text).samples
+        return self.client.synthesize(cori_speech_text(text)).samples
