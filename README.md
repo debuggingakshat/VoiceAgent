@@ -108,7 +108,9 @@ VoiceAgent is distributed without any warranty, including implied warranties of 
 
 ### Third-Party Components, Models & Redistribution Notes
 
-This repository distributes VoiceAgent source code. Setup installs Python dependencies and downloads models separately. Third-party components retain their own licenses.
+This checkout contains source, build instructions, documentation, benchmark prompts and measurement records. Setup obtains dependencies and model files separately. The repository includes no model weights, voice recordings, Python wheels or compiled audio bridges. Third-party components retain their own licenses.
+
+For older revisions, consult the license in that checkout. The [license change](https://github.com/debuggingakshat/VoiceAgent/commit/5b17fd175e241865df3ad0977250611a4aee00fe) replaced the earlier MIT notice for VoiceAgent code.
 
 The [GPLv3 (§§4–6)](https://opensource.org/license/gpl-3.0) permits commercial distribution. If you redistribute a bundled application, preserve applicable third-party notices and provide the corresponding source for covered binaries as required by §6. For a binary release, identify the exact sources and build scripts used. The upstream links below are references.
 
@@ -132,6 +134,18 @@ The [GPLv3 (§§4–6)](https://opensource.org/license/gpl-3.0) permits commerci
 | ONNX Runtime | MIT. See the installed `onnxruntime/ThirdPartyNotices.txt` for additional components. |
 | sounddevice | MIT. The reviewed macOS installation includes [PortAudio](https://www.portaudio.com/license.html) (MIT). |
 
+The locked indirect runtime packages declare the following licenses in the reviewed environment.
+
+| Packages | Declared license |
+|---|---|
+| cffi | MIT-0 |
+| flatbuffers | Apache-2.0 |
+| packaging | Apache-2.0 OR BSD-2-Clause |
+| pathvalidate | MIT |
+| protobuf, pycparser | BSD-3-Clause |
+
+The development group adds scipy-stubs, numpy-typing-compat and optype (BSD-3-Clause). Package declarations describe the reviewed versions. Bundled native components can carry additional notices.
+
 Run `uv tree --frozen --no-dev` to inspect indirect runtime dependencies. Before bundling packages, review the license files and native libraries in each target platform’s wheels, including indirect dependencies. This repository does not distribute wheels.
 
 #### Optional tools and models
@@ -147,8 +161,10 @@ The optional CMake build compiles WebRTC AEC3 and miniaudio into the same shared
 
 VoiceAgent uses [Bryce Beattie’s original Cori Medium](https://brycebeattie.com/files/tts/), trained for 640 epochs on approximately 24 hours of LibriVox recordings. The creator lists the voice as public domain. The model and configuration are downloaded separately. The [newer Cori Medium release](https://huggingface.co/rhasspy/piper-voices/blob/main/en/en_GB/cori/medium/MODEL_CARD) has different training provenance.
 
+The published Cori replay uses Cori for output. Its frozen input voice was not recorded in the fixture metadata. The repository contains measurement records only for these runs.
+
 #### Lessac Medium
 
-The [historical benchmarks](benchmark/results/SUMMARY.md) used `en_US-lessac-medium` from `piper-voices` v1.0.0. The [voice-specific model card](https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/en/en_US/lessac/medium/MODEL_CARD) links to the [Blizzard 2013 agreement](https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html). Section 1.1 limits use of the original recordings and associated materials to research and excludes commercial use.
+The [historical Lessac runs](benchmark/results/SUMMARY.md#2-historical-lessac-report) used `en_US-lessac-medium` from `piper-voices` v1.0.0. The [voice-specific model card](https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/en/en_US/lessac/medium/MODEL_CARD) links to the [Blizzard 2013 agreement](https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html). Section 1.1 limits use of the original recordings and associated materials to research and excludes commercial use.
 
 The collection’s MIT label and the dataset agreement leave the terms for redistributing this trained model or publishing synthesized audio unclear. Verify permissions for your intended use before sharing either. VoiceAgent’s GPL grant covers its own code.

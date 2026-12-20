@@ -52,7 +52,7 @@ uv run python scripts/compare_benchmarks.py \
   --optimized benchmark/results/task1_streaming_optimized.jsonl
 ```
 
-For new Cori measurements follow the [paired replay instructions](../../README.md#reproduce-offline-comparison--live-benchmarks). New fixtures use the current voice and cannot recreate the historical inputs exactly. The older comparison uses a reconstructed sequential estimate, detailed in section 5.
+For new Cori measurements follow the [paired replay instructions](../../docs/testing.md#compare-saved-runs-and-generate-a-fresh-replay). New fixtures use the current voice and cannot recreate the historical inputs exactly. The older comparison uses a reconstructed sequential estimate, detailed in section 5.
 
 ## 3. Historical Lessac Task 1 Summary — Turn-Taking Latency (20-Turn Frozen Audio Suite)
 
