@@ -6,7 +6,7 @@
 
 **Talk to a local English voice assistant, interrupt it mid-sentence, or ask questions about a recording.** VoiceAgent runs Whisper, Qwen and Piper on your Mac. After setup, the core conversation and transcription paths work offline without API keys.
 
-[Install](docs/setup.md) · [Commands](docs/usage.md) · [Architecture](docs/architecture.md) · [Benchmarks](benchmark/results/SUMMARY.md) · [Testing](docs/testing.md) · [Attribution](#license--attribution)
+[Install](docs/setup.md) · [Commands](docs/usage.md) · [Transcript Q&A](#ask-questions-about-a-recording) · [Architecture](docs/architecture.md) · [Benchmarks](benchmark/results/SUMMARY.md) · [Testing](docs/testing.md) · [Attribution](#license--attribution)
 
 ## Quick start
 
@@ -44,13 +44,21 @@ Choose **Audio File Transcription** and press Enter at the empty path prompt to 
 uv run --offline --frozen python scripts/run_agent.py --transcribe "$HOME/Downloads/meeting.m4a"
 ```
 
-The transcript prints as speech is recognized. Saving a file and indexing it for questions are separate choices. Select **yes** at the indexing prompt to use the following command, then ask “What did the speakers decide?”
+The transcript prints as speech is recognized. Use `--format srt` or `--format vtt` for subtitles and `--no-save-prompt` for terminal-only transcription. See [formats, duration and exports](docs/usage.md#file-transcription) before processing long recordings.
+
+### Ask questions about a recording
+
+After transcribing a meeting, answer **yes** to `Index transcript for Voice Q&A? [y/N]`. This saves timestamped text in a local **SQLite** database at `transcripts/.index.db`. Indexing is optional and separate from exporting a transcript file.
+
+Start a voice session with the most recently indexed recording and ask “What did the speakers decide about the launch date?”
 
 ```bash
 uv run --offline --frozen python scripts/run_agent.py --live --use-last-transcript --no-tools
 ```
 
-Use `--format srt` or `--format vtt` for subtitles and `--no-save-prompt` for terminal-only transcription. See [formats, duration and exports](docs/usage.md#file-transcription) before processing long recordings.
+VoiceAgent uses **retrieval-augmented generation (RAG)** to answer. It searches the transcript with BM25 keyword ranking and gives Qwen the most relevant excerpts. A supported local Ollama embedding model can add semantic search. Keyword search works on its own.
+
+Use [`--kb`](docs/usage.md) to choose a different source. See [how transcript retrieval works](docs/architecture.md#10-transcript-questions).
 
 ## How a turn works
 
