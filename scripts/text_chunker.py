@@ -225,7 +225,7 @@ class TextChunker:
         # Rule 2B: First-chunk phrase streaming (early 3-5 word clause dispatch for TTFA reduction)
         if self.enable_phrase_streaming and self.is_first_chunk:
             # Check early clause break: comma, semicolon, colon, em-dash
-            match_clause = re.search(r"([,;:\u2014]|\s-\s)(\s*|$)", text)
+            match_clause = re.search(r"([,;:](?!\d)|\u2014|\s-\s)", text)
             if match_clause:
                 pos = match_clause.end(1)
                 prefix_words = text[:pos].split()
@@ -250,7 +250,7 @@ class TextChunker:
         # Rule 3: Secondary clause boundaries for long sentences (comma, semicolon, colon, dash)
         words = text.split()
         if len(words) >= self.min_words_clause:
-            for match in re.finditer(r"([,;:\u2014]|\s-\s)(\s*|$)", text):
+            for match in re.finditer(r"([,;:](?!\d)|\u2014|\s-\s)", text):
                 pos = match.end(1)
                 clause_words = text[:pos].split()
                 # Ensure the preceding clause has enough substantive words (>= 6 words)

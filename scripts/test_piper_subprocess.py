@@ -22,6 +22,26 @@ class InterruptionTests(unittest.TestCase):
         self.engine._pool = Mock()
         self.engine._current = Mock(value=0)
 
+    def test_first_audio_before_remaining_work_and_cancel(self):
+        self.engine.render_interruptible = Mock(
+            side_effect=[np.ones(4, np.float32), CancelledError()]
+        )
+        stop = threading.Event()
+        stream = self.engine.stream("Welcome back, please take a seat.", stop)
+        self.assertEqual(next(stream)[0], "Welcome back,")
+        self.engine.render_interruptible.assert_called_once_with("Welcome back,", stop)
+        stop.set()
+        with self.assertRaises(CancelledError):
+            next(stream)
+
+    def test_fixed_text_numbers_and_transcript(self):
+        self.engine.render_interruptible = Mock(return_value=np.ones(8, np.float32))
+        pipe = StreamingPipeline(synthesizer=self.engine, play_audio=False)
+        for text in ("At 9:30 you have a meeting.", "Only 1,000 tickets are available today."):
+            result = pipe.execute_text_turn(text, enable_barge_in=False)
+            self.assertGreater(result["chunks_played"], 1)
+            self.assertEqual(" ".join(c["text"] for c in result["played_chunks"]), text)
+
     def test_already_cancelled(self):
         stop = threading.Event()
         stop.set()

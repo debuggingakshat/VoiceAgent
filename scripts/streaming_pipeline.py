@@ -33,7 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import numpy as np
 from piper import PiperVoice
 from piper_adapters import DirectPiper, HTTPPiper, PhraseSynthesizer
-from piper_subprocess import SubprocessPiper
+from piper_subprocess import SubprocessPiper, stream_phrases
 from piper_http_client import PiperClient, PiperHTTPError
 import sounddevice as sd
 
@@ -450,7 +450,14 @@ class StreamingPipeline:
                         "total_duration": 0,
                     }
                     # Feed pre-formulated text directly into sentence chunker and synthesize
-                    for c in self.chunker.add_token(direct_text) + self.chunker.flush():
+                    chunks = (
+                        stream_phrases(direct_text, self.chunker)
+                        if isinstance(self.synthesizer, SubprocessPiper)
+                        else self.chunker.add_token(direct_text) + self.chunker.flush()
+                    )
+                    for c in chunks:
+                        if self.cancel_event.is_set():
+                            break
                         if metrics["t_first_sentence_ready"] is None:
                             metrics["t_first_sentence_ready"] = time.perf_counter()
                         while not self.cancel_event.is_set():
@@ -1432,7 +1439,7 @@ def run_self_tests() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Streaming Pipeline for VoiceAgent.")
     parser.add_argument("--test", action="store_true", help="Run verification self-tests.")
-    parser.add_argument("--tts", choices=["direct", "http"], default="direct")
+    parser.add_argument("--tts", choices=["direct", "http", "subprocess"], default="direct")
     parser.add_argument("--text", help="Speak fixed text without an LLM request")
     parser.add_argument("--prompt", type=str, default="What causes ocean tides?", help="Test prompt to stream.")
     parser.add_argument("--play", action="store_true", help="Play audio aloud through speakers.")
@@ -1443,8 +1450,9 @@ def main() -> None:
         return
 
     client = PiperClient() if args.tts == "http" else None
+    worker = SubprocessPiper() if args.tts == "subprocess" else None
     try:
-        adapter = HTTPPiper(client) if client else DirectPiper(load_piper_voice(DEFAULT_VOICE_MODEL))
+        adapter = worker or (HTTPPiper(client) if client else DirectPiper(load_piper_voice(DEFAULT_VOICE_MODEL)))
         pipeline = StreamingPipeline(synthesizer=adapter, play_audio=args.play)
         if args.text is not None:
             if not args.text.strip():
@@ -1457,6 +1465,8 @@ def main() -> None:
     except PiperHTTPError as exc:
         parser.exit(1, f"Piper HTTP: {exc}\n")
     finally:
+        if worker:
+            worker.close()
         if client:
             client.close()
 

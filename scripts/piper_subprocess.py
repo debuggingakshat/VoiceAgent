@@ -4,11 +4,14 @@
 """Experimental single-worker Piper adapter. Own it across turns and close on exit."""
 
 import multiprocessing as mp
+import re
+from collections.abc import Iterator
 from concurrent.futures import CancelledError, ProcessPoolExecutor, wait
 from threading import Event
 
 import numpy as np
 
+from text_chunker import TextChunker
 from piper_adapters import DirectPiper
 from piper_loader import DEFAULT_MODEL_PATH, load_piper_voice
 
@@ -33,6 +36,13 @@ def _render(text, request):
     if _current.value != request:
         raise CancelledError()
     return request, samples
+
+
+def stream_phrases(text: str, chunker: TextChunker) -> Iterator[str]:
+    """Feed fixed text incrementally so later punctuation cannot mask early breaks."""
+    for word in re.finditer(r"\s+|\S+", text):
+        yield from chunker.add_token(word.group())
+    yield from chunker.flush()
 
 
 class SubprocessPiper:
@@ -72,6 +82,14 @@ class SubprocessPiper:
         if received != request:
             raise RuntimeError("Unexpected Piper request ID")
         return samples
+
+    def stream(self, text: str, stop: Event) -> Iterator[tuple[str, np.ndarray]]:
+        """Yield a labeled phrase as soon as it is ready. No speculative work."""
+        if not text.strip():
+            raise ValueError("Provide non-empty text")
+        chunker = TextChunker(enable_phrase_streaming=True)
+        for phrase in stream_phrases(text, chunker):
+            yield phrase, self.render_interruptible(phrase, stop)
 
     def close(self):
         self._pool.shutdown(wait=True, cancel_futures=True)
