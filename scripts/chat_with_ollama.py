@@ -577,10 +577,11 @@ def stream_chat_with_tools(
     last_meta: dict[str, Any] = {}
     final_text = ""
 
+    denied = False
     for step in range(max_tool_steps + 1):
         if cancel_event is not None and cancel_event.is_set():
             break
-        pass_tools = tools_payload if step < max_tool_steps else None
+        pass_tools = tools_payload if step < max_tool_steps and not denied else None
         round_text, round_meta = stream_chat(
             args,
             working_messages,
@@ -603,19 +604,15 @@ def stream_chat_with_tools(
         agg_eval_ms += float(round_meta.get("eval_duration_ms") or 0.0)
 
         round_calls = round_meta.get("tool_calls") or []
-        if not round_calls:
+        if not round_calls or not pass_tools:
             final_text = round_text
             break
 
-        # Assistant emitted tool call(s): append assistant turn and execute tools safely
-        working_messages.append(
-            {
-                "role": "assistant",
-                "content": round_text,
-                "tool_calls": round_calls,
-            }
-        )
-
+        # Only keep calls paired with a tool result, even after mid-batch cancellation.
+        completed_calls: list[dict[str, Any]] = []
+        assistant_call = {
+            "role": "assistant", "content": round_text, "tool_calls": completed_calls,
+        }
         for tc in round_calls:
             if cancel_event is not None and cancel_event.is_set():
                 break
@@ -634,10 +631,12 @@ def stream_chat_with_tools(
                 if not requires_confirmation:
                     confirmed = True
                 elif confirm_side_effect is not None:
-                    confirmed = confirm_side_effect(spec.name, indicator_args)
+                    confirmed = confirm_side_effect(spec.name, indicator_args) is True
             except Exception:
                 indicator_args = raw_args if isinstance(raw_args, dict) else {}
 
+            if cancel_event is not None and cancel_event.is_set():
+                break
             should_announce_start = (not requires_confirmation) or confirmed
             if should_announce_start:
                 if on_tool_start is not None:
@@ -645,7 +644,11 @@ def stream_chat_with_tools(
                 else:
                     print(f"\n\033[1;33m⚙️  [Tool] Running {tool_name}...\033[0m", flush=True)
 
-            result = tool_registry.execute(tool_name, raw_args, confirmed=confirmed)
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            result = tool_registry.execute(
+                tool_name, raw_args, confirmed=confirmed, cancel_event=cancel_event
+            )
             if result.confirmation_required and not confirmed:
                 print(f"  \033[93m🛑 [Tool:CANCELLED]\033[0m {tool_name} denied by confirmation gate.", flush=True)
             elif on_tool_result is not None:
@@ -690,10 +693,14 @@ def stream_chat_with_tools(
             }
             if call_id:
                 tool_msg["tool_call_id"] = call_id
+            if not completed_calls:
+                working_messages.append(assistant_call)
+            completed_calls.append(tc)
             working_messages.append(tool_msg)
-
-        if step == max_tool_steps:
-            final_text = round_text
+            if result.confirmation_required and not confirmed:
+                # Allow a spoken acknowledgement, but no more actions this turn.
+                denied = True
+                break
 
     if not return_metadata:
         return final_text
@@ -707,7 +714,7 @@ def stream_chat_with_tools(
         "t_stream_end": t_end,
         "ttft_ms": ((t_first - t_start) * 1000.0) if t_first is not None else None,
         "total_ms": (t_end - t_start) * 1000.0,
-        "cancelled": bool(last_meta.get("cancelled", False)),
+        "cancelled": bool(last_meta.get("cancelled") or (cancel_event and cancel_event.is_set())),
         "tool_calls_executed": tool_records,
         "tool_steps": len(tool_records),
         "history_messages": working_messages[len(messages) :],

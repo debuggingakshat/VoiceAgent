@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -54,8 +55,15 @@ SKIP_DIR_NAMES = frozenset({
     "models",
     "external",
     "recordings",
+    "transcripts",
+    "logs",
+    "local-data",
     ".mypy_cache",
     ".pytest_cache",
+})
+
+PRIVATE_NOTE_NAMES = frozenset({
+    "project_handoff_prompt.md", "todo.md", "specifics.md", "commit_commands.txt",
 })
 
 TIME_12H_PATTERN = re.compile(r"^\s*(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)\s*$", re.IGNORECASE)
@@ -223,6 +231,8 @@ class TimerManager:
         label: str,
         target_dt_override: datetime | None = None,
     ) -> TimerEntry:
+        if not math.isfinite(duration_sec) or not 0 < duration_sec <= threading.TIMEOUT_MAX:
+            raise ValueError("Invalid timer duration")
         clean_label = (label or kind).strip() or kind
         now_mono = time.monotonic()
         target_dt = (
@@ -251,14 +261,19 @@ class TimerManager:
             handle.daemon = True
             self._entries[tid] = entry
             self._handles[tid] = handle
-            handle.start()
+            try:
+                handle.start()
+            except BaseException:
+                self._handles.pop(tid)
+                self._entries.pop(tid)
+                raise
             return entry
 
     def _handle_fire(self, timer_id: int) -> None:
         callback = self._on_expire
         fired_entry: TimerEntry | None = None
         with self._lock:
-            entry = self._entries.get(timer_id)
+            entry = self._entries.pop(timer_id, None)
             self._handles.pop(timer_id, None)
             if entry is None or entry.cancelled or entry.fired or self._closed:
                 return
@@ -318,6 +333,7 @@ class TimerManager:
 
             for entry in matches:
                 entry.cancelled = True
+                self._entries.pop(entry.timer_id)
                 handle = self._handles.pop(entry.timer_id, None)
                 if handle is not None:
                     handle.cancel()
@@ -348,6 +364,9 @@ class TimerManager:
             for handle in self._handles.values():
                 handle.cancel()
             self._handles.clear()
+            for entry in self._entries.values():
+                entry.cancelled = True
+            self._entries.clear()
             self._expired_queue.clear()
             self.due_event.clear()
 
@@ -430,14 +449,16 @@ def _search_workspace_files(
     candidates: list[Path] = []
     for root in resolved_roots:
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIR_NAMES and not d.startswith("."))
+            dirnames[:] = sorted(d for d in dirnames if d.casefold() not in SKIP_DIR_NAMES and not d.startswith("."))
             for fname in sorted(filenames):
                 fpath = Path(dirpath) / fname
+                if fname.startswith(".") or fname.casefold() in PRIVATE_NOTE_NAMES or fpath.is_symlink():
+                    continue
                 if fpath.suffix.lower() not in ALLOWED_NOTE_EXTENSIONS:
                     continue
                 try:
                     resolved_file = fpath.resolve()
-                    if not resolved_file.is_relative_to(root):
+                    if not resolved_file.is_relative_to(root) or not resolved_file.is_file():
                         continue
                     if resolved_file.stat().st_size > MAX_NOTE_FILE_BYTES:
                         continue
@@ -1072,10 +1093,12 @@ def run_self_tests() -> bool:
             disk_res = registry.execute("get_disk_space", {"scope": "system"})
             assert disk_res.ok and disk_res.output["total_gb"] > 0 and disk_res.output["free_gb"] >= 0
 
-            clip_res = registry.execute("read_clipboard", {"max_chars": 200})
-            assert clip_res.ok and isinstance(clip_res.output["char_count"], int)
+            from unittest.mock import patch
+            with patch.dict(globals(), {"_run_readonly_cmd": lambda *a, **kw: (0, "fixture", "")}):
+                clip_res = registry.execute("read_clipboard", {"max_chars": 200})
+            assert clip_res.ok and clip_res.output["text"] == "fixture"
             print(
-                f"  [Pass 2/7] Telemetry & clipboard OK: "
+                f"  [Pass 2/7] Telemetry & simulated clipboard OK: "
                 f"disk={disk_res.output['free_gb']}GB free, wifi_conn={wifi_res.output['connected']}, "
                 f"batt={batt_res.output.get('percent', 'n/a')}%"
             )

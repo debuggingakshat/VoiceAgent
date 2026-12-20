@@ -399,7 +399,8 @@ def listen_and_endpoint(
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
-    silence_frames_needed = int(silence_threshold_ms / 32.0)
+    base_silence_frames = max(1, int(silence_threshold_ms / 32.0))
+    silence_frames_needed = base_silence_frames
     min_speech_frames = int(min_speech_ms / 32.0)
     max_speech_frames = int(max_turn_sec * (SAMPLE_RATE / FRAME_SIZE))
     max_listen_frames = int(listen_timeout_sec * (SAMPLE_RATE / FRAME_SIZE))
@@ -537,6 +538,10 @@ def listen_and_endpoint(
 
                 continue_energy_ok = (min_rms is None) or (frame_rms >= (min_rms * 0.75))
                 if prob >= threshold and continue_energy_ok:
+                    # A prediction describes only the pause that produced it.
+                    silence_frames_needed = base_silence_frames
+                    turn_predicted_fast = False
+                    turn_prediction_reason = "static_silence_cutoff"
                     speech_frame_count += 1
                     silence_counter = 0
                     last_speech_time = now
@@ -558,8 +563,8 @@ def listen_and_endpoint(
                             partial_txt, speech_frames
                         )
                         if is_complete:
-                            silence_frames_needed = max(
-                                silence_counter, turn_predictor.get_frames_needed(True)
+                            silence_frames_needed = min(
+                                base_silence_frames, max(silence_counter, turn_predictor.get_frames_needed(True))
                             )
                             turn_predicted_fast = True
                             turn_prediction_reason = reason
@@ -584,6 +589,9 @@ def listen_and_endpoint(
                             pre_roll_buffer.clear()
                             speech_frame_count = 0
                             silence_counter = 0
+                            silence_frames_needed = base_silence_frames
+                            turn_predicted_fast = False
+                            turn_prediction_reason = "static_silence_cutoff"
                             if streaming_stt is not None:
                                 streaming_stt.reset()
                             continue
@@ -635,6 +643,7 @@ def listen_and_endpoint(
                         pre_roll_buffer.clear()
                         silence_counter = 0
                         speech_frame_count = 0
+                        silence_frames_needed = base_silence_frames
                         turn_predicted_fast = False
                         turn_prediction_reason = "static_silence_cutoff"
                         if streaming_stt is not None:

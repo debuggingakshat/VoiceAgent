@@ -378,6 +378,7 @@ class ToolRegistry:
         *,
         confirmed: bool = False,
         timeout_sec: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ToolResult:
         """Validate arguments, enforce `SIDE_EFFECT` confirmation, and execute within `timeout_sec`."""
         t0 = time.perf_counter()
@@ -393,7 +394,7 @@ class ToolRegistry:
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        if spec.risk_tier.requires_confirmation and not confirmed:
+        if spec.risk_tier.requires_confirmation and confirmed is not True:
             return ToolResult(
                 tool_name=spec.name,
                 ok=False,
@@ -413,8 +414,12 @@ class ToolRegistry:
         outcome: dict[str, Any] = {}
         err_box: list[BaseException] = []
 
+        expired = threading.Event()
+
         def _invoke() -> None:
             try:
+                if expired.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                    raise RuntimeError("Tool cancelled before dispatch")
                 res = spec.handler(**validated_args)
                 if not isinstance(res, dict):
                     raise TypeError(
@@ -434,6 +439,7 @@ class ToolRegistry:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         if worker.is_alive():
+            expired.set()
             return ToolResult(
                 tool_name=spec.name,
                 ok=False,

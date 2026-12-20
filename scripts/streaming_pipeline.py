@@ -503,17 +503,23 @@ class StreamingPipeline:
                         confirm_fn = confirm_side_effect
 
                         def _guarded_confirm(tool_name: str, tool_args: dict[str, Any]) -> bool:
-                            confirm_gate_active.set()
                             monitor_paused_ack.clear()
-                            if self.play_audio and enable_barge_in and vad is not None:
-                                monitor_paused_ack.wait(timeout=0.25)
+                            confirm_gate_active.set()
                             try:
-                                return confirm_fn(tool_name, tool_args)
+                                if self.play_audio and enable_barge_in and vad is not None:
+                                    if not monitor_paused_ack.wait(timeout=0.25):
+                                        return False
+                                if self.cancel_event.is_set():
+                                    return False
+                                try:
+                                    return confirm_fn(tool_name, tool_args)
+                                finally:
+                                    backend_ref = self.audio_backend
+                                    if backend_ref is not None and backend_ref.is_running():
+                                        backend_ref.clear_capture()
+                                    if vad is not None:
+                                        vad.reset()
                             finally:
-                                if self.audio_backend is not None and self.audio_backend.is_running():
-                                    self.audio_backend.clear_capture()
-                                if vad is not None:
-                                    vad.reset()
                                 confirm_gate_active.clear()
 
                         effective_confirm = _guarded_confirm
