@@ -211,7 +211,8 @@ def run_interruption_trial(
     played_sec = samples_written / sample_rate
     discarded_sec = max(0.0, audio_dur_sec - played_sec)
 
-    if interrupted and t_speech_onset and t_abort_return and t_qualified and t_abort_call:
+    if (interrupted and t_speech_onset is not None and t_abort_return is not None
+            and t_qualified is not None and t_abort_call is not None):
         vad_to_abort_return_ms = (t_abort_return - t_speech_onset) * 1000.0
         qualification_latency_ms = (t_qualified - t_speech_onset) * 1000.0
         hardware_abort_latency_ms = (t_abort_return - t_abort_call) * 1000.0
@@ -253,6 +254,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.trials < 1 or not 0 <= args.volume <= 1:
         parser.error("Use positive --trials and --volume between 0 and 1.")
+    if args.log_file.exists():
+        parser.error("Log already exists. Choose a new --log-file.")
     args.log_file.parent.mkdir(parents=True, exist_ok=True)
 
     print("=====================================================================")
@@ -345,7 +348,7 @@ def main() -> None:
         time.sleep(0.05)
 
     # Save structured JSONL log
-    with open(args.log_file, "w", encoding="utf-8") as f:
+    with open(args.log_file, "x", encoding="utf-8") as f:
         for r in results:
             f.write(json.dumps(r) + "\n")
     print(f"\nSaved structured benchmark records to: {args.log_file}")

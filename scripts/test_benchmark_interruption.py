@@ -31,6 +31,20 @@ class InterruptionBenchmarkTests(unittest.TestCase):
         stream.close.assert_called_once()
         return row
 
+    def test_zero_clock_origin(self):
+        with patch.object(bench.time, "perf_counter", return_value=0.0):
+            self.assertEqual(self.trial(1, True)["vad_to_abort_return_ms"], 0.0)
+
+    def test_existing_log_rejected_before_loading(self):
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "results.jsonl"
+            log.write_text("previous")
+            with patch.object(bench.sys, "argv", ["bench", "--log-file", str(log)]), \
+                 patch.object(bench, "load_piper_voice", side_effect=AssertionError), \
+                 self.assertRaises(SystemExit):
+                bench.main()
+            self.assertEqual(log.read_text(), "previous")
+
     def test_partial_frame_qualifies(self):
         row = self.trial(1, True)
         self.assertEqual(row["frames_evaluated"], 5)
