@@ -9,11 +9,23 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import sounddevice as sd
 
+import audio_backend as audio
+
 from audio_backend import StandardSoundDeviceBackend, resolve_audio_device
 from detect_speech import FRAME_SIZE, listen_and_endpoint
 
 
 class RouteRecoveryTests(unittest.TestCase):
+    def test_force_standard_bypasses_platform_defaults(self):
+        for platform in ("linux", "win32", "darwin"):
+            with self.subTest(platform=platform), patch.object(audio.sys, "platform", platform), \
+                    patch.object(audio, "WebRTCAEC3Backend") as webrtc, \
+                    patch.object(audio, "StandardSoundDeviceBackend") as standard:
+                backend = audio.get_audio_backend(device=2, force_sounddevice=True)
+                webrtc.assert_not_called()
+                standard.assert_called_once_with(sample_rate=16000, device=2)
+                self.assertIs(backend, standard.return_value)
+
     def test_lookup_does_not_reset_other_streams_or_guess_zero(self):
         with patch.object(sd, "_terminate") as terminate, patch.object(
             sd, "query_devices", side_effect=sd.PortAudioError("offline")

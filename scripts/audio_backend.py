@@ -511,7 +511,9 @@ def get_audio_backend(
     force_webrtc: bool = False,
 ) -> AudioBackend:
     """Factory selecting the optimal hardware audio driver for the platform."""
-    if sys.platform == "darwin" and not force_sounddevice and not force_webrtc:
+    if force_sounddevice:
+        return StandardSoundDeviceBackend(sample_rate=16000, device=device)
+    if sys.platform == "darwin" and not force_webrtc:
         for rate in (48000, 16000):
             try:
                 return CoreAudioVPIOBackend(sample_rate=16000, playback_rate=rate)
