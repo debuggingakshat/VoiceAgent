@@ -1,0 +1,79 @@
+# Audio and conversation architecture
+
+## Live conversation
+
+```mermaid
+flowchart TD
+    Mic[Microphone] --> IO[Duplex backend with echo cancellation when available]
+    IO --> VAD[Silero speech detection at 16 kHz]
+    VAD --> STT[Rolling Whisper requests on localhost]
+    VAD --> End[Turn prediction and silence timer]
+    STT --> End
+    End --> Turn[Finalize transcript and handle corrections]
+    Turn --> Chat[Local Qwen via Ollama]
+    Turn --> KB[Optional transcript retrieval]
+    KB --> Chat
+    Chat --> Tools[Optional tools and action confirmation]
+    Tools --> Chat
+    Turn --> Resume[Resume saved reply on request]
+    Resume --> Piper
+    Chat --> Piper[Cori Medium in process at 22050 Hz]
+    Piper --> Queue[Resample and queue output]
+    Queue --> IO
+    IO --> Speakers[Speakers]
+    VAD --> Monitor[During playback classify user speech]
+    Monitor -->|Lower volume, restore or cancel| Queue
+```
+
+## Paired replay
+
+```mermaid
+flowchart LR
+    WAV[Frozen WAV] --> Gate[Fixed silence decision]
+    Gate --> ASR[Batch Whisper request]
+    ASR --> LLM[Qwen]
+    LLM --> Full[Wait for full reply and synthesize all audio]
+    LLM --> Stream[Synthesize phrases during generation]
+    Full --> Output[Standard output callback]
+    Stream --> Output
+    Output --> Measure[Timestamp first signal and mute buffer]
+```
+
+Each replay runs the two paths separately in alternating order. The [report](../benchmark/results/SUMMARY.md) explains the timing boundaries, excluded trials and cache effects.
+
+## Design decisions
+
+## 1. Turn prediction and streaming
+Live mode uses an 800 ms base silence threshold. When speech patterns and partial text suggest a complete thought, the predictor can shorten the wait to 288 ms. Streaming lets Piper speak a phrase while Qwen continues writing.
+
+## 2. Echo cancellation
+On macOS the default [CoreAudio VPIO bridge](../src/audio/coreaudio_vpio.c) reduces speaker audio captured by the microphone. The standard sounddevice fallback lacks this processing. Use headphones if the agent hears itself.
+
+## 3. Volume and cancellation
+When the listener speaks, the agent lowers playback gain toward 25% over 50 ms by default. A confirmed interruption requests a 12 ms fade to reduce clicks. Queued samples and device buffering affect when the listener hears silence.
+
+## 4. Acknowledgements and interruptions
+- During playback, detected speech lowers the volume to 25%. A local transcription of the first 320 ms can trigger an early interruption.
+- The default sustained-speech threshold rounds to 20 frames (640 ms). If the preview recognizes an acknowledgement such as “yeah” before that cutoff, the same burst gets up to 10 more frames (960 ms total). A completed burst can still trigger a lexical interruption. The next burst starts with the original threshold.
+- During playback, an isolated “uh” shorter than 320 ms restores volume without counting as agreement. A longer hesitation or a distinct “huh?” can still interrupt.
+- Short acknowledgements can be mistranscribed. A late or missing preview leaves the ordinary threshold in effect.
+
+## 5. Resuming an interrupted reply
+- A short pause request such as “Yeah, but hold on” preserves the interrupted reply. A new question clears it.
+- “Continue” or “Go on” sends the saved remainder directly to Piper, with up to three words of overlap. The cutoff is estimated from playback progress. Only text already generated can be resumed.
+- Run `uv run python scripts/test_conversational_resumption.py` to measure warm synthesis time to first audio with playback disabled. This excludes device latency and does not measure time saved relative to an LLM request.
+
+## 6. Spoken corrections
+The rule-based parser handles patterns such as “Paris ... wait no, Tokyo” before sending the request to Qwen. Use `--disfluency-mode off` to keep the original text.
+
+## 7. Persistent audio
+The default session reuses the audio backend across turns. Startup calibration estimates the room noise floor. Use `--min-rms` to override it, or choose wake-word or push-to-talk activation.
+
+## 8. Tools and timers
+The [tool registry](../scripts/local_tools.py) checks arguments before dispatch. Read operations can access the clipboard and workspace notes. Opening an application or URL and adding a reminder require spoken confirmation. Use `--no-tools` to disable tools.
+
+## 9. File transcription
+[Audio ingestion](../scripts/audio_ingest.py) converts recordings to mono 16 kHz audio. The [chunker](../scripts/audio_chunker.py) splits long recordings near pauses for Whisper. The launcher offers transcript export and indexing separately.
+
+## 10. Transcript questions
+[Transcript retrieval](../scripts/transcript_rag.py) searches a local SQLite index using BM25 keyword ranking and optional vector similarity when a supported embedding model is available. Qwen receives matching excerpts. Check generated answers and timestamps against the original recording.

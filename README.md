@@ -1,482 +1,101 @@
 # VoiceAgent
 
-[![Platform: Apple Silicon](https://img.shields.io/badge/Platform-Apple%20Silicon%20(M--Series)-black?logo=apple)](https://www.apple.com)
-[![Python: 3.13](https://img.shields.io/badge/Python-3.13-blue?logo=python)](https://www.python.org/)
-[![Package Manager: uv](https://img.shields.io/badge/Environment-uv-purple)](https://docs.astral.sh/uv/)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
-VoiceAgent is a local English voice assistant for Apple Silicon Macs. It supports spoken conversation, interruptions, local tools, transcription and questions about saved transcripts. After setup, local inference needs no paid API or internet connection. Some optional actions, such as opening a URL, can use the network.
+**An English voice assistant that runs locally on Apple Silicon Macs.** Speak, interrupt a reply, then ask the assistant to continue. You can also transcribe a recording and ask questions about it using a local transcript index.
 
-In [20 warm paired replays](benchmark/results/SUMMARY.md), phrase streaming reduced median estimated response onset from **2.119 s to 1.765 s**. Both modes waited for 1,216 ms of silence. This test measured a muted output callback. Live conversations use adaptive timing and a different audio path.
+[Setup](docs/setup.md) · [Architecture](docs/architecture.md) · [Command reference](docs/usage.md) · [Tests](docs/testing.md) · [Benchmark report](benchmark/results/SUMMARY.md)
 
-## Architecture Overview
+| Tested platform | Runtime | Inference | License |
+|---|---|---|---|
+| macOS on Apple Silicon | Python 3.13 · uv | Whisper · Qwen · Piper | [GPL-3.0-or-later](LICENSE) |
 
-### Live conversation
+## Start a conversation
 
-```mermaid
-flowchart TD
-    Mic[Microphone] --> IO[Duplex backend with echo cancellation when available]
-    IO --> VAD[Silero speech detection at 16 kHz]
-    VAD --> STT[Rolling Whisper requests on localhost]
-    VAD --> End[Turn prediction and silence timer]
-    STT --> End
-    End --> Turn[Finalize transcript and handle corrections]
-    Turn --> Chat[Local Qwen via Ollama]
-    Turn --> KB[Optional transcript retrieval]
-    KB --> Chat
-    Chat --> Tools[Optional tools and action confirmation]
-    Tools --> Chat
-    Turn --> Resume[Resume saved reply on request]
-    Resume --> Piper
-    Chat --> Piper[Cori Medium in process at 22050 Hz]
-    Piper --> Queue[Resample and queue output]
-    Queue --> IO
-    IO --> Speakers[Speakers]
-    VAD --> Monitor[During playback classify user speech]
-    Monitor -->|Lower volume, restore or cancel| Queue
+Follow the [installation guide](docs/setup.md) once to build whisper.cpp, install the locked Python dependencies and verify the model downloads. Allow microphone access for your terminal. The first session below disables tools so you can try conversation without enabling local actions.
+
+```bash
+OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live --no-tools
 ```
 
-### Task 1 paired replay
+1. Ask **“How do tides work?”** and wait for speech to begin.
+2. Say **“Hold on”** while the assistant is speaking. Once it stops, say **“Continue.”**
+3. Say **“Goodbye”** or press **Ctrl+C** to end the session.
+
+Resumption uses the generated text saved at interruption and may repeat up to three words. If the agent hears its own voice, check the selected audio backend and try headphones.
+
+### Other entry points
+
+```bash
+# Open the interactive launcher
+uv run --frozen python scripts/run_agent.py
+
+# Transcribe a file without prompting to save or index it
+uv run --frozen python scripts/run_agent.py --transcribe "/path/to/meeting.m4a" --no-save-prompt
+
+# Ask questions about a transcript you previously indexed
+uv run --frozen python scripts/run_agent.py --live --use-last-transcript --no-tools
+```
+
+## How a turn works
 
 ```mermaid
 flowchart LR
-    WAV[Frozen WAV] --> Gate[Fixed silence decision]
-    Gate --> ASR[Batch Whisper request]
-    ASR --> LLM[Qwen]
-    LLM --> Full[Wait for full reply and synthesize all audio]
-    LLM --> Stream[Synthesize phrases during generation]
-    Full --> Output[Standard output callback]
-    Stream --> Output
-    Output --> Measure[Timestamp first signal and mute buffer]
+    Mic[Microphone] --> VAD[Silero VAD]
+    VAD --> STT[Whisper base.en]
+    STT --> Agent[Turn coordinator]
+    Agent --> LLM[Qwen via Ollama]
+    LLM --> Chunk[Text chunker]
+    Chunk --> TTS[Piper with Cori Medium]
+    TTS --> Audio[Playback queue]
+    Audio --> Speakers[Speakers]
+    VAD --> Monitor[Interruption monitor]
+    Monitor -->|Lower volume, resume or stop| Audio
 ```
 
-Each replay runs the two paths separately in alternating order. The [report](benchmark/results/SUMMARY.md) explains the timing boundaries, excluded trials and cache effects.
+The [coordinator](scripts/run_agent.py) combines speech detection with partial transcripts to decide when to answer. The [streaming pipeline](scripts/streaming_pipeline.py) sends early phrases to Piper while Qwen generates the rest. Piper runs inside the Python process. Whisper and Ollama listen locally on ports 8080 and 11434.
 
-## Key Engineering Highlights
+During playback, the microphone stays active. A brief acknowledgement such as “yeah” can lower the volume temporarily. An interruption such as “stop” cancels playback. Short or ambiguous utterances can be misclassified. See [turn detection and resumption](docs/architecture.md) for the thresholds and failure cases.
 
-### 1. Turn prediction and streaming
-Live mode uses an 800 ms base silence threshold. When speech patterns and partial text suggest a complete thought, the predictor can shorten the wait to 288 ms. Streaming lets Piper speak a phrase while Qwen continues writing.
+## What the benchmarks measure
 
-### 2. Echo cancellation
-On macOS the default [CoreAudio VPIO bridge](src/audio/coreaudio_vpio.c) reduces speaker audio captured by the microphone. The standard sounddevice fallback lacks this processing. Use headphones if the agent hears itself.
+On an Apple M3, streaming reached the first output signal earlier in **19 of 20** warm paired replays. Each pair used the same recorded input and a fixed 1,216 ms silence threshold. The sequential path waited for a complete response before playback. The streaming path overlapped generation and synthesis.
 
-### 3. Volume and cancellation
-When the listener speaks, the agent lowers playback gain toward 25% over 50 ms by default. A confirmed interruption requests a 12 ms fade to reduce clicks. Queued samples and device buffering affect when the listener hears silence.
+| Estimated response onset | Median | p95 |
+|---|---:|---:|
+| Sequential | 2,119 ms | 2,443 ms |
+| Phrase streaming | 1,765 ms | 1,875 ms |
 
-### 4. Two-Tier Semantic Backchannel vs. Barge-In Discrimination
-- During playback, detected speech lowers the volume to 25%. A local transcription of the first 320 ms can trigger an early interruption.
-- The default sustained-speech threshold rounds to 20 frames (640 ms). If the preview recognizes an acknowledgement such as “yeah” before that cutoff, the same burst gets up to 10 more frames (960 ms total). A completed burst can still trigger a lexical interruption. The next burst starts with the original threshold.
-- During playback, an isolated “uh” shorter than 320 ms restores volume without counting as agreement. A longer hesitation or a distinct “huh?” can still interrupt.
-- Short acknowledgements can be mistranscribed. A late or missing preview leaves the ordinary threshold in effect.
+The median saving **within a pair** was 316.6 ms. Timing starts at the last active input window and ends at the first signal in a muted output callback. Speaker latency is excluded. Live mode uses adaptive endpointing and rolling recognition, so these numbers describe the replay configuration only.
 
-### 5. Zero-LLM Conversational Resumption & Overlap Rewind
-- A short pause request such as “Yeah, but hold on” preserves the interrupted reply. A new question clears it.
-- “Continue” or “Go on” sends the saved remainder directly to Piper, with up to three words of overlap. The cutoff is estimated from playback progress. Only text already generated can be resumed.
-- Run `uv run python scripts/test_conversational_resumption.py` to measure warm synthesis time to first audio with playback disabled. This excludes device latency and does not measure time saved relative to an LLM request.
+The [initial 800 ms run](benchmark/results/task1_cori_800.jsonl) yielded 17 usable pairs. Two endpoints cut speech short and one transcript was rejected. Both runs and their exclusions are in the [methodology and results](benchmark/results/SUMMARY.md).
 
-### 6. Spoken corrections
-The rule-based parser handles patterns such as “Paris ... wait no, Tokyo” before sending the request to Qwen. Use `--disfluency-mode off` to keep the original text.
+In a [separate interruption test](benchmark/results/task2_cori_callback.jsonl), all ten scripted interruptions triggered an abort and both noise bursts were ignored. Median time from the first qualifying speech decision to the abort call returning was **266 ms**. Physical silence can occur later.
 
-### 7. Persistent audio
-The default session reuses the audio backend across turns. Startup calibration estimates the room noise floor. Use `--min-rms` to override it, or choose wake-word or push-to-talk activation.
+### Verify the published numbers
 
-### 8. Tools and timers
-The [tool registry](scripts/local_tools.py) checks arguments before dispatch. Read operations can access the clipboard and workspace notes. Opening an application or URL and adding a reminder require spoken confirmation. Use `--no-tools` to disable tools.
-
-### 9. File transcription
-[Audio ingestion](scripts/audio_ingest.py) converts recordings to mono 16 kHz audio. The [chunker](scripts/audio_chunker.py) splits long recordings near pauses for Whisper. The launcher offers transcript export and indexing separately.
-
-### 10. Transcript questions
-[Transcript retrieval](scripts/transcript_rag.py) searches a local SQLite index using BM25 keyword ranking and optional vector similarity when a supported embedding model is available. Qwen receives matching excerpts. Check generated answers and timestamps against the original recording.
-
-## Hardware & Software Stack
-
-| Component | Technology | Role / Latency |
-|---|---|---|
-| **Platform** | macOS on Apple Silicon (primary verified target); Linux/Windows HAL bridge ready (pending physical hardware test) | Cross-platform HAL (`AudioBackend`) |
-| **Language & Tooling** | Python 3.13.16 + [`uv`](https://docs.astral.sh/uv/) | Fast package resolution and execution |
-| **Echo Cancellation (AEC)** | Apple CoreAudio VPIO (macOS) / WebRTC AEC3 + miniaudio (Linux/Windows/`--force-webrtc`) | Hardware VPIO or native C++ software AEC3 |
-| **Speech Detection (VAD)** | [Silero VAD v6.2.1](https://github.com/snakers4/silero-vad/tree/v6.2.1) ONNX | 32 ms frames |
-| **Speech-to-Text (STT)** | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `base.en` | Persistent whisper-server process on localhost |
-| **Language Model (LLM)** | [Ollama](https://ollama.ai) (`qwen3:4b-instruct`) | Streaming token generator |
-| **Speech Synthesis (TTS)** | [Piper TTS](https://github.com/OHF-Voice/piper1-gpl) (`cori-med.onnx`) | Local British English synthesis at 22,050 Hz |
-
----
-
-## Installation & Setup
-
-### Prerequisites
-1. **Apple Silicon Mac** running macOS. Allow microphone access for your terminal or IDE when prompted.
-2. **Xcode Command Line Tools**: `xcode-select --install`
-3. **CMake** (for whisper.cpp build): `brew install cmake`
-4. **uv** (Python package manager): `curl -LsSf https://astral.sh/uv/install.sh | sh`
-5. **Ollama**: Download from [ollama.com](https://ollama.com) or install via `brew install ollama`.
-
-### Step 1: Clone Repository & Sync Dependencies
-```bash
-git clone https://github.com/debuggingakshat/VoiceAgent.git
-cd VoiceAgent
-uv sync --locked
-```
-
-### Step 2: Build whisper.cpp & Download Base Model
-```bash
-mkdir -p external
-git clone https://github.com/ggml-org/whisper.cpp.git external/whisper.cpp
-cd external/whisper.cpp
-git switch --detach v1.9.5
-cmake -B build
-cmake --build build -j --config Release
-sh ./models/download-ggml-model.sh base.en
-echo 'a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002  models/ggml-base.en.bin' | shasum -a 256 -c -
-cd ../..
-```
-
-### Step 2b (Optional on macOS; Required for `--force-webrtc` / Linux / Windows): WebRTC AEC3 Software Bridge
-On Apple Silicon macOS, `VoiceAgent` uses built-in Apple CoreAudio VPIO hardware AEC by default (`src/audio/coreaudio_vpio.c`). For Linux/Windows systems or to test WebRTC AEC3 on macOS via `--force-webrtc`, stage the standalone WebRTC AEC3 and `miniaudio` C/C++ sources under `external/` (`scripts/webrtc_aec3.py` compiles `src/audio/CMakeLists.txt` automatically on first use):
+From the project root, Python 3.13 can summarize the checked-in records without models or audio hardware.
 
 ```bash
-mkdir -p external/miniaudio
-curl -sSLf -o external/miniaudio/miniaudio.h \
-  https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h
-curl -sSLf -o external/miniaudio/LICENSE \
-  https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/LICENSE
-
-git clone https://github.com/Enaium/webrtc-aec3.git external/webrtc-aec3
-git -C external/webrtc-aec3 switch --detach 4252234fc2101396d30820ada8c9fc28050cc697
-
-# Build and run non-hardware verification checks
-cmake -S src/audio -B src/audio/build -DCMAKE_BUILD_TYPE=Release
-cmake --build src/audio/build -j
-uv run python scripts/test_webrtc_aec3.py
+python3 scripts/report_pairs.py benchmark/results/task1_cori_1216.jsonl
+python3 scripts/report_pairs.py benchmark/results/task1_cori_800.jsonl
 ```
 
-### Step 3: Download Neural TTS & VAD Models
-```bash
-mkdir -p models/piper models/vad
+For a new run, follow the [replay instructions](docs/testing.md). New fixtures use Cori by default. The original input voice was unrecorded, so new audio will differ.
 
-# Silero VAD v6.2.1 ONNX model
-curl -fL -o models/vad/silero_vad.onnx \
-  https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.1/src/silero_vad/data/silero_vad.onnx
-echo '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3  models/vad/silero_vad.onnx' | shasum -a 256 -c -
-```
+## Privacy and operational limits
 
-Download [Bryce Beattie’s original Cori Medium](#cori-medium) and its matching configuration. Keep both files together. The checksums below identify the pair tested with VoiceAgent.
+- Local inference needs no paid API after setup. Initial installation and model downloads require network access. An already-running Ollama server retains its own settings.
+- Live sessions can write audio under `recordings/` and telemetry under `logs/`. Saved transcripts and the local search index live under `transcripts/`. These directories are Git-ignored. Review files before sharing them.
+- Tools are enabled by default. They can read local information, including clipboard contents. Opening URLs or apps and creating reminders require confirmation. Use `--no-tools` to disable them.
+- macOS uses CoreAudio voice processing when available. The standard fallback lacks echo cancellation. The [optional WebRTC bridge](docs/setup.md#optional-webrtc-echo-cancellation) has been tested on macOS. Physical Linux and Windows audio paths remain unverified.
 
-```bash
-curl -fL -o models/piper/cori-med.onnx https://sfo3.digitaloceanspaces.com/bkmdls/cori-med.onnx
-curl -fL -o models/piper/cori-med.onnx.json https://sfo3.digitaloceanspaces.com/bkmdls/cori-med.onnx.json
-shasum -a 256 -c - <<'EOF'
-1899f98e5fb8310154f3c2973f4b8a929ba7245e722b3d3a85680b833d95f10d  models/piper/cori-med.onnx
-4e4e862c06be95e268cb2edeb18eed39b4fc51c515d808ed3c51404f20e96fea  models/piper/cori-med.onnx.json
-EOF
-```
-
-Both files should report `OK`. Test synthesis locally without playing audio.
-
-```bash
-uv run --frozen python scripts/synthesize_speech.py --no-play "Hello from Cori."
-```
-
-At voice startup, the loader checks both files and validates the configuration. For Cori, it also compares both SHA-256 checksums above. A mismatch can mean an incomplete download, a modified configuration or a different release. Restore the matching pair using the URLs above. Keep custom voices under distinct filenames with the JSON next to the model (for example, `custom.onnx` and `custom.onnx.json`). For other voices, the loader checks the model interface and configuration, but cannot establish that two structurally compatible files came from the same release.
-
-To select another reply voice, pass `--piper-model PATH` to `run_agent.py` or `run_benchmark.py`. Standalone synthesis uses `--model PATH`. For paired benchmarks, reuse the same input WAVs when changing the reply voice.
-
-### Step 4: Pull Local LLM Model
-Open the Ollama app or run `ollama serve` in a separate terminal. With the server running, download and verify the local model.
-```bash
-ollama pull qwen3:4b-instruct
-ollama list
-```
-Live mode attempts to start and warm Ollama unless you pass `--no-warm-llm`.
-
-### Step 5: Verify Environment
-
-The environment check imports Python audio dependencies. It does not verify models or open a device. Check the hashes above, confirm Qwen appears in the model list and run the muted synthesis check before live use.
-```bash
-uv run --offline --frozen python scripts/check_environment.py
-uv run --offline --frozen python scripts/run_agent.py --help
-```
-
----
-
-## Running VoiceAgent
-
-### Offline startup
-
-Complete setup once while online, including Python dependencies, native builds and all model downloads. From the project root, start a local conversation with:
-
-```bash
-OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live
-```
-
-The startup banner names the requested audio backend. Check the selected backend when the session opens. If it falls back to standard sounddevice, use headphones.
-
-Keep loopback available for Whisper (port 8080) and Ollama (port 11434). The flag `--offline` applies to uv. The environment variable applies to an Ollama server started by this command. It does not reconfigure an existing server or block network access for other tools. If model warm-up fails, check `ollama list` for `qwen3:4b-instruct` and inspect the startup message before relying on live replies.
-
-### Interactive Launcher Menu (Recommended)
-Launch the interactive `↑`/`↓` arrow-key menu:
-```bash
-uv run python scripts/run_agent.py
-```
-
-- **Option 1 (`Live Voice Agent`)** — Highlighted initially; starts full-duplex spoken conversation with startup `[1/4]–[4/4]` model pre-warming. Speak naturally through headphones or built-in speakers (hardware AEC is enabled by default).
-- **Option 2 (`Audio File Transcription`)** — Press `↓` then `Enter`:
-  - Press `Enter` on an empty prompt to open the native **macOS Finder** audio picker (`osascript`, with `tkinter` fallback), **or** drag-and-drop / paste any audio file path, **or** type `'back'`/`'cancel'`.
-  - After progressive `[MM:SS / MM:SS]` transcription completes (or partial capture on `Ctrl+C`), formatted output and telemetry print to the terminal and ask `Save transcript to .txt file? [y/N]:` followed by `Index transcript for Voice Q&A? [y/N]:` before looping back to the launcher menu (switching directly to **Live Voice Agent** carries over an indexed recording).
-
-### Direct CLI Shortcuts
-```bash
-# Bypass the menu and start Live Voice Agent directly
-uv run python scripts/run_agent.py --live
-
-# Live Voice Agent with wake-word gating, Push-to-Talk, or tools disabled
-uv run python scripts/run_agent.py --live --wake-word "hey agent"
-uv run python scripts/run_agent.py --live --ptt
-uv run python scripts/run_agent.py --live --no-tools
-
-# Open the file picker / drag-and-drop prompt directly
-uv run python scripts/run_agent.py --transcribe
-
-# Transcribe a specific file directly, optionally exporting subtitles, cleaning disfluencies, or summarizing
-uv run python scripts/run_agent.py --transcribe "/path/to/recording.m4a"
-uv run python scripts/run_agent.py --transcribe "/path/to/recording.m4a" --format srt --clean-disfluencies --summarize --no-save-prompt
-uv run python scripts/transcribe_file.py "/path/to/recording.m4a" --no-save-prompt
-
-# Talk to your recordings: ground Live Voice Agent in the latest indexed transcript or a specific KB/transcript file
-uv run python scripts/run_agent.py --live --use-last-transcript
-uv run python scripts/run_agent.py --live --kb "transcripts/meeting_transcript.txt"
-
-# Inspect or search the local SQLite transcript index directly
-uv run python scripts/transcript_rag.py --list
-uv run python scripts/transcript_rag.py --search "echo cancellation"
-```
-
-### Graceful Shutdown & Resource Cleanup
-- **Spoken Exit (Live Mode):** Say *"exit"*, *"quit"*, *"bye"*, or *"goodbye"* (tolerant of leading filler like *"Okay, done, exit"*, while ignoring negations such as *"Don't exit"*).
-- **Keyboard Interrupt / Inactivity:** Press `Ctrl+C` at any prompt or allow the `--listen-timeout-sec` (`20.0 s` default) inactivity timer to expire. `VoiceAgentCoordinator` closes the persistent `AudioBackend`, shuts down active `TimerManager` daemon threads, and terminates any auto-started `whisper-server` process via `atexit`.
-- **Releasing Resident Ollama Memory:** If you started `ollama serve` separately (or Ollama's background app kept the model pinned across `keep_alive: 10m`), unload just the model with:
-  ```bash
-  ollama stop qwen3:4b-instruct
-  ```
-
-### Reading live timings
-
-The scorecard tracks endpoint delay, transcription, first model text and first synthesized audio. These stages can overlap. Live playback timing is a software estimate. A microphone or independent recorder is needed to measure physical onset.
-
-## Command-Line Configuration
-
-The coordinator supports granular tuning via flags:
-
-```bash
-uv run python scripts/run_agent.py [OPTIONS]
-```
-
-| Flag | Default | Description |
-|---|---|---|
-| `--piper-model PATH` | `models/piper/cori-med.onnx` | Reply voice with matching adjacent JSON configuration. |
-| `--live` | `False` | Bypass the interactive launcher menu and start Live Voice Agent directly. |
-| `--transcribe [PATH]` | `None` | Bypass the menu and transcribe `PATH` directly (or open Finder/path prompt if `PATH` omitted). |
-| `--no-save-prompt` | `False` | Print file transcript + telemetry in terminal without prompting to save or index for Voice Q&A. |
-| `--format` | `txt` | Transcript display/export format (`txt`, `srt`, or `vtt`) for audio file transcription. |
-| `--clean-disfluencies` | `False` | Apply deterministic `DisfluencyParser` self-correction cleanup across transcribed file chunks. |
-| `--summarize` | `False` | Generate an opt-in local Qwen summary alongside the file transcript (saved as companion `_summary.txt` on `.srt`/`.vtt`). |
-| `--kb` | `None` | Ground Live Voice Agent turns in an indexed recording name, transcript `.txt`/`.md`/`.srt`/`.vtt`, or SQLite `.index.db`. |
-| `--use-last-transcript` | `False` | Ground Live Voice Agent in the most recently indexed recording from `transcripts/.index.db`. |
-| `--no-warm-llm` | `False` | Skip `[4/4]` Ollama startup auto-start and system-prompt KV cache pre-warming. |
-| `--silence-ms` | `800.0` | Base silence duration (ms) to declare turn completion. |
-| `--dynamic-endpointing` / `--no-dynamic-endpointing` | `True` | Fast 288ms turn prediction on complete clauses. |
-| `--stream-tts` / `--no-stream-tts` | `True` | Pipelined sentence-chunked streaming TTS. |
-| `--phrase-tts` / `--no-phrase-tts` | `True` | Ultra-low latency 3–5 word Chunk-1 phrase streaming (`TextChunker`). |
-| `--stream-stt` / `--no-stream-stt` | `True` | Overlapped chunked speech-to-text recognition. |
-| `--barge-in` / `--no-barge-in` | `True` | Live full-duplex interruption listening during playback. |
-| `--interruption-watermark-ms` | `96.0` | Pre-playback speech threshold in ms. A non-default value also overrides the active barge-in threshold. |
-| `--ducking` / `--no-ducking` | `True` | Begin lowering volume after one detected speech frame (32 ms) during playback. CoreAudio VPIO also attenuates queued audio. Other backends apply gain to future writes. |
-| `--ducking-gain` | `0.25` | Playback volume multiplier while ducked (0.25 = 25% gain). |
-| `--interruption-threshold` | `0.62` | Silero VAD probability threshold for barge-in detection during playback. |
-| `--barge-in-watermark-ms` | `650.0` | Base sustained speech threshold in ms, rounded to 32 ms frames. A recognized acknowledgement can extend it by 320 ms. |
-| `--max-history-turns` | `3` | Maximum conversation turns retained in working memory. |
-| `--listen-timeout-sec` | `20.0` | Inactivity timeout (seconds) before ending an idle listening loop. |
-| `--lexical-backchannel` | `True` | Micro-STT burst classification for continuers vs aborts. |
-| `--anchor-word-count` | `3` | Words to rewind during conversational overlap resumption. |
-| `--disfluency-mode` | `normalize` | Resolution mode: `normalize` (Mode A), `steering` (Mode B), `hybrid`, or `off`. |
-| `--force-webrtc` | `False` | Force cross-platform WebRTC AEC3 + `miniaudio` backend instead of macOS CoreAudio VPIO. |
-| `--persistent-audio` / `--no-persistent-audio` | `True` | Keep one initialized `AudioBackend` stream running across all conversational turns. |
-| `--ambient-calibration` / `--no-ambient-calibration` | `True` | Measure ~300 ms room baseline at session start for adaptive RMS noise-floor gating. |
-| `--min-rms` | `None` | Explicit minimum RMS energy floor gate alongside VAD (skips startup calibration). |
-| `--wake-word` | `None` | Optional wake phrase (e.g., `"hey agent"`) gating idle listening before LLM turns. |
-| `--ptt` | `False` | Enable `Space`/`Enter` Push-to-Talk activation instead of continuous idle listening. |
-| `--tools` / `--no-tools` | `True` | Enable allowlisted local utility tools, background timers, and confirmation-gated macOS actions. |
-| `--verbose`, `-v` | `False` | Display raw token metrics, chunk logs, and debug frames. |
-
----
-
-## Verification & Test Battery Suite
-
-Run unit tests first. Some standalone scripts below require local models, microphone access or speakers and may play audio.
+## Development
 
 ```bash
 uv run --offline --frozen python -m unittest discover -s scripts
+uv run --offline --frozen python scripts/run_agent.py --help
 ```
 
-```bash
-# Acoustic ducking & two-tier interruption state machine
-uv run python scripts/test_audio_ducking.py
-
-# Micro-STT continuer vs. abort command classification
-uv run python scripts/test_backchannel_classification.py
-
-# Full-duplex continuer recovery, abort & 3-word overlap rewind
-uv run python scripts/test_backchannel_discrimination.py
-
-# Conversational disfluency self-correction & latency benchmark
-uv run python scripts/test_disfluency_repair.py
-
-# Apple CoreAudio VPIO hardware echo cancellation
-uv run python scripts/test_aec_hardware.py
-
-# Cross-platform WebRTC AEC3 room simulation & HAL verification
-uv run python scripts/test_webrtc_aec3.py
-
-# Raised-cosine click-free audio fade-out & pop elimination
-uv run python scripts/test_click_free_fade.py
-
-# Pre-playback turn collision & carryover buffer
-uv run python scripts/test_turn_collision.py
-
-# Persistent duplex stream lifecycle, ~300ms ambient RMS gate, wake-word & PTT modes
-uv run python scripts/test_persistent_audio.py
-uv run python scripts/detect_speech.py --test-dsp
-uv run python scripts/run_agent.py --test-menu
-
-# Runaway LLM repetition detector & socket stall watchdog
-uv run python scripts/test_runaway_defense.py
-
-# Allowlisted local tool schemas, macOS utilities, confirmation gate & disfluency dispatch
-uv run python scripts/local_tools.py --test
-uv run python scripts/builtin_tools.py --test
-uv run python scripts/chat_with_ollama.py --test-tools
-uv run python scripts/test_local_tools.py
-
-# Audio file transcription pipeline, Silero scan, opt-in export, subtitles & PTY menu
-uv run python scripts/test_transcribe_file.py
-uv run python scripts/transcribe_file.py --test
-
-# Local SQLite transcript RAG index, hybrid BM25+vector latency, subtitles & live Voice Q&A citations
-uv run python scripts/transcript_rag.py --test
-uv run python scripts/test_transcript_rag.py
-```
-
----
-
-## Reproducible Benchmarks & Sanitized Timing Results
-
-Sanitized JSON Lines datasets and methodology notes for both tasks live under [benchmark/results/](benchmark/results/SUMMARY.md).
-
-### Reproduce Offline Comparison & Live Benchmarks
-
-A fixture is a saved WAV that plays the user's part. Keep the same files for both runs. Historical Task 1 results used Lessac Medium for replies. The original fixture generator also defaulted to Lessac, but it allowed overrides and saved no per-file voice record. Legacy inputs are therefore labeled unknown.
-
-New sets default to Cori Medium. The generator records the input model, configuration, prompt manifest and WAV hashes in a local `fixtures.json`. The runner checks the manifest and audio against that record and logs reply identity separately. Use `--model` during generation to select the input voice and `--piper-model` during benchmarking to select the reply voice. To create a separate set, supply a fresh `--output-dir` under `recordings/` and pass that same directory as `--audio-dir` to both runs.
-
-```bash
-# Report warm Cori trials from sanitized records
-uv run python scripts/report_pairs.py benchmark/results/task1_cori_1216.jsonl
-uv run python scripts/report_pairs.py benchmark/results/task1_cori_800.jsonl
-
-# Historical Lessac comparison
-uv run python scripts/compare_benchmarks.py \
-  --baseline benchmark/results/task1_baseline.jsonl \
-  --optimized benchmark/results/task1_streaming_optimized.jsonl
-
-# Generate once on a fresh checkout. Skip generation when reusing existing inputs.
-uv run python scripts/prepare_benchmark_audio.py
-# Use fresh log names. Private logs include transcripts and responses.
-uv run python scripts/benchmark_pairs.py --silence-ms 1216 --log local-data/replay1216.jsonl
-uv run python scripts/report_pairs.py local-data/replay1216.jsonl
-
-# Component ablation & Task 2 interruption benchmarks
-uv run python scripts/compare_stt_engines.py
-uv run python scripts/benchmark_streaming_stt.py
-uv run python scripts/compare_chunking_modes.py
-uv run python scripts/benchmark_turn_prediction.py
-uv run python scripts/benchmark_interruption.py --volume 0
-```
-
-### Summary of Measured Results (Apple Silicon M3)
-
-The Lessac baseline uses a reconstructed estimate. The four component experiments below also predate Cori. Their gains overlap and cannot be added. Task 2 measures an abort call returning, not the instant a listener hears silence.
-
-| Benchmark Suite | Sample Size | Baseline | Optimized / Measured | Improvement / Outcome | Raw Record |
-|---|---:|---:|---:|---:|---|
-| **Task 1 Cori, 1,216 ms endpoint** | 20/20 pairs | 2,119 ms median / 2,443 ms p95 | 1,765 ms median / 1,875 ms p95 | Earlier on 19/20 | [paired replay](benchmark/results/task1_cori_1216.jsonl) |
-| **Task 1 Cori, 800 ms endpoint, initial run** | 17/20 pairs | 1,679 ms median / 1,917 ms p95 | 1,327 ms median / 1,626 ms p95 | Two early endpoints and one rejected transcript | [initial replay](benchmark/results/task1_cori_800.jsonl) |
-| **Historical Lessac first turn (estimated)** | `1` | `4,602.6 ms` | `1,497.8 ms` | **`-67.5%`** (`-3,104.8 ms`) | [`task1_baseline.jsonl`](benchmark/results/task1_baseline.jsonl) |
-| **Historical Lessac warm `800 ms` cutoff** | `19` | `1.76 s` $p50$ / `2.21 s` $p95$ | `1.72 s` $p50$ / `1.86 s` $p95$ | **`-350.0 ms` ($p95$ `-15.8%`)** | [`task1_streaming_optimized.jsonl`](benchmark/results/task1_streaming_optimized.jsonl) |
-| **Opt 1: Persistent `whisper-server`** | `10` | `507.5 ms` $p50$ | `205.4 ms` $p50$ | **`-59.5%`** (`10/10` exact match) | [`ablation_stt_cli_vs_server.jsonl`](benchmark/results/ablation_stt_cli_vs_server.jsonl) |
-| **Opt 2: Overlapped `StreamingSTT`** | `10` | `146.4 ms` $p50$ | `0.01 ms` $p50$ (`0.02` $p95$) | Residual wait after endpoint | [`ablation_streaming_stt.jsonl`](benchmark/results/ablation_streaming_stt.jsonl) |
-| **Opt 3: Phrase TTS (Chunk 1)** | `10` | `877.4 ms` $p50$ | `353.3 ms` $p50$ (`402.0` $p95$) | **`-59.7%`** modeled token delay plus synthesis | [`ablation_phrase_tts.jsonl`](benchmark/results/ablation_phrase_tts.jsonl) |
-| **Opt 4: Dynamic `TurnPredictor`** | `20` | `800.0 ms` static | `288.0 ms` $p50$ (`430.4` mean) | **`-64.0%`** $p50$ (`5/20` retained full wait) | [`ablation_turn_prediction.jsonl`](benchmark/results/ablation_turn_prediction.jsonl) |
-| **Task 2: Cori, muted PortAudio callback** | `12` | `—` | **`266.33 ms` median** (`275.13 ms` p95), VAD decision to abort return | **`10/10` aborts, `2/2` noise bursts ignored** | [Trials](benchmark/results/task2_cori_callback.jsonl) · [Method and limits](benchmark/results/SUMMARY.md) |
-
-Task 1 Cori latency estimates run from the last active input window to the first signal in a muted output callback. They exclude hardware playback latency. Compare modes within a row. The second experiment changed both endpointing and transcript handling. See [method and limits](benchmark/results/SUMMARY.md).
-
-The [historical Lessac measurements](benchmark/results/SUMMARY.md) include selected live turns of 832.7–981.0 ms. For “Continue”, the automated median synthesis TTFA was 27.8 ms. Live resumption took 953.9–1,101.7 ms end to end, including speech endpointing and transcription. Remeasure with Cori before comparing voices.
-
----
-
-## Platform Scope & Known Limits
-
-- **Primary Target (macOS Apple Silicon):** Full end-to-end live hardware capture, `CoreAudio VPIO` acoustic echo cancellation (`src/audio/coreaudio_vpio.c`), Metal-accelerated `whisper.cpp`, and `/usr/bin/afconvert` multi-format ingest are built and live-tested on macOS (Apple Silicon M-Series).
-- **Linux / Windows HAL Bridge:** Cross-platform `WebRTC AEC3 + miniaudio` (`src/audio/webrtc_aec3.cpp`, activated automatically on non-macOS hosts or via `--force-webrtc`) and `ffmpeg` ingest (`scripts/audio_ingest.py`) compile cleanly and pass synthetic room simulation on macOS (`39.2 dB` ERLE), while physical Linux (ALSA/PipeWire) and Windows (WASAPI) microphone hardware paths remain untested.
-- **macOS-Scoped Utilities:** Local tools `open_macos_app`, `add_macos_reminder` (`osascript`), `get_battery_status` (`pmset`), `get_wifi_status` (`ipconfig`/`networksetup`), and the native Finder file dialog assume `darwin`.
-- **Wireless headsets** can change profiles when the microphone opens. Device and codec delay are outside the replay measurements.
-
-## Repository Structure
-
-```text
-VoiceAgent/
-├── benchmark/
-│   ├── prompts.json                      # 20-interaction canonical evaluation manifest
-│   └── results/                          # Sanitized Task 1 & Task 2 JSONL logs + SUMMARY.md
-├── scripts/
-│   ├── benchmark_pairs.py                # Matched warm replay with muted output
-│   ├── report_pairs.py                   # Validate pairs and export timing fields
-│   ├── run_agent.py                      # Interactive launcher, full-duplex coordinator, wake-word & PTT modes
-│   ├── streaming_pipeline.py             # LLM and TTS workers with interruption monitoring
-│   ├── audio_backend.py                  # Cross-platform HAL (CoreAudio VPIO / WebRTC AEC3)
-│   ├── coreaudio_vpio.py                 # Apple CoreAudio VPIO hardware AEC bindings
-│   ├── webrtc_aec3.py                    # Cross-platform WebRTC AEC3 + miniaudio bindings
-│   ├── audio_dsp.py                      # Raised-cosine click-free fade & ducking DSP
-│   ├── audio_ingest.py                   # Multi-format WAV & macOS afconvert 16 kHz normalizer
-│   ├── audio_chunker.py                  # Pause-aware Silero VAD long-audio chunker (<= 28s)
-│   ├── transcribe_file.py                # Long-audio Whisper runner, .srt/.vtt/summary export & Finder UX
-│   ├── transcript_rag.py                 # Local SQLite transcript index, Ollama embeddings & hybrid BM25 search
-│   ├── backchannel_detector.py           # Micro-STT burst continuer classifier
-│   ├── conversational_resumption.py      # 3-word overlap rewind engine
-│   ├── disfluency_repair.py              # Cognitive disfluency & self-correction parser
-│   ├── detect_speech.py                  # Silero VAD endpointing, ambient calibration & RMS energy gate
-│   ├── turn_predictor.py                 # Dynamic 288ms prosodic/syntactic turn predictor
-│   ├── transcribe_audio.py               # Whisper.cpp persistent server interface
-│   ├── chat_with_ollama.py               # Streaming Ollama client, tool-call loop & KV cache pre-warm
-│   ├── local_tools.py                    # Zero-shell allowlisted ToolRegistry & Ollama JSON schema contract
-│   ├── builtin_tools.py                  # Built-in macOS utility tools & background TimerManager
-│   ├── synthesize_speech.py              # Piper neural speech synthesis
-│   ├── test_transcript_rag.py            # End-to-end Voice RAG recall, latency, citation & subtitle battery
-│   └── test_*.py                         # Security, disfluency, tool-call & audio verification suites
-├── src/
-│   └── audio/
-│       ├── CMakeLists.txt                # Cross-platform CMake build for WebRTC AEC3 bridge
-│       ├── coreaudio_vpio.c              # Native C AudioUnit VoiceProcessingIO implementation
-│       ├── miniaudio_impl.c              # Isolated C11 miniaudio translation unit
-│       └── webrtc_aec3.cpp               # Native C++ WebRTC AEC3 + miniaudio duplex bridge
-├── models/                               # Local model weights (Git-ignored)
-│   ├── piper/                            # Piper ONNX voices
-│   └── vad/                              # Silero VAD ONNX model
-├── pyproject.toml                        # Project configuration and pinned dependencies
-└── uv.lock                               # Deterministic dependency lockfile
-```
-
----
+Start with the [audio backend](scripts/audio_backend.py), [native audio bridges](src/audio/), [transcription client](scripts/transcribe_audio.py), [Ollama client](scripts/chat_with_ollama.py) or [paired benchmark runner](scripts/benchmark_pairs.py). Some standalone tests use real audio devices. See the [testing guide](docs/testing.md) before running them.
 
 ## License & Attribution
 
