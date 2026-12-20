@@ -112,7 +112,7 @@ For a new run, follow the [replay instructions](docs/testing.md). New fixtures u
 - Local inference needs no paid API after setup. Initial installation and model downloads require network access. An already-running Ollama server retains its own settings.
 - Live sessions can write audio under `recordings/` and telemetry under `logs/`. Saved transcripts and the local search index live under `transcripts/`. These directories are Git-ignored. Review files before sharing them.
 - Tools are enabled by default. They can read local information, including clipboard contents. Opening URLs or apps and creating reminders require confirmation. Use `--no-tools` to disable them.
-- macOS uses CoreAudio voice processing when available. The standard fallback lacks echo cancellation. The [optional WebRTC bridge](docs/setup.md#optional-webrtc-echo-cancellation) has been tested on macOS. Physical Linux and Windows audio paths remain unverified.
+- Apple Silicon macOS is the tested platform. On Windows and Linux, the audio backend attempts to use the [WebRTC AEC3 and miniaudio bridge](docs/setup.md#optional-webrtc-echo-cancellation) for echo cancellation. We tested this bridge on macOS. Windows and Linux builds and live audio remain unverified. The standard fallback lacks echo cancellation.
 
 ## Development
 
