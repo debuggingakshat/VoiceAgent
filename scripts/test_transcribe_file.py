@@ -132,7 +132,7 @@ def test_1_30min_ram_endurance_chunking(voice: PiperVoice) -> bool:
     assert plan.skipped_silence_sec >= 350.0, f"Expected >= 350s skipped silence, got {plan.skipped_silence_sec:.1f}s"
     for prev, nxt in zip(plan.chunks, plan.chunks[1:]):
         assert 0.0 <= prev.start_sec < prev.end_sec <= nxt.start_sec
-    print("  [PASS] 30-minute endurance chunking verified under 5.0 s with zero word chops!")
+    print("  [PASS] 30-minute endurance chunking verified under 5.0 s with ordered, non-overlapping chunks.")
     return True
 
 

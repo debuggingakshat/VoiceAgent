@@ -608,6 +608,9 @@ def transcribe_wav_chunks(
             if engine not in engines:
                 engines.append(engine)
 
+            # Separate passages may intentionally repeat the same words.
+            if chunk.preceding_silence_sec > DEFAULT_PARAGRAPH_PAUSE_SEC:
+                guard.reset()
             final_text, was_filtered = guard.apply(candidate_text, no_speech_prob=nsp)
             tc = TranscribedChunk(
                 chunk_index=chunk.chunk_index,
@@ -721,6 +724,7 @@ def format_telemetry_summary(result: FileTranscriptionResult) -> str:
         ),
         f"Elapsed:     {result.elapsed_sec:.2f} s (VAD scan: {scan_s:.2f} s | Whisper: {stt_s:.2f} s)",
         f"Speed:       {result.realtime_multiplier:.2f}x real-time",
+        f"Filtered:    {sum(c.was_filtered for c in result.chunks)} chunks",
         f"Word count:  {result.word_count:,} words",
         f"Engine(s):   {engines}",
     ]
@@ -792,8 +796,17 @@ def save_transcript_txt(text: str, destination: Path) -> Path:
     """Write assembled plain-text or subtitle transcript as UTF-8 to `destination`."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     payload = text.rstrip() + "\n" if text.strip() else ""
-    destination.write_text(payload, encoding="utf-8")
-    return destination
+    for number in range(1, 10001):
+        path = destination if number == 1 else destination.with_name(
+            f"{destination.stem}_{number}{destination.suffix}"
+        )
+        try:
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(payload)
+        except FileExistsError:
+            continue
+        return path
+    raise FileExistsError(f"No available export name for {destination}")
 
 
 def prompt_and_save_transcript(
@@ -817,7 +830,7 @@ def prompt_and_save_transcript(
         transcripts_dir=transcripts_dir,
         output_format=fmt,
     )
-    output_fn(f"Destination if saved: {default_path}")
+    output_fn(f"Suggested filename (numbered if taken): {default_path}")
     try:
         raw_reply = input_fn(f"Save transcript to .{fmt} file? [y/N]: ")
     except (EOFError, KeyboardInterrupt):
@@ -833,8 +846,8 @@ def prompt_and_save_transcript(
         else:
             saved = save_transcript_txt(assembled, default_path)
             if summary_text:
-                sum_path = default_path.with_name(f"{default_path.stem}_summary.txt")
-                save_transcript_txt(summary_text, sum_path)
+                sum_path = saved.with_name(f"{saved.stem}_summary.txt")
+                sum_path = save_transcript_txt(summary_text, sum_path)
                 output_fn(f"Saved summary to: {sum_path}")
         output_fn(f"Saved transcript to: {saved}")
         return saved
