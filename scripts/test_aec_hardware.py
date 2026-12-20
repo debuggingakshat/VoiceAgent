@@ -61,7 +61,7 @@ def main() -> None:
         running = backend.is_running()
     onset = metrics.get("t_playback_onset")
     active = [(p, power) for t, p, power in vad.frames if onset is not None and t >= onset]
-    duration = backend.written / SAMPLE_RATE
+    duration = backend.written / backend.playback_rate
     coverage = len(active) * FRAME_SIZE / SAMPLE_RATE
     print(f"Submitted {duration:.2f}s, monitored {coverage:.2f}s, pending {pending} samples")
     if (not running or duration < 1 or coverage < duration * 0.9 or not active

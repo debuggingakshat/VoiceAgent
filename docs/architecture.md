@@ -18,7 +18,7 @@ flowchart TD
     Turn --> Resume[Resume saved reply on request]
     Resume --> Piper
     Chat --> Piper[Cori Medium in process at 22050 Hz]
-    Piper --> Queue[Resample and queue output]
+    Piper --> Queue[Resample and queue output at 48 kHz on preferred VPIO route]
     Queue --> IO
     IO --> Speakers[Speakers]
     VAD --> Monitor[During playback classify user speech]
@@ -48,6 +48,10 @@ Live mode uses an 800 ms base silence threshold. When speech patterns and partia
 
 ## 2. Echo cancellation
 On macOS the default [CoreAudio VPIO bridge](../src/audio/coreaudio_vpio.c) reduces speaker audio captured by the microphone. The standard sounddevice fallback lacks this processing. Use headphones if the agent hears itself.
+
+VPIO requests 48 kHz for both directions. If initialization fails, the factory retries VPIO at 16 kHz. The streaming path resamples each Cori phrase once before splitting it into writes. Playback queues count native frames, while resumption tracks the original Cori samples. At 48 kHz the 256 ms queue threshold is 12,288 frames and a 12 ms fade is 576 frames.
+
+The microphone path filters the 48 kHz signal before keeping every third sample. Filter history carries across reads and resets when capture is cleared. This supplies 512 samples per 32 ms to Silero and keeps Whisper input at 16 kHz. The filter adds 1 ms of signal delay.
 
 ## 3. Volume and cancellation
 When the listener speaks, the agent lowers playback gain toward 25% over 50 ms by default. A confirmed interruption requests a 12 ms fade to reduce clicks. Queued samples and device buffering affect when the listener hears silence.

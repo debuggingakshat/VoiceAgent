@@ -78,7 +78,7 @@ from synthesize_speech import (
     sanitize_text_for_tts,
     synthesize_and_play,
 )
-from audio_backend import AudioBackend, active_audio_session, get_audio_backend
+from audio_backend import AudioBackend, active_audio_session, get_audio_backend, playback_blocks, queue_limit
 from backchannel_detector import BackchannelDetector
 from transcribe_audio import transcribe
 from transcribe_file import (
@@ -740,15 +740,13 @@ class VoiceAgentCoordinator:
 
         with active_audio_session(active_backend, keep_open=True):
             deadline = time.perf_counter() + len(audio) / sample_rate + 0.2
-            for offset in range(0, len(audio), 1024):
-                # Long spoken prompts can exceed the native four-second queue.
-                while active_backend.playback_queued() > 4096:
+            for block, rate, _ in playback_blocks(active_backend, audio, sample_rate):
+                while active_backend.playback_queued() > queue_limit(active_backend):
                     if not active_backend.is_running() or time.perf_counter() >= deadline:
                         active_backend.clear_playback()
                         return False
                     time.sleep(0.01)
-                block = audio[offset : offset + 1024]
-                if active_backend.write_speaker(block, source_rate=sample_rate) <= 0:
+                if active_backend.write_speaker(block, source_rate=rate) <= 0:
                     active_backend.clear_playback()
                     return False
             while active_backend.playback_queued() > 0:

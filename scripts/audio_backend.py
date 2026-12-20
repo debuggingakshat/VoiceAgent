@@ -16,10 +16,12 @@ from collections import deque
 from collections.abc import Generator
 from contextlib import contextmanager
 import sys
+from math import gcd
 from threading import Lock
 from typing import Any
 
 import numpy as np
+from scipy.signal import firwin, lfilter, resample_poly
 
 try:
     from coreaudio_vpio import CoreAudioVPIO
@@ -44,6 +46,28 @@ def _resample_float32_linear(audio: np.ndarray, source_rate: int, target_rate: i
     t_src = np.linspace(0.0, 1.0, n_src, endpoint=False, dtype=np.float32)
     t_tgt = np.linspace(0.0, 1.0, n_tgt, endpoint=False, dtype=np.float32)
     return np.interp(t_tgt, t_src, audio).astype(np.float32)
+
+
+def playback_blocks(backend: AudioBackend, audio: np.ndarray, rate: int) -> Generator[tuple[np.ndarray, int, int], None, None]:
+    """Convert a complete phrase once, then retain source counts for resumption."""
+    if isinstance(backend, CoreAudioVPIOBackend):
+        samples = backend.prepare_playback(audio, rate)
+        output_rate = backend.playback_rate
+    else:
+        samples, output_rate = audio, rate
+    size = max(1, round(1024 * output_rate / rate))
+    previous = 0
+    for start in range(0, len(samples), size):
+        block = samples[start:start + size]
+        end = start + len(block)
+        source_end = len(audio) if end == len(samples) else round(end * rate / output_rate)
+        yield block, output_rate, source_end - previous
+        previous = source_end
+
+
+def queue_limit(backend: AudioBackend) -> int:
+    """Maintain a 256 ms high-water mark in native speaker frames."""
+    return round(backend.playback_rate * 0.256) if isinstance(backend, CoreAudioVPIOBackend) else 4096
 
 
 class AudioBackend(ABC):
@@ -144,12 +168,28 @@ def active_audio_session(
 class CoreAudioVPIOBackend(AudioBackend):
     """macOS hardware-accelerated VoiceProcessingIO driver."""
 
-    def __init__(self, sample_rate: int = 16000) -> None:
+    def __init__(self, sample_rate: int = 16000, *, playback_rate: int = 48000) -> None:
+        if sample_rate <= 0 or (sample_rate != playback_rate and (sample_rate, playback_rate) != (16000, 48000)):
+            raise ValueError("VPIO requires a 1:1 or 3:1 capture ratio")
         self.sample_rate = sample_rate
-        self.vpio = CoreAudioVPIO(sample_rate=sample_rate)
+        self.playback_rate = playback_rate
+        self._ratio = playback_rate // sample_rate
+        # Preserve filter history across VAD frames. Delay is 48 samples (1 ms).
+        self._taps = firwin(97, 7500, fs=48000).astype(np.float32)
+        self._state = np.zeros(len(self._taps) - 1, dtype=np.float32)
+        self.vpio = CoreAudioVPIO(sample_rate=playback_rate)
 
     def start(self) -> None:
+        self._state.fill(0)
         self.vpio.start()
+
+    def prepare_playback(self, audio: np.ndarray, source_rate: int) -> np.ndarray:
+        if source_rate == self.playback_rate or not len(audio):
+            return audio
+        factor = gcd(source_rate, self.playback_rate)
+        converted = resample_poly(audio, self.playback_rate // factor, source_rate // factor)
+        # Interpolation can overshoot full scale between valid source samples.
+        return np.clip(converted, -1.0, 1.0, out=converted)
 
     def set_render_gain(self, gain: float, ramp_ms: float) -> bool:
         self.vpio.set_playback_gain(gain, ramp_ms)
@@ -161,7 +201,7 @@ class CoreAudioVPIOBackend(AudioBackend):
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
         if len(audio) == 0:
             return 0
-        audio = _resample_float32_linear(audio, source_rate=source_rate, target_rate=self.sample_rate)
+        audio = self.prepare_playback(audio, source_rate)
         if len(audio) == 0:
             return 0
 
@@ -179,19 +219,31 @@ class CoreAudioVPIOBackend(AudioBackend):
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         try:
-            return self.vpio.read_mic(num_samples, blocking=blocking)
+            if self._ratio == 1 or num_samples <= 0:
+                return self.vpio.read_mic(num_samples, blocking=blocking)
+            count = num_samples if blocking else min(num_samples, self.mic_available())
+            out = np.zeros(num_samples, dtype=np.float32)
+            if count:
+                # Bound native reads so a large request cannot wait beyond ring capacity.
+                for start in range(0, count, 4096):
+                    end = min(count, start + 4096)
+                    raw = self.vpio.read_mic((end - start) * self._ratio, blocking=blocking)
+                    filtered, self._state = lfilter(self._taps, [1.0], raw, zi=self._state)
+                    out[start:end] = filtered[::self._ratio]
+            return out
         except Exception as err:
             print(f"\033[1;93m⚠️ [AUDIO DISCONNECT] CoreAudio VPIO read failed ({err}). Handling gracefully.\033[0m")
             return np.zeros(num_samples, dtype=np.float32)
 
     def mic_available(self) -> int:
-        return self.vpio.mic_available()
+        return self.vpio.mic_available() // self._ratio
 
     def clear_playback(self, fade_ms: float = 12.0) -> None:
         self.vpio.clear_playback(fade_ms=fade_ms)
 
     def clear_capture(self) -> None:
         self.vpio.clear_capture()
+        self._state.fill(0)
 
     def playback_queued(self) -> int:
         return self.vpio.playback_queued()
@@ -200,7 +252,7 @@ class CoreAudioVPIOBackend(AudioBackend):
         return self.vpio.is_running()
 
     def get_name(self) -> str:
-        return "Apple CoreAudio AUVoiceProcessing (Hardware AEC)"
+        return f"Apple CoreAudio AUVoiceProcessing (Hardware AEC, {self.playback_rate} Hz)"
 
     def close(self) -> None:
         self.vpio.close()
@@ -439,10 +491,11 @@ def get_audio_backend(
 ) -> AudioBackend:
     """Factory selecting the optimal hardware audio driver for the platform."""
     if sys.platform == "darwin" and not force_sounddevice and not force_webrtc:
-        try:
-            return CoreAudioVPIOBackend(sample_rate=16000)
-        except Exception as err:
-            print(f"[HAL Warning] Failed to initialize CoreAudio VPIO: {err}. Falling back to standard backend.")
+        for rate in (48000, 16000):
+            try:
+                return CoreAudioVPIOBackend(sample_rate=16000, playback_rate=rate)
+            except Exception as err:
+                print(f"[HAL Warning] VPIO initialization at {rate} Hz failed: {err}")
 
     if force_webrtc or sys.platform in ("linux", "win32"):
         try:

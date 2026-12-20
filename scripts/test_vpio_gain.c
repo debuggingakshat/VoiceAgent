@@ -29,6 +29,11 @@ int main(void) {
     for (int i = 1; i < 192; ++i) assert(out[i] <= out[i - 1]);
     assert(ring_buffer_write(speaker, in, 1) == 1);
     assert(ring_buffer_read(speaker, out, 1) == 1 && out[0] == 1.0f);
+    g_vpio.sample_rate = 48000;
+    assert(ring_buffer_write(speaker, in, 4096) == 4096);
+    vpio_clear_playback();
+    assert(ring_buffer_read(speaker, out, 4096) == 576);
+    assert(out[575] == 0.0f);
     ring_buffer_destroy(speaker);
     return 0;
 }

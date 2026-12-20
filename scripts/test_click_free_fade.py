@@ -183,7 +183,7 @@ def test_4_streaming_pipeline_abort_latency(voice: PiperVoice) -> bool:
     backend.start()
     assert backend.write_speaker(np.zeros_like(raw_audio[:2048]), source_rate=voice.config.sample_rate) > 0
     initial_queued = backend.playback_queued()
-    assert initial_queued > 192
+    assert initial_queued > round(backend.playback_rate * 0.012)
     print(f"  • Initial active playback queue: {initial_queued} samples")
 
     # Measure cancel execution latency
@@ -199,7 +199,7 @@ def test_4_streaming_pipeline_abort_latency(voice: PiperVoice) -> bool:
             assert pending.get_nowait() is None, "Stale content survived cancellation"
 
     assert abort_latency_ms <= 15.0, f"Abort latency {abort_latency_ms:.2f} ms exceeded 15.0 ms target!"
-    assert post_cancel_queued <= 192, f"Expected <= 192 samples remaining in queue, got {post_cancel_queued}"
+    assert post_cancel_queued <= round(backend.playback_rate * 0.012)
     assert pipeline.cancel_event.is_set(), "Pipeline cancel_event was not set!"
 
     backend.stop()

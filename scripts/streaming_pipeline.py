@@ -50,7 +50,7 @@ from detect_speech import (
     SileroVAD,
     is_impulsive_transient,
 )
-from audio_backend import AudioBackend, active_audio_session, get_audio_backend
+from audio_backend import AudioBackend, active_audio_session, get_audio_backend, playback_blocks, queue_limit
 from audio_dsp import apply_gain_ramp
 from backchannel_detector import ClassificationResult, BackchannelDetector, get_default_backchannel_detector
 from piper_loader import PiperModelError, load_piper_voice, speech_text
@@ -1055,16 +1055,12 @@ class StreamingPipeline:
                             phrases.append(audio_float)
                             played_chunks.append(dict(text=sent, total_samples=len(audio_float),
                                                       samples_played=0, completed=False))
-                            offset = 0
-                            chunk_size = 1024
-                            while offset < len(audio_float) and not self.cancel_event.is_set():
-                                while backend.playback_queued() > 4096 and not self.cancel_event.is_set():
+                            for blk, rate, source_count in playback_blocks(backend, audio_float, self.sample_rate):
+                                while backend.playback_queued() > queue_limit(backend) and not self.cancel_event.is_set():
                                     time.sleep(0.01)
 
                                 if self.cancel_event.is_set():
                                     break
-
-                                blk = audio_float[offset : offset + chunk_size]
 
                                 # Dynamic audio ducking / smooth gain ramping (Stage 20.1)
                                 if not self._render_gain:
@@ -1074,7 +1070,7 @@ class StreamingPipeline:
                                             blk,
                                             start_gain=self.current_playback_gain,
                                             end_gain=self.target_playback_gain,
-                                            sample_rate=self.sample_rate,
+                                            sample_rate=rate,
                                             ramp_ms=ramp_dur,
                                         )
                                     elif abs(self.current_playback_gain - 1.0) > 1e-4:
@@ -1083,15 +1079,14 @@ class StreamingPipeline:
                                 with self._speaker_lock:
                                     if self.cancel_event.is_set():
                                         break
-                                    frames = backend.write_speaker(blk, source_rate=self.sample_rate)
+                                    frames = backend.write_speaker(blk, source_rate=rate)
                                     if frames <= 0:
                                         self.cancel()
                                         raise RuntimeError("Speaker backend accepted no audio")
                                     # Backend acceptance is a proxy, not acoustic onset.
                                     if metrics["t_playback_onset"] is None:
                                         metrics["t_playback_onset"] = time.perf_counter()
-                                    writes.append((len(phrases) - 1, len(blk), frames))
-                                offset += len(blk)
+                                    writes.append((len(phrases) - 1, source_count, frames))
 
                         # Wait for the software queue to drain. Device output can still be pending.
                         while not self.cancel_event.is_set() and backend.playback_queued() > 0:

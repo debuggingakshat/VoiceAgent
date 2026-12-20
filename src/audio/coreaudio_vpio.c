@@ -16,7 +16,7 @@
 #include <pthread.h>
 #include <AudioToolbox/AudioToolbox.h>
 
-#define RING_BUFFER_CAPACITY (64 * 1024) // 64K samples (~4 seconds at 16 kHz)
+#define RING_BUFFER_CAPACITY (64 * 1024) // 1.37 s at 48 kHz, 4.10 s at 16 kHz
 
 typedef struct {
     float data[RING_BUFFER_CAPACITY];
@@ -222,9 +222,6 @@ int vpio_init(int sample_rate) {
         return -1;
     }
 
-    ring_buffer_init(&g_vpio.playback_ring);
-    ring_buffer_init(&g_vpio.capture_ring);
-
     AudioComponentDescription desc;
     desc.componentType = kAudioUnitType_Output;
     desc.componentSubType = kAudioUnitSubType_VoiceProcessingIO;
@@ -334,6 +331,8 @@ int vpio_init(int sample_rate) {
         return -10;
     }
 
+    ring_buffer_init(&g_vpio.playback_ring);
+    ring_buffer_init(&g_vpio.capture_ring);
     g_vpio.is_initialized = 1;
     g_vpio.is_running = 0;
     pthread_mutex_unlock(&g_vpio.state_lock);
@@ -423,7 +422,7 @@ void vpio_fade_and_clear_playback(int fade_samples) {
 }
 
 void vpio_clear_playback(void) {
-    vpio_fade_and_clear_playback(192); // Default ~12ms at 16kHz
+    vpio_fade_and_clear_playback(g_vpio.sample_rate * 12 / 1000);
 }
 
 void vpio_clear_capture(void) {
