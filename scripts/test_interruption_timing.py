@@ -164,6 +164,15 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(len(m["interruption_audio_frames"]), 15)
         self.assertEqual(m["interruption_transcript"], "stop")
 
+    def test_split_stop_recovers_after_oh_preview(self):
+        # A single low-probability frame splits the onset from a 320 ms preview.
+        m = self.sustained([1] * 3 + [0] + [1] * 10, ["", "Oh.", "Stop."])
+        self.assertEqual(self.calls, [3 * 512, 10 * 512, 14 * 512])
+        self.assertTrue(m["recovered_command"])
+        self.assertEqual(m["interruption_transcript"], "Stop.")
+        self.assertEqual(m["interruption_sustained_ms"], 320)
+        self.assertEqual(len(m["interruption_audio_frames"]), 14)
+
     def test_non_command_recovery_falls_back_to_fragment(self):
         m = self.sustained([1] * 4 + [0] + [1] * 5, ["", "uh-uh", "uh"])
         self.assertTrue(m["short_filler_suppressed"])
