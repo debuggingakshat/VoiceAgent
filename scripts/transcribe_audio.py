@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 from urllib.request import Request, urlopen
 import wave
 
@@ -52,17 +52,14 @@ class WhisperServerManager:
     def is_running(self) -> bool:
         """Check if whisper-server is already active and responding on loopback."""
         try:
-            req = Request(self.url)
-            urlopen(req, timeout=0.5)
-            return True
-        except HTTPError:
-            # Server responded with 404/405, meaning the HTTP port is bound and active
-            return True
-        except Exception:
+            req = Request(f"http://{self.host}:{self.port}/health")
+            with urlopen(req, timeout=0.5) as response:
+                return json.loads(response.read(4096)) == {"status": "ok"}
+        except (OSError, ValueError):
             return False
 
-    def ensure_running(self, timeout_sec: float = 4.0) -> bool:
-        """Ensure whisper-server is running, launching it if necessary."""
+    def ensure_running(self, timeout_sec: float = 15.0) -> bool:
+        """Wait for readiness and avoid launching duplicate workers on a slow start."""
         if self.is_running():
             return True
 
@@ -81,20 +78,19 @@ class WhisperServerManager:
             "--suppress-nst",
             "-nth", "0.60",
         ]
-        self.process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        self._owns_process = True
+        if self.process is None or self.process.poll() is not None:
+            self.process = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            self._owns_process = True
 
-        # Wait for port to become active
-        t0 = time.perf_counter()
-        while time.perf_counter() - t0 < timeout_sec:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
             if self.is_running():
                 return True
+            if self.process.poll() is not None:
+                break
             time.sleep(0.08)
-
         return False
 
     def shutdown(self) -> None:
@@ -362,15 +358,17 @@ def transcribe(
         raise TypeError(f"Expected Path or numpy.ndarray, got {type(audio)}")
 
     # Ensure resident whisper-server is active if requested
+    ready = True
     if autostart_server and server_url == DEFAULT_SERVER_URL:
-        manager = get_default_server_manager()
-        manager.ensure_running()
+        ready = get_default_server_manager().ensure_running()
 
     # The CLI and plain JSON responses have no token metadata.
     if token_scores is not None:
         token_scores.clear()
     # Attempt 1: Try persistent whisper-server
     try:
+        if not ready:
+            raise ConnectionRefusedError("Local Whisper service is not ready")
         if token_scores is None:
             raw_text, no_speech_prob = transcribe_via_server(
                 wav_bytes, server_url=server_url, timeout=timeout

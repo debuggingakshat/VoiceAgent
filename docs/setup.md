@@ -86,6 +86,8 @@ OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live
 
 The startup banner names the requested audio backend. Check the selected backend when the session opens. If it falls back to standard sounddevice, use headphones.
 
+If speech recognition falls back to the CLI, check the Whisper build and base.en checksum. With the server running, `curl -fsS http://127.0.0.1:8080/health` should return `{"status":"ok"}`. An HTTP error on the inference route does not confirm readiness.
+
 Keep loopback available for Whisper (port 8080) and Ollama (port 11434). The flag `--offline` applies to uv. The environment variable applies to an Ollama server started by this command. It does not reconfigure an existing server or block network access for other tools. If model warm-up fails, check `ollama list` for `qwen3:4b-instruct` and inspect the startup message before relying on live replies.
 
 ## Optional WebRTC echo cancellation
