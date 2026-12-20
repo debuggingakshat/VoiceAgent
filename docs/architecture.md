@@ -111,4 +111,4 @@ flowchart TD
 A pause longer than 2.5 seconds starts a new repetition history. Within a passage the filter can still suppress intentional repetition. The 28-second chunk target ceiling applies to individual Whisper requests, independently of file duration.
 
 ## 10. Transcript questions
-[Transcript retrieval](../scripts/transcript_rag.py) searches a local SQLite index using BM25 keyword ranking and optional vector similarity when a supported embedding model is available. Qwen receives matching excerpts. Check generated answers and timestamps against the original recording.
+[Transcript retrieval](../scripts/transcript_rag.py) searches a local SQLite index using BM25 keyword ranking and optional vector similarity when a supported embedding model is available. Each index operation closes its database connection after committing or rolling back changes. Qwen receives matching excerpts. Check generated answers and timestamps against the original recording.

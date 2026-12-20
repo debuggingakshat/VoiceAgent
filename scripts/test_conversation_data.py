@@ -6,6 +6,7 @@
 import argparse
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -167,6 +168,26 @@ class ConversationTests(unittest.TestCase):
             path.write_text("orchard")
         result = self.registry.execute("search_workspace_notes", {"query": "orchard"})
         self.assertEqual(result.output["total_matches"], 1)
+
+    def test_index_releases_connections(self):
+        store = TranscriptIndexStore(self.root / "test.db")
+        for phase in ("write", "read", "rollback", "setup"):
+            conn = sqlite3.connect(store.db_path)
+            self.addCleanup(conn.close)
+            with self.subTest(phase=phase), patch("transcript_rag.sqlite3.connect", return_value=conn):
+                if phase == "write":
+                    store.index_recording("test", [{"text": "orchard", "chunk_index": 1}])
+                elif phase == "read":
+                    self.assertEqual(len(store.list_sources()), 1)
+                elif phase == "rollback":
+                    with self.assertRaises(ValueError):
+                        store.update_embeddings("test", {1: [1., 0.], 2: [0., 1.]}, embedding_model="example")
+                else:
+                    with patch.object(store, "_init_schema", side_effect=sqlite3.OperationalError):
+                        with self.assertRaises(sqlite3.OperationalError):
+                            store.index_recording("test", [{"text": "new"}])
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    conn.execute("SELECT 1")
 
     def test_index_update_is_atomic(self):
         store = TranscriptIndexStore(self.root / "test.db")

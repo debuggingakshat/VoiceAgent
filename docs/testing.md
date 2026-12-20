@@ -97,7 +97,7 @@ uv run --offline --frozen python -m unittest discover -s scripts -p test_mic_mon
 uv run --offline --frozen python scripts/turn_predictor.py --test
 ```
 
-These checks use synthetic frames, temporary files and fake actions. They cover pause resets, history, declined and interrupted tool calls, timer cleanup, metadata filtering and SQLite rollback. The built-in utility self-test uses sample clipboard text. The standalone tool and retrieval suites use local models and run their optional Pyrefly step only when it is on PATH. Use the pinned command above for a separate type check.
+These checks use synthetic frames, temporary files and fake actions. They cover pause resets, history, declined and interrupted tool calls, timer cleanup, metadata filtering and SQLite rollback. The index tests verify that each operation closes its connection, including after failed writes and schema initialization errors. The built-in utility self-test uses sample clipboard text. The standalone tool and retrieval suites use local models and run their optional Pyrefly step only when it is on PATH. Use the pinned command above for a separate type check.
 
 The 30-minute fixture checks chunking and memory use. Shorter recordings exercise end-to-end transcription. Neither check measures word accuracy on a full 30-minute conversation.
 
