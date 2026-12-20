@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="1060" viewBox="0 0 840 1060" role="img" aria-labelledby="title desc">
+<title id="title">VoiceAgent system architecture</title>
+<desc id="desc">Microphone audio feeds speech recognition and a concurrent interruption monitor. Recorded files can be indexed in SQLite for retrieval. Qwen streams responses through Piper. Continue reuses saved text. Tools return results to Qwen after validation.</desc>
+<defs>
+  <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#91a8c0"/></marker>
+  <marker id="control" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#fbbc74"/></marker>
+  <style>
+    text {font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 15px; fill: #c7d6e7}
+    .label {font-size: 14px; letter-spacing: 1.4px; font-weight: 700}
+    .name {font-size: 18px; font-weight: 600; fill: #f2f6fc}
+    .link {fill: none; stroke: #91a8c0; stroke-width: 1.7; marker-end: url(#arrow)}
+    .signal {fill: none; stroke: #fbbc74; stroke-width: 1.7; stroke-dasharray: 6 4; marker-end: url(#control)}
+  </style>
+</defs>
+<rect width="840" height="1060" rx="16" fill="#0d1726"/>
+<g transform="translate(26 26)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#8ccaff">01   LIVE AUDIO</text>
+<text x="17" y="55" class="name">Microphone and echo cancellation</text>
+<text x="17" y="81" class="">CoreAudio VPIO or WebRTC AEC3</text>
+<text x="17" y="103" class="">Silero VAD receives 16 kHz mono audio</text>
+</g>
+<g transform="translate(434 26)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#64ddc8">02   RECORDINGS</text>
+<text x="17" y="55" class="name">File ingestion and transcription</text>
+<text x="17" y="81" class="">Decode → split at pauses → Whisper</text>
+<text x="17" y="103" class="">Optional TXT, SRT or VTT export</text>
+</g>
+<g transform="translate(26 198)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#8ccaff">03   SPEECH RECOGNITION</text>
+<text x="17" y="55" class="name">Whisper base.en via whisper.cpp</text>
+<text x="17" y="81" class="">Rolling requests on localhost:8080</text>
+<text x="17" y="103" class="">Speech boundaries and partial transcripts</text>
+</g>
+<g transform="translate(434 198)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#64ddc8">04   TRANSCRIPT RETRIEVAL</text>
+<text x="17" y="55" class="name">Local SQLite index</text>
+<text x="17" y="81" class="">BM25 keyword ranking</text>
+<text x="17" y="103" class="">Optional semantic search via Ollama</text>
+</g>
+<g transform="translate(26 370)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#8ccaff">05   TURN COORDINATOR</text>
+<text x="17" y="55" class="name">Decide when to answer</text>
+<text x="17" y="81" class="">Predict turn end and repair corrections</text>
+<text x="17" y="103" class="">Route questions and resume requests</text>
+</g>
+<g transform="translate(434 370)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#64ddc8">06   RESPONSE GENERATION</text>
+<text x="17" y="55" class="name">Qwen via Ollama on localhost:11434</text>
+<text x="17" y="81" class="">Combine the turn with session history</text>
+<text x="17" y="103" class="">and relevant transcript excerpts</text>
+</g>
+<g transform="translate(26 553)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#fbbc74">07   PLAYBACK CONTROL</text>
+<text x="17" y="55" class="name">Monitor speech while Cori speaks</text>
+<text x="17" y="81" class="">Duck on speech and restore on agreement</text>
+<text x="17" y="103" class="">Cancel on interruption and save the reply</text>
+</g>
+<g transform="translate(434 553)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#c6b4ff">08   LOCAL TOOLS</text>
+<text x="17" y="55" class="name">Validate calls and return results</text>
+<text x="17" y="81" class="">Read local data or schedule a timer</text>
+<text x="17" y="103" class="">Require approval for macOS actions</text>
+</g>
+<g transform="translate(434 746)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#64ddc8">09   SPEECH SYNTHESIS</text>
+<text x="17" y="55" class="name">Phrase chunker and Piper</text>
+<text x="17" y="81" class="">Synthesize while Qwen generates tokens</text>
+<text x="17" y="103" class="">Cori Medium · 22,050 Hz mono</text>
+</g>
+<g transform="translate(26 746)">
+<rect width="380" height="122" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#8ccaff">10   PLAYBACK</text>
+<text x="17" y="55" class="name">Resample and queue audio</text>
+<text x="17" y="81" class="">48 kHz on the preferred VPIO route</text>
+<text x="17" y="103" class="">16 kHz on the WebRTC route</text>
+</g>
+<g transform="translate(26 922)">
+<rect width="380" height="104" rx="10" fill="#142338" stroke="#354963"/>
+<text x="17" y="26" class="label" style="fill:#8ccaff">11   AUDIO OUTPUT</text>
+<text x="17" y="55" class="name">Speakers</text>
+<text x="17" y="81" class="">Playback reference for echo cancellation</text>
+</g>
+<path class="link" d="M216 148V196"/>
+<path class="link" d="M624 148V196"/>
+<text x="637" y="178" class="">Opt-in indexing</text>
+<path class="link" d="M216 320V368"/>
+<path class="link" d="M360 370V344H480V322"/>
+<text x="489" y="350" class="">Query</text>
+<path class="link" d="M624 320V368"/>
+<text x="637" y="350" class="">Retrieved excerpts</text>
+<path class="link" d="M406 431H432"/>
+<path class="link" d="M513 492V551"/>
+<text x="444" y="526" class="">Tool call</text>
+<path class="link" d="M690 553V494"/>
+<text x="701" y="526" class="">Result</text>
+<path class="link" d="M573 492V534H420V808H432"/>
+<text x="437" y="714" class="">Streamed reply</text>
+<path class="link" d="M434 836H408"/>
+<path class="link" d="M216 868V920"/>
+<path class="signal" d="M26 92H12V612H24"/>
+<path class="signal" d="M170 675V744"/>
+<text x="55" y="716" class="" style="fill:#fbbc74">Gain or cancel</text>
+<path class="signal" d="M301 492V517H413V693H672V744"/>
+<text x="220" y="523" class="" style="fill:#fbbc74">Continue</text>
+<text x="462" y="735" class="" style="fill:#fbbc74">Saved sentence or clause</text>
+<path class="link" d="M26 982H5V57H24"/>
+<text x="447" y="947" class="label" style="fill:#8ccaff">DATA AND CONTROL</text>
+<path class="link" d="M447 973H493"/>
+<text x="508" y="978" class="">Audio, text or tool data</text>
+<path class="signal" d="M447 1005H493"/>
+<text x="508" y="1010" class="">Interruption and resumption</text>
+</svg>

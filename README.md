@@ -8,7 +8,41 @@
 
 **Tested on macOS with Apple Silicon.** [Windows and Linux](docs/setup.md#windows-and-linux-validation) are experimental. Native builds and live audio still need testing on both platforms.
 
-[Install](docs/setup.md) · [Commands](docs/usage.md) · [Transcript Q&A](#ask-questions-about-a-recording) · [Architecture](docs/architecture.md) · [Benchmarks](benchmark/results/SUMMARY.md) · [Testing](docs/testing.md) · [Attribution](#license--attribution)
+[Architecture](#system-architecture) · [Quick start](#quick-start) · [Examples](#usage-examples) · [Benchmarks](#performance-benchmarks) · [Testing](#development-and-testing) · [License](#license--attribution)
+
+## System architecture
+
+The microphone stays active while the assistant speaks. The [coordinator](scripts/run_agent.py) decides when to answer, while the [streaming pipeline](scripts/streaming_pipeline.py) monitors incoming speech and can change playback before the next turn begins.
+
+```mermaid
+flowchart TD
+    Mic[Microphone] --> IO[Duplex backend with echo cancellation when available]
+    IO --> VAD[Silero speech detection at 16 kHz]
+    VAD --> STT[Rolling Whisper requests on localhost]
+    VAD --> End[Turn prediction and silence timer]
+    STT --> End
+    End --> Turn[Finalize transcript and handle corrections]
+    Turn --> Chat[Local Qwen via Ollama]
+    Turn --> KB[Optional transcript retrieval]
+    KB --> Chat
+    Chat --> Tools[Validate optional tool requests]
+    Tools -->|Local queries and timers| Dispatch[Check cancellation and dispatch]
+    Tools -->|App, URL or reminder| Gate{Spoken approval}
+    Gate -->|Yes| Dispatch
+    Gate -->|Refused or unclear| EndTools[Disable tools for the rest of this turn]
+    EndTools --> Chat
+    Dispatch --> Chat
+    Turn --> Resume[Resume saved reply on request]
+    Resume --> Piper
+    Chat --> Piper[Cori Medium in process at 22050 Hz]
+    Piper --> Queue[Resample and queue output at 48 kHz on preferred VPIO route]
+    Queue --> IO
+    IO --> Speakers[Speakers]
+    VAD --> Monitor[During playback classify user speech]
+    Monitor -->|Lower volume, restore or cancel| Queue
+```
+
+[Detailed architecture](docs/architecture.md) · [Simplified view](docs/architecture.md#how-a-turn-works) · [File transcription](docs/architecture.md#9-file-transcription) · [Transcript retrieval](docs/architecture.md#10-transcript-questions)
 
 ## Quick start
 
@@ -24,9 +58,15 @@ uv run --offline --frozen python scripts/run_agent.py
 | **Audio File Transcription** | Pick a local file, export text or subtitles, and optionally index it for spoken questions. |
 | **Quit** | Close the launcher. |
 
-Use ↑ and ↓, then Enter. Add [`--compact`](docs/usage.md#compact-display) for a shorter launcher, conversation without latency scorecards and a single transcript at the end of file processing. For a first conversation without access to local tools, use the command below.
+Use ↑ and ↓, then Enter, or type a number when the terminal shows a numbered menu. Add [`--compact`](docs/usage.md#compact-display) for a shorter launcher, conversation without latency scorecards and a single transcript at the end of file processing.
+
+## Usage examples
+
+These examples use a POSIX shell. See the [command reference](docs/usage.md) for all options.
 
 ### Try an interruption
+
+Start a live session with local tools disabled.
 
 ```bash
 OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live --no-tools
@@ -36,7 +76,7 @@ OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live -
 2. Say **“Hold on”** while the assistant is speaking. Once it stops, say **“Continue.”**
 3. Say **“Goodbye”** or press **Ctrl+C** to end the session.
 
-Say “Continue” to resume from a nearby sentence or clause in the saved reply. The agent normally repeats at most 12 words. If the agent hears its own voice, check the selected audio backend and try headphones.
+On resumption, the agent normally repeats at most 12 words. If the agent hears its own voice, check the selected audio backend and try headphones.
 
 ### Transcribe a recording
 
@@ -62,26 +102,7 @@ VoiceAgent uses **retrieval-augmented generation (RAG)** to answer. It searches 
 
 Use [`--kb`](docs/usage.md) to choose a different source. See [how transcript retrieval works](docs/architecture.md#10-transcript-questions).
 
-## How a turn works
-
-```mermaid
-flowchart TD
-    Mic[Microphone] --> VAD[Silero speech detection]
-    VAD --> STT[Whisper transcription]
-    STT --> Turn[Turn coordinator]
-    Turn --> LLM[Qwen via Ollama]
-    LLM --> TTS[Stream phrases to Piper]
-    TTS --> Audio[Playback queue]
-    VAD --> Monitor[Interruption monitor]
-    Monitor -->|Lower volume, restore or stop| Audio
-    Audio --> Speakers[Speakers]
-```
-
-The [coordinator](scripts/run_agent.py) combines speech detection with partial transcripts to decide when to answer. The [streaming pipeline](scripts/streaming_pipeline.py) sends early phrases to Piper while Qwen generates the rest. Piper runs inside the Python process. Whisper and Ollama listen locally on ports 8080 and 11434.
-
-During playback, the microphone stays active. A brief acknowledgement such as “yeah” can lower the volume temporarily. An interruption such as “stop” cancels playback. Short or ambiguous utterances can be misclassified. See [turn detection and resumption](docs/architecture.md) for the thresholds and failure cases.
-
-## What the benchmarks measure
+## Performance benchmarks
 
 On an Apple M3, streaming reached the first output signal earlier in **19 of 20** warm paired replays. Each pair used the same recorded input and a fixed 1,216 ms silence threshold. The sequential path waited for a complete response before playback. The streaming path overlapped generation and synthesis.
 
@@ -115,7 +136,9 @@ For a new run, follow the [replay instructions](docs/testing.md). New fixtures u
 - Tools are enabled by default and can search workspace notes. On macOS they can also read the clipboard. Opening URLs or apps and creating reminders on macOS require confirmation. Use `--no-tools` to disable them.
 - On Windows and Linux, VoiceAgent attempts to use WebRTC AEC3 and miniaudio for echo cancellation. We tested this bridge on macOS only. If the agent falls back to sounddevice, use headphones because that path lacks echo cancellation.
 
-## Development
+## Development and testing
+
+After installing the locked dependencies, run the unit suite and check the launcher options from the repository root.
 
 ```bash
 uv run --offline --frozen python -m unittest discover -s scripts
