@@ -6,7 +6,7 @@ from typing import Any
 from unittest.mock import patch
 
 import numpy as np
-from benchmark_pairs import MutedOutput, StandardSoundDeviceBackend
+from benchmark_pairs import prepare_services, MutedOutput, StandardSoundDeviceBackend
 from report_pairs import METRICS, distribution, group, public_row
 
 
@@ -31,6 +31,21 @@ class PairTests(unittest.TestCase):
         safe = public_row(dict(self.base, error="private path", transcript="private", reply="private"))
         self.assertNotIn("private", str(safe))
         self.assertEqual(distribution(range(1, 21)), (10.5, 19))
+
+    @patch("benchmark_pairs.warm_ollama_model")
+    @patch("benchmark_pairs.get_default_server_manager")
+    def test_service_errors(self, manager, warm):
+        manager.return_value.ensure_running.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "Whisper"):
+            prepare_services()
+        warm.assert_not_called()
+        manager.return_value.ensure_running.return_value = True
+        warm.return_value.reachable = True
+        warm.return_value.error = "missing model"
+        with self.assertRaisesRegex(RuntimeError, "Ollama.*missing model"):
+            prepare_services()
+        warm.return_value.error = ""
+        prepare_services()
 
     def test_muted_callback(self):
         backend = MutedOutput(sample_rate=16000)

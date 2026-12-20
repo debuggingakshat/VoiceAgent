@@ -100,6 +100,15 @@ def measure(voice, pipeline, backend, vad, samples, history, streaming, silence_
                 estimated_onset_ms=endpoint+(backend.onset-start)*1000)
 
 
+def prepare_services():
+    """Check each local service before reserving the output log."""
+    if not get_default_server_manager().ensure_running(timeout_sec=15.0):
+        raise RuntimeError("Whisper startup failed. Check whisper-server, base.en and port 8080.")
+    status = warm_ollama_model()
+    if not status.reachable or status.error:
+        raise RuntimeError(f"Ollama warm-up failed for {DEFAULT_MODEL}. {status.error}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", type=Path, required=True)
@@ -114,14 +123,15 @@ def main():
     args.log.parent.mkdir(parents=True, exist_ok=True)
     if len(prompts) != len({p["id"] for p in prompts}):
         raise ValueError("Duplicate prompt ID")
+    if args.log.exists():
+        parser.error("Log already exists. Choose a new --log path.")
+    voice = load_piper_voice(DEFAULT_MODEL_PATH)
+    vad = SileroVAD(DEFAULT_VAD_MODEL)
+    prepare_services()
+    pipeline = StreamingPipeline(voice, play_audio=True)
+    identity = voice_identity(DEFAULT_MODEL_PATH)
     with args.log.open("x") as log:
-        voice = load_piper_voice(DEFAULT_MODEL_PATH)
-        vad = SileroVAD(DEFAULT_VAD_MODEL)
-        if not get_default_server_manager().ensure_running() or not warm_ollama_model().reachable:
-            raise RuntimeError("Local models unavailable")
-        pipeline = StreamingPipeline(voice, play_audio=True)
         histories = [[], []]
-        identity = voice_identity(DEFAULT_MODEL_PATH)
         with MutedOutput(sample_rate=16000) as output:
             for index, filename in enumerate([names[0], *names]):
                 path = args.audio_dir / filename
