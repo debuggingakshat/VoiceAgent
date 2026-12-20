@@ -27,3 +27,27 @@ class StreamTimingTests(unittest.TestCase):
             self.assertEqual(record.durations_ms["llm_ttft_ms"], 100)
             self.assertEqual(record.durations_ms["total_time_to_audible_speech_ms"], 400)
             self.assertEqual(record.timestamp_certainty["playback_finished"], "estimated")
+
+    def test_stream_finalize_interval(self):
+        from unittest.mock import patch
+        from detect_speech import finalize_stt_metrics
+        worker = Mock()
+        worker.finalize.return_value = ("hello", 131.4)
+        with patch("detect_speech.time.perf_counter", side_effect=[3.0, 3.1314]):
+            data = finalize_stt_metrics(worker)
+        turn = TurnCollector("s", "t", Mock())
+        turn.record_event(EventName.STT_START, data["stream_stt_start"])
+        turn.record_event(EventName.STT_END, data["stream_stt_end"])
+        self.assertAlmostEqual(data["stream_stt_lat_ms"], 131.4)
+        self.assertEqual(turn.compute_durations()["stt_latency_ms"], 131.4)
+
+    def test_overlap_and_ack_before_interruption(self):
+        turn = TurnCollector("s", "t", Mock())
+        turn.record_stream_timing(dict(t_llm_stream_end=4, t_tts_request_start=2,
+                                       interrupted=True, ducked=True, backchannel_detected=True,
+                                       backchannel_transcript="private"))
+        self.assertTrue(turn.metadata["backchannel_detected"])
+        self.assertTrue(turn.metadata["ducked"])
+        self.assertNotIn("backchannel_transcript", turn.metadata)
+        self.assertEqual(turn.compute_durations()["queue_llm_to_tts_ms"], 0)
+        self.assertEqual(turn.compute_durations()["tts_start_before_llm_end_ms"], 2000)

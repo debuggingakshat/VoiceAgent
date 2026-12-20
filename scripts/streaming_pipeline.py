@@ -630,8 +630,11 @@ class StreamingPipeline:
                                         and not monitor_stop.is_set()
                                         and not self.cancel_event.is_set()
                                         and interruption_data["t_onset"] is None):
-                                    interruption_data["t_restore_requested"] = time.perf_counter()
-                                    self.unduck_playback()
+                                    # Late decisions must not restart or retime an existing recovery.
+                                    if self.ducking_active:
+                                        interruption_data["t_restore_requested"] = time.perf_counter()
+                                        interruption_data["restore_count"] = interruption_data.get("restore_count", 0) + 1
+                                        self.unduck_playback()
                                     restore_pending = False
 
                         preview: tuple[list[np.ndarray], Future[ClassificationResult]] | None = None
@@ -940,13 +943,19 @@ class StreamingPipeline:
                                         if is_pre_playback:
                                             # Case A: Turn collision before audio began playing on speakers
                                             if sustained_frames >= pre_playback_frames:
-                                                with state_lock:
-                                                    interruption_data["detected"] = True
-                                                    interruption_data["pre_playback_collision"] = True
-                                                    interruption_data["t_abort"] = time.perf_counter()
-                                                    interruption_data["sustained_ms"] = sustained_frames * 32.0
-                                                    interruption_data["interruption_type"] = "pre_playback_collision"
-                                                self.cancel()
+                                                # A first write can land during the blocking mic read.
+                                                # Preserve the burst, but label it against actual acceptance.
+                                                with self._speaker_lock:
+                                                    before = metrics["t_playback_onset"] is None
+                                                    with state_lock:
+                                                        interruption_data["detected"] = True
+                                                        interruption_data["pre_playback_collision"] = before
+                                                        interruption_data["t_abort"] = time.perf_counter()
+                                                        interruption_data["sustained_ms"] = sustained_frames * 32.0
+                                                        interruption_data["interruption_type"] = (
+                                                            "pre_playback_collision" if before else "playback_start_collision"
+                                                        )
+                                                    self.cancel()
                                                 break
                                         else:
                                             # Case B: Active speaker playback - Two-Tier Interruption State Machine
@@ -1204,6 +1213,7 @@ class StreamingPipeline:
         if duck is None or (restore is not None and restore < duck):
             restore = None
         metrics["t_restore_requested"] = restore
+        metrics["restore_count"] = interruption_data.get("restore_count", 0)
         if duck is not None:
             end = restore if restore is not None else interruption_data["t_abort"]
             if end is not None:

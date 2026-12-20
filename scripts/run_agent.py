@@ -1041,20 +1041,22 @@ class VoiceAgentCoordinator:
         # STATE 2: TRANSCRIBING (Whisper STT)
         # ----------------------------------------------------
         t_stt_start = time.perf_counter()
-        collector.record_event(EventName.STT_START, t_stt_start)
+        t_stt_end = None
 
         if inline_wake_transcript is not None:
             transcript, stt_latency_ms, stt_engine = inline_wake_transcript
         elif self.stream_stt and vad_metrics.get("stream_text") is not None:
             transcript = str(vad_metrics["stream_text"])
             stt_latency_ms = float(vad_metrics.get("stream_stt_lat_ms") or 0.0)
-            stt_engine = "whisper-streaming (overlapped)"
+            t_stt_start = vad_metrics.get("stream_stt_start", t_stt_start)
+            t_stt_end = vad_metrics.get("stream_stt_end")
+            stt_engine = "whisper-streaming (finalization wait)"
         else:
             if self.verbose:
                 print(f"[State: TRANSCRIBING] Transcribing {audio_dur_sec:.2f}s audio with Whisper...")
             transcript, stt_latency_ms, stt_engine = transcribe(captured_audio, speech_confirmed=True)
 
-        t_stt_end = time.perf_counter()
+        collector.record_event(EventName.STT_START, t_stt_start)
         collector.record_event(EventName.STT_END, t_stt_end)
         collector.set_metadata("stt_engine", stt_engine)
         

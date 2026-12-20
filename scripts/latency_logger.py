@@ -141,6 +141,10 @@ class TurnCollector:
             if stamp is not None:
                 self.record_event(event, stamp)
         self.set_metadata("playback_basis", metrics.get("playback_basis", "unknown"))
+        for key in ("ducked", "backchannel_detected", "ducking_duration_ms", "restore_count", "interrupted"):
+            if key in metrics:
+                self.set_metadata(key, metrics[key])
+        self.set_metadata("last_duck_restore_requested", metrics.get("t_restore_requested") is not None)
         onset = metrics.get("t_playback_onset")
         if onset is not None:
             self.record_event(EventName.PLAYBACK_ONSET, onset)
@@ -208,7 +212,9 @@ class TurnCollector:
 
         llm_to_tts_queue = delta(EventName.LLM_STREAM_END, EventName.TTS_REQUEST_START)
         if llm_to_tts_queue is not None:
-            durations["queue_llm_to_tts_ms"] = round(llm_to_tts_queue, 2)
+            durations["queue_llm_to_tts_ms"] = round(max(0.0, llm_to_tts_queue), 2)
+            if llm_to_tts_queue < 0:
+                durations["tts_start_before_llm_end_ms"] = round(-llm_to_tts_queue, 2)
 
         # 9. Total Conversational Latency: from Speech End to Audible Playback Onset
         total_time = delta(EventName.LAST_SPEECH_SAMPLE, EventName.PLAYBACK_ONSET)

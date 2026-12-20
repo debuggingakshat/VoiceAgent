@@ -361,6 +361,17 @@ def calibrate_ambient_noise(
     )
 
 
+def finalize_stt_metrics(streaming_stt: Any | None) -> dict[str, Any]:
+    """Measure only the remaining wait after streaming recognition."""
+    if streaming_stt is None:
+        return {"stream_text": None, "stream_stt_lat_ms": 0.0}
+    start = time.perf_counter()
+    text, _ = streaming_stt.finalize()
+    end = time.perf_counter()
+    return {"stream_text": text, "stream_stt_start": start, "stream_stt_end": end,
+            "stream_stt_lat_ms": (end - start) * 1000}
+
+
 def listen_and_endpoint(
     vad: SileroVAD,
     output_path: Path | None = None,
@@ -575,10 +586,7 @@ def listen_and_endpoint(
                         total_speech_sec = len(captured_audio) / SAMPLE_RATE
 
                         # Finalize streaming STT if active
-                        stream_text: str | None = None
-                        stream_lat_ms: float = 0.0
-                        if streaming_stt is not None:
-                            stream_text, stream_lat_ms = streaming_stt.finalize()
+                        stream_metrics = finalize_stt_metrics(streaming_stt)
 
                         print("\033[33m>>> End of speech detected (silence threshold elapsed)!\033[0m")
                         if verbose:
@@ -605,8 +613,7 @@ def listen_and_endpoint(
                             "t_speech_start": turn_start_time,
                             "t_last_speech": last_speech_time or decision_time,
                             "t_decision": decision_time,
-                            "stream_text": stream_text,
-                            "stream_stt_lat_ms": stream_lat_ms,
+                            **stream_metrics,
                             "turn_predicted_fast": turn_predicted_fast,
                             "turn_prediction_reason": turn_prediction_reason,
                             "min_rms": min_rms,
@@ -632,10 +639,7 @@ def listen_and_endpoint(
                     total_speech_sec = len(speech_frames) * FRAME_SIZE / SAMPLE_RATE
                     captured_audio = np.concatenate(speech_frames)
 
-                    stream_text: str | None = None
-                    stream_lat_ms: float = 0.0
-                    if streaming_stt is not None:
-                        stream_text, stream_lat_ms = streaming_stt.finalize()
+                    stream_metrics = finalize_stt_metrics(streaming_stt)
 
                     if output_path is not None:
                         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -654,8 +658,7 @@ def listen_and_endpoint(
                         "t_speech_start": turn_start_time,
                         "t_last_speech": last_speech_time or decision_time,
                         "t_decision": decision_time,
-                        "stream_text": stream_text,
-                        "stream_stt_lat_ms": stream_lat_ms,
+                        **stream_metrics,
                         "min_rms": min_rms,
                         "energy_gated_frames": energy_gated_frames,
                     }
@@ -665,10 +668,7 @@ def listen_and_endpoint(
             captured_audio = np.concatenate(speech_frames)
             total_speech_sec = len(captured_audio) / SAMPLE_RATE
 
-            stream_text: str | None = None
-            stream_lat_ms: float = 0.0
-            if streaming_stt is not None:
-                stream_text, stream_lat_ms = streaming_stt.finalize()
+            stream_metrics = finalize_stt_metrics(streaming_stt)
 
             if output_path is not None:
                 output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -686,8 +686,7 @@ def listen_and_endpoint(
                 "t_speech_start": turn_start_time,
                 "t_last_speech": last_speech_time or decision_time,
                 "t_decision": decision_time,
-                "stream_text": stream_text,
-                "stream_stt_lat_ms": stream_lat_ms,
+                **stream_metrics,
                 "turn_predicted_fast": turn_predicted_fast,
                 "turn_prediction_reason": turn_prediction_reason,
                 "min_rms": min_rms,

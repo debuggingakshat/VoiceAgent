@@ -226,6 +226,7 @@ class TimingTests(unittest.TestCase):
         self.assertFalse(m["backchannel_detected"])
         self.assertTrue(m["short_filler_suppressed"])
         self.assertIsNotNone(m["t_restore_requested"])
+        self.assertEqual(m["restore_count"], 1)
 
     def test_filler_does_not_mask_next_stop(self):
         m = self.sustained([1] * 5 + [0] * 3 + [1] * 5, ["uh", "stop"])
@@ -242,6 +243,7 @@ class TimingTests(unittest.TestCase):
         self.assertTrue(m["backchannel_detected"])
         self.assertFalse(m["interrupted"])
         self.assertIsNotNone(m["t_restore_requested"])
+        self.assertEqual(m["restore_count"], 1)
 
     def test_late_preview_does_not_block_acoustic_abort(self):
         m = self.sustained([1] * 25, ["yeah"], delay_preview=True)
@@ -282,3 +284,41 @@ class TimingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlaybackBoundaryTests(unittest.TestCase):
+    def test_first_write_during_mic_read(self):
+        backend = Mock(spec=AudioBackend)
+        backend.is_running.return_value = True
+        reading, accepted = threading.Event(), threading.Event()
+        voice = Mock()
+        voice.config.sample_rate = 22050
+        pipeline = StreamingPipeline(voice)
+        vad = Mock()
+        vad.step.return_value = 1.0
+
+        def read(*args, **kwargs):
+            reading.set()
+            accepted.wait(1)
+            return np.zeros(512, dtype=np.float32)
+
+        def synthesize(metrics):
+            reading.wait(1)
+            pipeline.audio_queue.put(("Test.", np.ones(1024, dtype=np.float32), 0, 0))
+            pipeline.audio_queue.put(None)
+
+        def queued():
+            if backend.write_speaker.called:
+                accepted.set()
+            return int(accepted.is_set() and time.monotonic() < deadline)
+
+        deadline = time.monotonic() + 2
+        backend.write_speaker.return_value = 743
+        backend.read_mic.side_effect = read
+        backend.playback_queued.side_effect = queued
+        pipeline._tts_worker = synthesize
+        metrics = pipeline.execute_text_turn("Test.", vad=vad, audio_backend=backend,
+                                             interruption_watermark_ms=32)
+        self.assertIsNotNone(metrics["t_playback_onset"])
+        self.assertFalse(metrics["pre_playback_collision"])
+        self.assertEqual(metrics["interruption_type"], "playback_start_collision")
