@@ -15,6 +15,18 @@ Use ↑ or ↓ and Enter, or enter a number if the terminal shows the numbered m
 2. **Audio File Transcription** opens a path prompt. After a successful transcription this becomes **Transcribe Another Audio File**.
 3. **Quit** exits the launcher.
 
+## Compact display
+
+```bash
+uv run --offline --frozen python scripts/run_agent.py --compact
+uv run --offline --frozen python scripts/run_agent.py --compact --live --no-tools
+uv run --offline --frozen python scripts/run_agent.py --compact --transcribe meeting.wav --no-save-prompt
+```
+
+The live view shows recognized speech and the assistant reply after playback. During streaming it uses the playback estimate so a cancelled response can omit its unspoken ending. Interruptions and acknowledgements appear after the turn. Errors and action confirmations remain visible. For file transcription, an interactive terminal shows the latest processed timestamp, then the assembled transcript and a short completion summary. Redirected output skips progress updates.
+
+This flag changes presentation only. Audio, logs, tool permissions and storage choices still apply. File names, tool results and spoken content can appear on screen. Use the default view for latency scorecards or `--verbose` for diagnostics. The launcher rejects combining `--compact` with `--verbose`.
+
 ## File transcription
 
 Press Enter at the empty path prompt for the macOS picker, paste a path or drag a file into the terminal. Type `back` or `cancel` to return. The file stays local. Ordinary transcription requires Whisper and Silero. Summaries and spoken answers also need Ollama.
@@ -106,6 +118,7 @@ uv run --frozen python scripts/run_agent.py --help
 | `--wake-word` | `None` | Optional wake phrase (e.g., `"hey agent"`) gating idle listening before LLM turns. |
 | `--ptt` | `False` | Enable `Space`/`Enter` Push-to-Talk activation instead of continuous idle listening. |
 | `--tools` / `--no-tools` | `True` | Enable allowlisted local utility tools, background timers, and confirmation-gated macOS actions. |
+| `--compact` | `False` | Reduce launcher, conversation and transcription output. |
 | `--verbose`, `-v` | `False` | Display raw token metrics, chunk logs, and debug frames. |
 | `--pre-roll-ms` | `300` | Audio retained before speech detection, in milliseconds. |
 | `--ducking-ramp-ms` | `50` | Time to lower the volume, in milliseconds. |

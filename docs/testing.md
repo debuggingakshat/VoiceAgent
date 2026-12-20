@@ -60,6 +60,10 @@ uv run python scripts/test_transcript_rag.py
 
 ---
 
+## Terminal output
+
+`test_compact.py` uses simulated model output and playback to check token delivery, interruption, resumption, telemetry and confirmation failures. The standalone file suite checks both default and compact CLI routing with local speech recognition.
+
 ## File transcription checks
 
 The 30-minute endurance case in `test_transcribe_file.py` measures speech detection and chunk planning. Its five-second target applies to the scan on the development Mac. The suite exercises Whisper separately on a shorter recording. The picker tests simulate selection and cancellation.

@@ -22,7 +22,7 @@ uv run --offline --frozen python scripts/run_agent.py
 | **Audio File Transcription** | Pick a local file, export text or subtitles, and optionally index it for spoken questions. |
 | **Quit** | Close the launcher. |
 
-Use ↑ and ↓, then Enter. For a first conversation without access to local tools, use the command below.
+Use ↑ and ↓, then Enter. Add [`--compact`](docs/usage.md#compact-display) for a shorter launcher, conversation without latency scorecards and a single transcript at the end of file processing. For a first conversation without access to local tools, use the command below.
 
 ### Try an interruption
 
