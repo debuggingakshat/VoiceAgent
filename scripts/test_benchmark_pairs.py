@@ -2,20 +2,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 
 import numpy as np
 from benchmark_pairs import prepare_services, MutedOutput, StandardSoundDeviceBackend
-from report_pairs import METRICS, distribution, group, public_row
+from report_pairs import METRICS, distribution, export_rows, group, public_row
 
 
 class PairTests(unittest.TestCase):
     def setUp(self):
         self.base: dict[str, Any] = {k: 1.0 for k in METRICS}
         self.base.update(dict(id=1, warmup=False, streaming=False, order=1, estimated_onset_ms=5.,
-                              model="qwen", silence_ms=800, input_sha256="a", manifest_sha256="b",
-                              input_voice={"model": "unknown"}, reply_voice=dict(model="c", model_sha256="d", config_sha256="e")))
+                              model="qwen3:4b-instruct", silence_ms=800, input_sha256="a"*64, manifest_sha256="b"*64,
+                              input_voice={"model": "unknown"}, reply_voice=dict(model="c", model_sha256="d"*64, config_sha256="e"*64)))
         self.stream = dict(self.base, streaming=True, order=2)
 
     def test_incomplete_or_inconsistent(self):
@@ -31,6 +33,33 @@ class PairTests(unittest.TestCase):
         safe = public_row(dict(self.base, error="private path", transcript="private", reply="private"))
         self.assertNotIn("private", str(safe))
         self.assertEqual(distribution(range(1, 21)), (10.5, 19))
+
+    def test_custom_voice_names_are_private(self):
+        row = dict(self.base, input_voice={"model": "/private/customer.onnx"},
+                   reply_voice=dict(self.base["reply_voice"], model="private.onnx"))
+        safe = public_row(row)
+        self.assertNotIn("private", str(safe))
+        self.assertEqual(safe["input_voice"]["model"], "custom")
+        self.assertEqual(safe["reply_voice"]["model_sha256"], "d" * 64)
+
+    def test_export_checks_voice_before_redaction(self):
+        with TemporaryDirectory() as temp:
+            output = Path(temp) / "report.jsonl"
+            left = dict(self.base, input_voice={"model": "first.onnx"})
+            right = dict(self.stream, input_voice={"model": "second.onnx"})
+            with self.assertRaisesRegex(ValueError, "Unmatched input_voice"):
+                export_rows([left, right], output)
+            self.assertFalse(output.exists())
+
+    def test_invalid_export_leaves_no_partial_file(self):
+        with TemporaryDirectory() as temp:
+            output = Path(temp) / "report.jsonl"
+            for field in ("id", "load_ms", "model", "engine", "input_sha256",
+                          "early_cutoff", "output_tokens", "endpoint_ms"):
+                bad = dict(self.stream, warmup=True, error="failure", **{field: "private"})
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    export_rows([self.base, self.stream, dict(self.base, warmup=True), bad], output)
+                self.assertFalse(output.exists())
 
     @patch("benchmark_pairs.warm_ollama_model")
     @patch("benchmark_pairs.get_default_server_manager")

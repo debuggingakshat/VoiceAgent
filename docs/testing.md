@@ -107,6 +107,18 @@ uv run python scripts/benchmark_interruption.py --volume 0
 
 A paired run reserves a new log for each attempt. Use a different filename on subsequent runs. Check the complete pair count and exclusions before comparing timings. The interruption test uses synthetic input and a muted output stream at `--volume 0`. Other tests may produce sound.
 
+### Review a paired export
+
+Keep raw logs under the ignored `local-data/` directory. They can include transcripts, replies and error messages. For the paired replay above, create a separate review copy with a new filename.
+
+```bash
+uv run --offline --frozen python scripts/report_pairs.py local-data/replay1216.jsonl --export local-data/review1216.jsonl
+```
+
+The exporter checks pair consistency before masking custom voice filenames as `custom`. It omits transcripts and replies, replaces errors with categories and accepts only the reviewed Qwen and loopback Whisper identifiers. Review the output before sharing. SHA-256 fingerprints can link runs to known inputs and models. Check exclusions and use synthetic fixtures for public comparisons.
+
+This command only covers paired replays. Older benchmark formats can contain sample prompts, text fragments and filenames. Review those separately and keep personal recordings and live telemetry private.
+
 ## Short-utterance tests
 
 The scripted interruption benchmark measures cancellation under controlled conditions. A separate diagnostic asked how reliably Whisper base.en recognizes brief speech during playback. The recordings came from one speaker and remain private. The following observations cannot be reproduced from the public benchmark fixtures alone.

@@ -6,6 +6,7 @@
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from statistics import median
 
@@ -32,7 +33,7 @@ def group(rows):
         base, stream = variants[False], variants[True]
         if {base["order"], stream["order"]} != {1, 2}:
             raise ValueError(f"Invalid trial order for {key}")
-        for field in ("input_sha256", "manifest_sha256", "silence_ms", "model", "reply_voice"):
+        for field in ("input_sha256", "manifest_sha256", "silence_ms", "model", "input_voice", "reply_voice"):
             if base[field] != stream[field]:
                 raise ValueError(f"Unmatched {field} for {key}")
         if key[0]:
@@ -73,13 +74,62 @@ def report(rows):
             print("Streaming position", order, "pairs", len(subset), "median saving", round(median(subset), 2))
 
 
+def public_digest(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("Expected a SHA-256 digest for export")
+    return value
+
+
+def public_voice(voice):
+    # Custom filenames can identify a speaker or a client.
+    name = voice["model"]
+    if name in ("unknown", "cori-med.onnx", "en_US-lessac-medium.onnx"):
+        return name
+    return "custom"
+
+
 def public_row(row):
-    safe = {key: row[key] for key in PUBLIC if key in row}
-    safe["input_voice"] = {"model": row["input_voice"]["model"]}
-    safe["reply_voice"] = {k: row["reply_voice"][k] for k in ("model", "model_sha256", "config_sha256")}
+    """Validate values even on warmups and failed trials skipped by group()."""
+    safe = {}
+    for key in PUBLIC:
+        if key not in row:
+            continue
+        value = row[key]
+        if key in ("input_sha256", "manifest_sha256"):
+            public_digest(value)
+        elif key in ("model", "engine"):
+            expected = "qwen3:4b-instruct" if key == "model" else "whisper-server (loopback)"
+            if value != expected:
+                raise ValueError(f"Unreviewed {key} for export")
+        elif key in ("warmup", "streaming", "early_cutoff"):
+            if type(value) is not bool:
+                raise ValueError(f"Expected boolean {key}")
+        elif key in ("id", "order", "silence_ms"):
+            if type(value) is not int:
+                raise ValueError(f"Expected integer {key}")
+        elif type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Expected finite number for {key}")
+        safe[key] = value
+    safe["input_voice"] = {"model": public_voice(row["input_voice"])}
+    reply = row["reply_voice"]
+    safe["reply_voice"] = {
+        "model": public_voice(reply),
+        "model_sha256": public_digest(reply["model_sha256"]),
+        "config_sha256": public_digest(reply["config_sha256"]),
+    }
     if row.get("error"):
         safe["error"] = "empty_transcript" if row["error"] in ("Empty transcription", "empty_transcript") else "trial_failed"
     return safe
+
+
+def export_rows(rows, destination):
+    # Reject the entire batch before creating a file or printing unverified IDs.
+    cleaned = [public_row(row) for row in rows]
+    group(rows)
+    report(cleaned)
+    with destination.open("x", encoding="utf-8") as output:
+        for record in cleaned:
+            print(json.dumps(record, allow_nan=False), file=output)
 
 
 if __name__ == "__main__":
@@ -88,8 +138,7 @@ if __name__ == "__main__":
     parser.add_argument("--export", type=Path)
     args = parser.parse_args()
     data = [json.loads(line) for line in args.path.read_text().splitlines()]
-    report(data)
     if args.export:
-        with args.export.open("x") as output:
-            for record in data:
-                print(json.dumps(public_row(record), allow_nan=False), file=output)
+        export_rows(data, args.export)
+    else:
+        report(data)
