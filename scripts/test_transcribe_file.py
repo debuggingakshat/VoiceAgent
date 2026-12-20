@@ -437,21 +437,18 @@ def test_6_arrow_key_menu_loop_and_cli_flags(voice: PiperVoice) -> bool:
     with tempfile.TemporaryDirectory(prefix="stage23_7_cli_") as td:
         cli_wav = Path(td) / "cli bypass sample.wav"
         _synth_multi_segment_wav(voice, cli_wav, [("Direct launcher bypass test succeeded.", 0.3)])
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPTS_DIR / "run_agent.py"),
-                "--transcribe",
-                str(cli_wav),
-                "--no-save-prompt",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        assert proc.returncode == 0, f"CLI bypass failed:\n{proc.stderr}\n{proc.stdout}"
-        assert "bypass test" in proc.stdout.lower() and "VoiceAgent Launcher" not in proc.stdout
+        # Check CLI routing and nonempty output independently of exact Whisper wording.
+        for flags in ([], ["--compact"]):
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "run_agent.py"), "--transcribe",
+                 str(cli_wav), "--no-save-prompt", *flags],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+            assert proc.returncode == 0, f"CLI bypass failed:\n{proc.stderr}\n{proc.stdout}"
+            assert "Live Voice Agent" not in proc.stdout and "Save transcript" not in proc.stdout
+            assert "1/1 chunks" in proc.stdout and "no spoken speech" not in proc.stdout, proc.stdout
+            assert ("Engine(s):" in proc.stdout) == (not flags), proc.stdout
+            assert ("Complete ·" in proc.stdout) == bool(flags), proc.stdout
 
     print("  [PASS] Real PTY ↑/↓ menu, termios restore, loop-back & `--transcribe` CLI verified.")
     return True

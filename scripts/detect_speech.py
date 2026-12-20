@@ -391,6 +391,7 @@ def listen_and_endpoint(
     keep_backend_open: bool = False,
     min_rms: float | None = None,
     stop_event: Any | None = None,
+    compact: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Listen continuously to the microphone, capture speech with pre-roll, and detect turn end."""
     pre_roll_frames = max(1, int(pre_roll_ms / 32.0))
@@ -429,7 +430,7 @@ def listen_and_endpoint(
             print(
                 f"\n\033[32m>>> Speech detected (resumed from collision with {speech_frame_count} pre-roll frames)! Speak now...\033[0m"
             )
-        else:
+        elif not compact:
             print("\n\033[32m>>> Speech detected! Speak now...\033[0m")
 
     active_stream, device_name, is_context_stream, use_backend_capture = _open_capture_stream(
@@ -447,6 +448,8 @@ def listen_and_endpoint(
             f"[Settings: threshold={threshold}, silence_cutoff={silence_threshold_ms:.0f}ms, "
             f"pre_roll={pre_roll_ms:.0f}ms{rms_info}]"
         )
+    elif compact:
+        print("\nListening…", flush=True)
     else:
         print(f"\n\033[1;36m🎤 Listening on: {device_name}...\033[0m")
 
@@ -512,7 +515,7 @@ def listen_and_endpoint(
                     if verbose:
                         rms_note = f", RMS: {frame_rms:.4f}" if min_rms is not None else ""
                         print(f"\n>>> Speech detected! (VAD prob: {prob:.2f}{rms_note}) - Speak now...")
-                    else:
+                    elif not compact:
                         print("\n\033[32m>>> Speech detected! Speak now...\033[0m")
                 elif prob >= threshold and not onset_energy_ok:
                     energy_gated_frames += 1
@@ -588,7 +591,8 @@ def listen_and_endpoint(
                         # Finalize streaming STT if active
                         stream_metrics = finalize_stt_metrics(streaming_stt)
 
-                        print("\033[33m>>> End of speech detected (silence threshold elapsed)!\033[0m")
+                        if not compact:
+                            print("\033[33m>>> End of speech detected (silence threshold elapsed)!\033[0m")
                         if verbose:
                             print(f"\n--- Turn Endpoint Metrics ---")
                             print(f"Spoken audio duration: {total_speech_sec:.2f} s ({len(speech_frames)} frames)")

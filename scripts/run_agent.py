@@ -292,8 +292,11 @@ def print_turn_scorecard(
     disfluency_meta: dict[str, Any] | None = None,
     rag_meta: dict[str, Any] | None = None,
     playback_basis: str = "backend_acceptance",
+    compact: bool = False,
 ) -> None:
-    """Print high-contrast, beautiful latency scorecard box for the turn."""
+    """Print turn metrics in the diagnostic views."""
+    if compact:
+        return
     vad_badge = "\033[1;96m⚡ [FAST 288ms PATH]\033[0m" if is_fast_turn else "\033[33m🛡️  [SAFE 800ms BUFFER]\033[0m"
     total_badge = "\033[1;92m🚀 [SUB-SECOND!]\033[0m" if total_time_ms is not None and total_time_ms < 1000.0 else "\033[1;96m✨ [OPTIMIZED]\033[0m"
     tts_desc = "phrase streaming onset" if is_streaming else "first chunk synthesis"
@@ -365,8 +368,17 @@ def print_turn_scorecard(
     print(f"\033[1;36m└──────────────────────────────────────────────────────────────────────────┘\033[0m\n")
 
 
+def print_compact_reply(metrics: dict[str, Any]) -> None:
+    """Use playback accounting so cancellation does not reveal an unspoken tail."""
+    text = metrics.get("spoken_reply")
+    if text and text != "[interrupted before speaking]" and not metrics.get("pre_playback_collision"):
+        print(f"Assistant  {text}")
+
+
 class VoiceAgentCoordinator:
     """Manages the full sequential conversational loop and state machine."""
+
+    compact: bool = False
 
     def __init__(
         self,
@@ -411,6 +423,7 @@ class VoiceAgentCoordinator:
         rag_store: TranscriptIndexStore | None = None,
         rag_top_k: int = 4,
         verbose: bool = False,
+        compact: bool = False,
     ) -> None:
         norm_wake = normalize_wake_phrase(wake_word) if wake_word is not None else ""
         if wake_word is not None and not norm_wake:
@@ -475,6 +488,7 @@ class VoiceAgentCoordinator:
             self.rag_retriever = TranscriptRetriever(resolved_store, endpoint=ollama_endpoint)
             self.rag_source = resolved_src
             self.rag_summary = resolved_sum
+        self.compact = compact
         self.verbose = verbose
         self.history: list[dict[str, Any]] = []
         self.turn_counter = 0
@@ -495,6 +509,7 @@ class VoiceAgentCoordinator:
             endpoint=ollama_endpoint,
             timeout=30.0,
             verbose=verbose,
+            compact=compact,
         )
 
         total_init_steps = 4 if warm_llm else 3
@@ -503,24 +518,30 @@ class VoiceAgentCoordinator:
         # 1. Load Piper TTS voice into RAM
         t0 = time.perf_counter()
         self.piper_voice = load_piper_voice(piper_model_path)
-        print(f"  [1/{total_init_steps}] Piper TTS voice loaded: {piper_model_path.name} ({(time.perf_counter() - t0)*1000:.1f} ms)")
+        if not self.compact:
+            print(f"  [1/{total_init_steps}] Piper TTS voice loaded: {piper_model_path.name} ({(time.perf_counter() - t0)*1000:.1f} ms)")
 
         # 2. Load VAD
         t0 = time.perf_counter()
         self.vad = SileroVAD(vad_model_path)
-        print(f"  [2/{total_init_steps}] Silero VAD loaded ({(time.perf_counter() - t0)*1000:.1f} ms)")
+        if not self.compact:
+            print(f"  [2/{total_init_steps}] Silero VAD loaded ({(time.perf_counter() - t0)*1000:.1f} ms)")
 
         # 3. Check Whisper availability
         t0 = time.perf_counter()
         # Quick test audio array to verify STT engine
         dummy_audio = np.zeros(16000, dtype=np.float32)
         _, _, stt_engine = transcribe(dummy_audio)
-        print(f"  [3/{total_init_steps}] Whisper STT engine ready: {stt_engine} ({(time.perf_counter() - t0)*1000:.1f} ms)")
+        if not self.compact:
+            print(f"  [3/{total_init_steps}] Whisper STT engine ready: {stt_engine} ({(time.perf_counter() - t0)*1000:.1f} ms)")
 
         # 4. Optionally pre-warm local Ollama LLM weights & system prompt KV cache
         llm_ready = False
         if warm_llm:
-            print(f"  [4/4] Warming up Ollama LLM ({ollama_model})...", end=" ", flush=True)
+            if self.compact:
+                print(f"Connecting to {ollama_model}…", flush=True)
+            else:
+                print(f"  [4/4] Warming up Ollama LLM ({ollama_model})...", end=" ", flush=True)
             warm_res = warm_ollama_model(
                 model=ollama_model,
                 system_prompt=effective_system_prompt,
@@ -532,11 +553,14 @@ class VoiceAgentCoordinator:
             llm_ready = warm_res.reachable
             if llm_ready:
                 extra = "auto-started ollama serve, " if warm_res.started_server else ""
-                print(
-                    f"ready ({extra}{warm_res.latency_ms:.1f} ms, "
-                    f"load={warm_res.load_duration_ms:.1f} ms, "
-                    f"cached={warm_res.cached_prompt_tokens}/{warm_res.prompt_tokens} tok)"
-                )
+                if self.compact:
+                    print("ready")
+                else:
+                    print(
+                        f"ready ({extra}{warm_res.latency_ms:.1f} ms, "
+                        f"load={warm_res.load_duration_ms:.1f} ms, "
+                        f"cached={warm_res.cached_prompt_tokens}/{warm_res.prompt_tokens} tok)"
+                    )
             else:
                 print(
                     f"unavailable ({warm_res.error}). "
@@ -584,17 +608,20 @@ class VoiceAgentCoordinator:
                 f"Voice RAG ({Path(self.rag_summary.source_file).name}, {self.rag_summary.chunk_count} chunks)"
             )
         mode_str = " + ".join(mode_parts) if mode_parts else "Sequential Baseline"
-        print(f"\033[1;32mMode:\033[0m {mode_str}")
-        print(
-            f"\033[2mSettings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, "
-            f"History limit={self.max_history_turns} turns, Inactivity timeout={self.listen_timeout_sec:.0f}s.\033[0m"
-        )
-        print("Press Ctrl+C to exit. Use headphones if you hear feedback.")
-
-        if not self.verbose:
-            print("\033[2m(Run with --verbose to view granular Ollama token metrics & debug frames)\033[0m\n")
+        if self.compact:
+            print(f"Tools {'on' if self.tool_registry is not None else 'off'} · Ctrl+C to exit.")
         else:
-            print("\033[33m(Verbose mode active: displaying granular model & timing breakdowns)\033[0m\n")
+            print(f"\033[1;32mMode:\033[0m {mode_str}")
+            print(
+                f"\033[2mSettings: Silence cutoff={self.silence_threshold_ms}ms, Pre-roll={self.pre_roll_ms}ms, "
+                f"History limit={self.max_history_turns} turns, Inactivity timeout={self.listen_timeout_sec:.0f}s.\033[0m"
+            )
+            print("Press Ctrl+C to exit. Use headphones if you hear feedback.")
+
+            if not self.verbose:
+                print("\033[2m(Run with --verbose to view granular Ollama token metrics & debug frames)\033[0m\n")
+            else:
+                print("\033[33m(Verbose mode active: displaying granular model & timing breakdowns)\033[0m\n")
 
         # Start the transcription worker only after model initialization succeeds.
         self.streaming_stt = StreamingSTT() if stream_stt else None
@@ -627,10 +654,13 @@ class VoiceAgentCoordinator:
         )
         self.ambient_profile = profile
         self.min_rms = profile.min_rms
-        print(
-            f"\033[2mready (median={profile.median_rms:.4f}, peak={profile.peak_rms:.4f} -> "
-            f"gate={profile.min_rms:.4f} RMS)\033[0m"
-        )
+        if self.compact:
+            print("ready")
+        else:
+            print(
+                f"\033[2mready (median={profile.median_rms:.4f}, peak={profile.peak_rms:.4f} -> "
+                f"gate={profile.min_rms:.4f} RMS)\033[0m"
+            )
         return self.min_rms
 
     def await_wake_word_or_command(
@@ -664,6 +694,7 @@ class VoiceAgentCoordinator:
                 "streaming_stt": None,
                 "turn_predictor": None,
                 "verbose": self.verbose,
+                "compact": self.compact,
                 "audio_backend": active_backend,
                 "keep_backend_open": active_backend is not None,
                 "min_rms": min_rms,
@@ -795,6 +826,7 @@ class VoiceAgentCoordinator:
             streaming_stt=None,
             turn_predictor=None,
             verbose=self.verbose,
+            compact=self.compact,
             audio_backend=active_backend,
             keep_backend_open=active_backend is not None,
             min_rms=self.min_rms,
@@ -906,7 +938,8 @@ class VoiceAgentCoordinator:
         self.turn_counter += 1
         turn_id = f"Turn-{self.turn_counter}"
         collector = self.logger.new_turn(self.turn_counter)
-        print(f"\n\033[1;34m{'='*25} {turn_id} {'='*25}\033[0m")
+        if not self.compact:
+            print(f"\n\033[1;34m{'='*25} {turn_id} {'='*25}\033[0m")
 
         active_session_backend = (
             self.ensure_audio_backend(start=True)
@@ -951,6 +984,7 @@ class VoiceAgentCoordinator:
                     streaming_stt=self.streaming_stt if self.stream_stt else None,
                     turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
                     verbose=self.verbose,
+                    compact=self.compact,
                     audio_backend=active_session_backend,
                     keep_backend_open=active_session_backend is not None,
                     min_rms=active_min_rms,
@@ -989,6 +1023,7 @@ class VoiceAgentCoordinator:
                     streaming_stt=self.streaming_stt if self.stream_stt else None,
                     turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
                     verbose=self.verbose,
+                    compact=self.compact,
                     audio_backend=active_session_backend,
                     keep_backend_open=active_session_backend is not None,
                     min_rms=active_min_rms,
@@ -1010,6 +1045,7 @@ class VoiceAgentCoordinator:
                 streaming_stt=self.streaming_stt if self.stream_stt else None,
                 turn_predictor=self.turn_predictor if self.dynamic_turn_prediction else None,
                 verbose=self.verbose,
+                compact=self.compact,
                 initial_speech_frames=initial_frames,
                 audio_backend=active_session_backend,
                 keep_backend_open=active_session_backend is not None,
@@ -1066,7 +1102,10 @@ class VoiceAgentCoordinator:
             collector.finish(include_transcripts=False)
             return True
 
-        print(f"\n\033[1;96m👤 User Said:\033[0m \"\033[1m{transcript}\033[0m\" \033[2m({stt_latency_ms:.1f} ms via {stt_engine})\033[0m")
+        if self.compact:
+            print(f"You        {transcript}", flush=True)
+        else:
+            print(f"\n\033[1;96m👤 User Said:\033[0m \"\033[1m{transcript}\033[0m\" \033[2m({stt_latency_ms:.1f} ms via {stt_engine})\033[0m")
 
         # Check and resolve conversational disfluencies / mid-utterance self-corrections (Stage 22)
         disfluency_meta: dict[str, Any] | None = None
@@ -1076,12 +1115,13 @@ class VoiceAgentCoordinator:
             if disfluency_res.is_disfluent:
                 disfluency_meta = disfluency_res.to_dict()
                 collector.set_metadata("disfluency", disfluency_meta)
-                print(
-                    f"\n\033[1;95m✨ [DISFLUENCY REPAIRED] ({disfluency_res.pivot_category})\033[0m\n"
-                    f"  \033[91mRetracted:\033[0m   \"{disfluency_res.reparandum}\" \033[2m(abandoned via '{disfluency_res.interregnum}')\033[0m\n"
-                    f"  \033[92mIntended:\033[0m    \"{disfluency_res.repair}\"\n"
-                    f"  \033[96mClean Query:\033[0m \"{disfluency_res.normalized_text}\" \033[2m({disfluency_res.latency_ms*1000:.1f}µs parse latency)\033[0m\n"
-                )
+                if not self.compact:
+                    print(
+                        f"\n\033[1;95m✨ [DISFLUENCY REPAIRED] ({disfluency_res.pivot_category})\033[0m\n"
+                        f"  \033[91mRetracted:\033[0m   \"{disfluency_res.reparandum}\" \033[2m(abandoned via '{disfluency_res.interregnum}')\033[0m\n"
+                        f"  \033[92mIntended:\033[0m    \"{disfluency_res.repair}\"\n"
+                        f"  \033[96mClean Query:\033[0m \"{disfluency_res.normalized_text}\" \033[2m({disfluency_res.latency_ms*1000:.1f}µs parse latency)\033[0m\n"
+                    )
                 if self.disfluency_mode == "normalize":
                     effective_transcript = disfluency_res.normalized_text
                 elif self.disfluency_mode == "steering":
@@ -1109,18 +1149,24 @@ class VoiceAgentCoordinator:
             and self.enable_lexical_backchannel
             and self.backchannel_detector.classify_text(effective_transcript).is_backchannel
         ):
-            print(
-                f"\n\033[2m[Carryover Guard] Ignored late continuer (\"{effective_transcript}\") "
-                "— returning to listening without spawning a new turn.\033[0m\n"
-            )
+            if self.compact:
+                print("Acknowledgement received.")
+            else:
+                print(
+                    f"\n\033[2m[Carryover Guard] Ignored late continuer (\"{effective_transcript}\") "
+                    "— returning to listening without spawning a new turn.\033[0m\n"
+                )
             collector.set_metadata("carryover_continuer_filtered", True)
             collector.set_transcripts(transcript, "")
             collector.finish(include_transcripts=False)
             return True
 
         if is_stall_phrase(effective_transcript):
-            print(f"\n[Coordinator] Short stall/hold phrase detected (\"{effective_transcript}\"). Acknowledging immediately...")
+            if not self.compact:
+                print(f"\n[Coordinator] Short stall/hold phrase detected (\"{effective_transcript}\"). Acknowledging immediately...")
             ack_text = "I'm listening, go ahead."
+            if self.compact:
+                print(f"Assistant  {ack_text}")
             ack_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
             if active_session_backend is not None and self.stream_tts:
                 self.streaming_pipeline.output_path = ack_wav
@@ -1144,7 +1190,8 @@ class VoiceAgentCoordinator:
             collector.set_transcripts(transcript, ack_text)
             collector.finish(include_transcripts=False)
             # Playback controls should not evict substantive conversation turns.
-            print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
+            if not self.compact:
+                print(f"[Telemetry] Saved turn {self.turn_counter} metrics to {self.logger.log_file}")
             return True
 
         # ----------------------------------------------------
@@ -1169,12 +1216,15 @@ class VoiceAgentCoordinator:
             resumption_text = self.resumption_engine.build_resumption_text()
             assert resumption_text is not None
 
-            print(
-                f"\n\033[1;92m⚡ [ZERO-LLM FAST PATH: CONVERSATIONAL RESUMPTION]\033[0m\n"
-                f"  \033[93mOverlap Anchor:\033[0m \"{envelope.anchor_words}\"\n"
-                f"  \033[96mResumed Utterance:\033[0m \"{resumption_text}\"\n"
-                f"  \033[2m[100% LLM Bypass] Synthesizing saved text with Piper...\033[0m\n"
-            )
+            if self.compact:
+                print("Resuming saved reply…", flush=True)
+            else:
+                print(
+                    f"\n\033[1;92m⚡ [ZERO-LLM FAST PATH: CONVERSATIONAL RESUMPTION]\033[0m\n"
+                    f"  \033[93mOverlap Anchor:\033[0m \"{envelope.anchor_words}\"\n"
+                    f"  \033[96mResumed Utterance:\033[0m \"{resumption_text}\"\n"
+                    f"  \033[2m[100% LLM Bypass] Synthesizing saved text with Piper...\033[0m\n"
+                )
 
             if self.stream_tts:
                 output_wav = Path(f"recordings/derived/turn_{self.turn_counter}_assistant.wav")
@@ -1318,6 +1368,8 @@ class VoiceAgentCoordinator:
                 if key in stream_metrics:
                     collector.set_metadata(key, stream_metrics[key])
             spoken_reply = stream_metrics.get("spoken_reply", clean_reply)
+            if self.compact:
+                print_compact_reply(stream_metrics)
             if stream_metrics.get("interrupted"):
                 interrupt_lat = stream_metrics.get("interruption_latency_ms", 0.0)
                 sustained_ms = stream_metrics.get("interruption_sustained_ms", 0.0)
@@ -1329,19 +1381,22 @@ class VoiceAgentCoordinator:
                 collector.set_metadata("pre_playback_collision", is_pre_playback)
                 collector.set_metadata("interruption_latency_ms", interrupt_lat)
                 collector.set_metadata("interruption_sustained_ms", sustained_ms)
-                if is_pre_playback:
-                    print(
-                        f"\n\033[1;91m⚡ [TURN COLLISION DETECTED] User spoke during generation!\033[0m "
-                        f"\033[93mGeneration aborted in {interrupt_lat:.1f} ms before speaker onset.\033[0m\n"
-                        f"\033[2m[User Precedence] Assistant yielded to user prompt without playing outdated reply.\033[0m\n"
-                    )
+                if self.compact:
+                    print("Yielded before playback." if is_pre_playback else "Playback interrupted.")
                 else:
-                    int_desc = f" ({int_type}: '{int_transcript}')" if int_transcript else f" ({int_type})"
-                    print(
-                        f"\n\033[1;91m🛑 [BARGE-IN DETECTED] Playback halted by user interruption!{int_desc}\033[0m "
-                        f"\033[93mDetection to abort decision: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms)\033[0m\n"
-                        f"\033[2m[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\"\033[0m\n"
-                    )
+                    if is_pre_playback:
+                        print(
+                            f"\n\033[1;91m⚡ [TURN COLLISION DETECTED] User spoke during generation!\033[0m "
+                            f"\033[93mGeneration aborted in {interrupt_lat:.1f} ms before speaker onset.\033[0m\n"
+                            f"\033[2m[User Precedence] Assistant yielded to user prompt without playing outdated reply.\033[0m\n"
+                        )
+                    else:
+                        int_desc = f" ({int_type}: '{int_transcript}')" if int_transcript else f" ({int_type})"
+                        print(
+                            f"\n\033[1;91m🛑 [BARGE-IN DETECTED] Playback halted by user interruption!{int_desc}\033[0m "
+                            f"\033[93mDetection to abort decision: {interrupt_lat:.1f} ms (Sustained speech: {sustained_ms:.1f} ms)\033[0m\n"
+                            f"\033[2m[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\"\033[0m\n"
+                        )
 
                 # Capture interruption envelope for Stage 20.3 / 20.4 conversational resumption!
                 env = self.resumption_engine.capture_interruption(
@@ -1350,7 +1405,7 @@ class VoiceAgentCoordinator:
                     spoken_reply=spoken_reply,
                     interruption_type=int_type,
                 )
-                if env.has_residual():
+                if env.has_residual() and not self.compact:
                     residual_wc = len(env.unspoken_residual.split())
                     print(f"\033[2m[Resumption Context] Preserved unspoken residual ({residual_wc} words) with anchor \"{env.anchor_words}\" for overlap resumption.\033[0m\n")
 
@@ -1369,10 +1424,13 @@ class VoiceAgentCoordinator:
                     if stream_metrics.get("t_restore_requested") is not None
                     else "No volume restoration requested."
                 )
-                print(
-                    f"\n\033[1;96m💬 [BACKCHANNEL CONTINUER DETECTED] User vocalized: \"{bc_tx}\"\033[0m\n"
-                    f"\033[2m[Floor Yielding] {recovery}\033[0m\n"
-                )
+                if self.compact:
+                    print(f"Acknowledgement  {bc_tx}")
+                else:
+                    print(
+                        f"\n\033[1;96m💬 [BACKCHANNEL CONTINUER DETECTED] User vocalized: \"{bc_tx}\"\033[0m\n"
+                        f"\033[2m[Floor Yielding] {recovery}\033[0m\n"
+                    )
 
             if stream_metrics.get("loop_detected"):
                 loop_pat = stream_metrics.get("loop_pattern", "unknown")
@@ -1404,6 +1462,7 @@ class VoiceAgentCoordinator:
 
             is_fast = bool(vad_metrics.get("turn_predicted_fast", False))
             print_turn_scorecard(
+                compact=self.compact,
                 turn_id=turn_id,
                 vad_delay_ms=vad_delay_ms,
                 is_fast_turn=is_fast,
@@ -1432,7 +1491,8 @@ class VoiceAgentCoordinator:
             # STATE 3 & 4: SEQUENTIAL BASELINE (Non-Streaming)
             # ----------------------------------------------------
             if not is_resumption:
-                print("[State: GENERATING] Requesting response from local Qwen...")
+                if not self.compact:
+                    print("[State: GENERATING] Requesting response from local Qwen...")
                 t_llm_start = time.perf_counter()
                 collector.record_event(EventName.LLM_REQUEST_START, t_llm_start)
                 try:
@@ -1523,13 +1583,17 @@ class VoiceAgentCoordinator:
                 collector.set_metadata("tts_audio_duration_sec", tts_metrics.get("audio_duration_sec"))
                 collector.set_metadata("tts_rtf", tts_metrics.get("rtf"))
 
-            print(f"\033[1;92m🤖 Assistant:\033[0m {clean_reply}")
+            if self.compact:
+                print(f"Assistant  {clean_reply}")
+            else:
+                print(f"\033[1;92m🤖 Assistant:\033[0m {clean_reply}")
 
             # Calculate sequential timeline to first audible sound
             ttfa_ms = tts_metrics.get("ttfa_ms", 0.0) if tts_metrics else 0.0
             is_fast = bool(vad_metrics.get("turn_predicted_fast", False))
 
             print_turn_scorecard(
+                compact=self.compact,
                 turn_id=turn_id,
                 vad_delay_ms=vad_delay_ms,
                 is_fast_turn=is_fast,
@@ -1685,6 +1749,7 @@ def render_menu_lines(
     active_index: int,
     title: str = "VoiceAgent Launcher",
     ansi_highlight: bool = True,
+    compact: bool = False,
 ) -> list[str]:
     """Render visual menu lines with the active row highlighted."""
     lines = [
@@ -1692,6 +1757,8 @@ def render_menu_lines(
         f" {title}",
         "=" * 72,
     ]
+    if compact:
+        lines = [f"  {title}", ""]
     for idx, (label, _action) in enumerate(items, start=1):
         is_active = (idx - 1) == active_index
         if is_active:
@@ -1701,7 +1768,7 @@ def render_menu_lines(
                 lines.append(f"  ❯ {idx}. {label}")
         else:
             lines.append(f"    {idx}. {label}")
-    lines.append("-" * 72)
+    lines.append("" if compact else "-" * 72)
     if ansi_highlight:
         lines.append("  ↑/↓ move  |  Enter confirm  |  Ctrl+C quit")
     else:
@@ -1911,17 +1978,18 @@ def _interactive_arrow_select_posix(
     title: str,
     input_stream: TextIO,
     output_stream: TextIO,
+    compact: bool = False,
 ) -> str:
     """Run raw cbreak arrow-key selector, always restoring termios state & cursor in finally."""
     active_idx = 0
-    lines = render_menu_lines(items, active_idx, title=title, ansi_highlight=True)
+    lines = render_menu_lines(items, active_idx, title=title, ansi_highlight=True, compact=compact)
 
     output_stream.write("\n".join(lines) + "\n")
     output_stream.flush()
 
     def _redraw() -> None:
         nonlocal lines
-        lines = render_menu_lines(items, active_idx, title=title, ansi_highlight=True)
+        lines = render_menu_lines(items, active_idx, title=title, ansi_highlight=True, compact=compact)
         buf = [f"\033[{len(lines)}A"]
         for line in lines:
             buf.append(f"\r\033[2K{line}\n")
@@ -1963,9 +2031,10 @@ def _fallback_numeric_menu(
     title: str,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
+    compact: bool = False,
 ) -> str:
     """Non-TTY numeric selector with explicit choice validation (no blind default Enter)."""
-    for line in render_menu_lines(items, active_index=-1, title=title, ansi_highlight=False):
+    for line in render_menu_lines(items, active_index=-1, title=title, ansi_highlight=False, compact=compact):
         output_fn(line)
 
     n = len(items)
@@ -1997,17 +2066,19 @@ def interactive_menu_select(
     output_stream: TextIO | None = None,
     input_fn: Callable[[str], str] | None = None,
     output_fn: Callable[[str], None] | None = None,
+    compact: bool = False,
 ) -> str:
     """Select an option via raw arrow keys on POSIX TTYs, or validated numeric input otherwise."""
     in_s = input_stream if input_stream is not None else sys.stdin
     out_s = output_stream if output_stream is not None else sys.stdout
 
     if input_fn is None and output_fn is None and _can_use_posix_raw_menu(in_s, out_s):
-        return _interactive_arrow_select_posix(items, title, in_s, out_s)
+        return _interactive_arrow_select_posix(items, title, in_s, out_s, compact)
 
     return _fallback_numeric_menu(
         items,
         title,
+        compact=compact,
         input_fn=input_fn if input_fn is not None else input,
         output_fn=output_fn if output_fn is not None else print,
     )
@@ -2054,6 +2125,7 @@ def _create_coordinator_from_args(
         kb_path=kb_target,
         use_last_transcript=use_last,
         verbose=args.verbose,
+        compact=getattr(args, "compact", False),
     )
 
 
@@ -2803,7 +2875,12 @@ def main() -> None:
         default=True,
         help="enable built-in allowlisted local utility tools & spoken-confirmed macOS actions (default: True)",
     )
-    parser.add_argument(
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument(
+        "--compact", action="store_true",
+        help="show concise conversation and transcription output without timing scorecards",
+    )
+    display.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -2914,6 +2991,7 @@ def main() -> None:
             chunk_timeout_sec=DEFAULT_CHUNK_TIMEOUT_SEC,
             no_speech_threshold=DEFAULT_LONG_NO_SPEECH_THRESHOLD,
             no_save_prompt=skip_save,
+            compact=args.compact,
             output_format=getattr(args, "format", "txt"),
             clean_disfluencies=getattr(args, "clean_disfluencies", False),
             summarize=getattr(args, "summarize", False),
@@ -2943,6 +3021,8 @@ def main() -> None:
 
     exit_code = run_launcher_loop(
         live_runner=_run_live,
+        menu_selector=(lambda items: interactive_menu_select(items, title="VoiceAgent", compact=True))
+        if args.compact else None,
         transcribe_runner=lambda: _run_transcribe_once(explicit_path=None, skip_save=args.no_save_prompt),
     )
     sys.exit(exit_code)

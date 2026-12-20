@@ -754,6 +754,7 @@ def present_transcription_result(
     output_format: str = "txt",
     summary_text: str | None = None,
     disfluencies_repaired: int = 0,
+    compact: bool = False,
 ) -> str:
     """Print assembled text or `.srt`/`.vtt` subtitles and telemetry without writing to disk."""
     fmt = output_format.strip().lower()
@@ -761,9 +762,12 @@ def present_transcription_result(
         raise ValueError(f"Unsupported transcript format {output_format!r}; expected txt, srt, or vtt.")
     assembled = format_transcription_output(result, output_format=fmt)
     title_suffix = f" [{fmt.upper()}]" if fmt != "txt" else ""
-    output_fn("\n" + "=" * 72)
-    output_fn(f" Transcript{title_suffix}: {result.source_path.name}")
-    output_fn("=" * 72)
+    if compact:
+        output_fn(f"\nTranscript{title_suffix} · {result.source_path.name}")
+    else:
+        output_fn("\n" + "=" * 72)
+        output_fn(f" Transcript{title_suffix}: {result.source_path.name}")
+        output_fn("=" * 72)
     output_fn(assembled if assembled else "(no spoken speech detected)")
     if disfluencies_repaired > 0:
         output_fn("-" * 72)
@@ -772,9 +776,15 @@ def present_transcription_result(
         output_fn("-" * 72)
         output_fn("Summary (local Qwen):")
         output_fn(summary_text)
-    output_fn("-" * 72)
-    output_fn(format_telemetry_summary(result))
-    output_fn("=" * 72)
+    if compact:
+        status = "Partial" if result.interrupted else "Complete"
+        filtered = sum(c.was_filtered for c in result.chunks)
+        output_fn(f"{status} · {result.completed_chunks}/{result.total_chunks} chunks · "
+                  f"{filtered} filtered · {result.word_count} words")
+    else:
+        output_fn("-" * 72)
+        output_fn(format_telemetry_summary(result))
+        output_fn("=" * 72)
     return assembled
 
 
@@ -1033,6 +1043,7 @@ def run_file_transcription_session(
     chunk_timeout_sec: float = DEFAULT_CHUNK_TIMEOUT_SEC,
     no_speech_threshold: float = DEFAULT_LONG_NO_SPEECH_THRESHOLD,
     no_save_prompt: bool = False,
+    compact: bool = False,
     allow_cli_fallback: bool = True,
     output_format: str = "txt",
     clean_disfluencies: bool = False,
@@ -1062,9 +1073,15 @@ def run_file_transcription_session(
             return None, None
         target_path = selected
 
-    output_fn(f"\nPreparing audio: {target_path}")
+    def progress(chunk: TranscribedChunk, duration: float) -> None:
+        if sys.stdout.isatty() and output_fn is print:
+            print(f"\rProcessed to {format_timestamp_mm_ss(chunk.end_sec)} / "
+                  f"{format_timestamp_mm_ss(duration)}", end="", flush=True)
+
+    output_fn(f"\nPreparing audio: {target_path.name if compact else target_path}")
     result = transcribe_audio_file(
         target_path,
+        progress_callback=progress if compact else None,
         chunk_timeout_sec=chunk_timeout_sec,
         no_speech_threshold=no_speech_threshold,
         allow_cli_fallback=allow_cli_fallback,
@@ -1089,6 +1106,7 @@ def run_file_transcription_session(
         output_format=fmt,
         summary_text=summary_text,
         disfluencies_repaired=repaired_count,
+        compact=compact,
     )
     saved_path: Path | None = None
     if not no_save_prompt:

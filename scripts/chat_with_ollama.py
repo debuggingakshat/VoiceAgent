@@ -364,6 +364,7 @@ def stream_chat(
     tool_calls: list[dict[str, Any]] = []
     final_chunk: dict[str, Any] | None = None
     in_thinking_block = False
+    compact = getattr(args, "compact", False)
     prefix_printed = False
 
     def _ensure_prefix() -> None:
@@ -422,11 +423,13 @@ def stream_chat(
                     continue
 
                 if content:
-                    _ensure_prefix()
+                    if not compact:
+                        _ensure_prefix()
                     if first_text_seconds is None and content.strip():
                         first_text_seconds = time.perf_counter() - request_started
                     text_parts.append(content)
-                    print(content, end="", flush=True)
+                    if not compact:
+                        print(content, end="", flush=True)
                     if on_token is not None:
                         on_token(content)
 
@@ -465,7 +468,7 @@ def stream_chat(
     if final_chunk is None:
         raise RuntimeError("Ollama ended the stream without a final done chunk.")
 
-    if verbose and not tool_calls:
+    if verbose and not compact and not tool_calls:
         print_final_metrics(
             final_chunk,
             first_text_seconds=first_text_seconds,
