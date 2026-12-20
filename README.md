@@ -34,7 +34,7 @@ OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live -
 2. Say **“Hold on”** while the assistant is speaking. Once it stops, say **“Continue.”**
 3. Say **“Goodbye”** or press **Ctrl+C** to end the session.
 
-Resumption uses the generated text saved at interruption and may repeat up to three words. If the agent hears its own voice, check the selected audio backend and try headphones.
+Say “Continue” to resume from a nearby sentence or clause in the saved reply. The agent normally repeats at most 12 words. If the agent hears its own voice, check the selected audio backend and try headphones.
 
 ### Transcribe a recording
 

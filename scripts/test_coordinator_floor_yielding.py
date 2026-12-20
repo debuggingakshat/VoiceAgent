@@ -88,7 +88,7 @@ def test_2_interruption_envelope_capture_and_resumption_dispatch() -> bool:
     )
 
     assert env.turn_id == 1
-    assert env.anchor_words == "largest coral reef", f"Expected 'largest coral reef', got '{env.anchor_words}'"
+    assert env.anchor_words == spoken_cutoff, f"Expected full sentence prefix, got '{env.anchor_words}'"
     assert env.has_residual() is True
     assert "composed of over 2,900 individual reefs" in env.unspoken_residual
 
@@ -108,7 +108,7 @@ def test_2_interruption_envelope_capture_and_resumption_dispatch() -> bool:
 
     resumption_text = agent.resumption_engine.build_resumption_text()
     assert resumption_text is not None
-    assert "As I was saying, largest coral reef ... system in the world" in resumption_text
+    assert "As I was saying, The Great Barrier Reef is the largest coral reef system in the world" in resumption_text
 
     print(f"  • Recognized resumption trigger: \"{user_transcript}\"")
     print(f"  • Synthesized Zero-LLM utterance: \"{resumption_text}\"")
@@ -171,7 +171,7 @@ def test_4_coordinator_zero_llm_execution_benchmark() -> bool:
     # Warmup execution to prime ONNX runtime threads
     _ = agent.streaming_pipeline.execute_text_turn("Warmup.", vad=agent.vad, enable_barge_in=False, enable_ducking=False)
 
-    resumption_text = "As I was saying, largest coral reef ... system in the world composed of over 2,900 individual reefs."
+    resumption_text = "As I was saying, The Great Barrier Reef is the largest coral reef system in the world composed of over 2,900 individual reefs."
 
     latencies_ttfa: list[float] = []
     total_durations: list[float] = []

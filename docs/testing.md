@@ -17,7 +17,7 @@ uv run python scripts/test_audio_ducking.py
 # Micro-STT continuer vs. abort command classification
 uv run python scripts/test_backchannel_classification.py
 
-# Full-duplex continuer recovery, abort & 3-word overlap rewind
+# Full-duplex continuer recovery, abort & bounded sentence and clause rewind
 uv run python scripts/test_backchannel_discrimination.py
 
 # Conversational disfluency self-correction & latency benchmark

@@ -109,7 +109,7 @@ uv run --frozen python scripts/run_agent.py --help
 | `--max-history-turns` | `3` | Maximum conversation turns retained in working memory. |
 | `--listen-timeout-sec` | `20.0` | Inactivity timeout (seconds) before ending an idle listening loop. |
 | `--lexical-backchannel` / `--no-lexical-backchannel` | `True` | Micro-STT burst classification for continuers vs aborts. |
-| `--anchor-word-count` | `3` | Words to rewind during conversational overlap resumption. |
+| `--anchor-word-count` | `5` | Fallback rewind in words (1–6) when no sentence or clause boundary fits the 12-word window. |
 | `--disfluency-mode` | `normalize` | Resolution mode: `normalize` (Mode A), `steering` (Mode B), `hybrid`, or `off`. |
 | `--force-webrtc` | `False` | Force cross-platform WebRTC AEC3 + `miniaudio` backend instead of macOS CoreAudio VPIO. |
 | `--persistent-audio` / `--no-persistent-audio` | `True` | Keep one initialized `AudioBackend` stream running across all conversational turns. |

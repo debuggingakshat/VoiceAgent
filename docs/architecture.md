@@ -66,7 +66,7 @@ The classifier can retry a short “oh” with up to 192 ms of preceding audio w
 
 ## 5. Resuming an interrupted reply
 - A short pause request such as “Yeah, but hold on” preserves the interrupted reply. A new question clears it.
-- “Continue” or “Go on” sends the saved remainder directly to Piper, with up to three words of overlap. The cutoff is estimated from playback progress. Only text already generated can be resumed.
+- “Continue” or “Go on” sends saved text directly to Piper. Within a 12-word rewind window the agent prefers the current sentence start, then a nearby clause marked by punctuation. Otherwise it rewinds five words by default. Punctuation is a heuristic, so lists and abbreviations can still produce awkward restarts. If the spoken prefix cannot be aligned, the agent replays the saved reply from the beginning to avoid skipping content. Repeated interruptions advance the original answer in memory without adding the spoken introduction or repeated context. The cutoff is estimated from playback progress. Only text already generated can be resumed.
 - Run `uv run python scripts/test_conversational_resumption.py` to measure warm synthesis time to first audio with playback disabled. This excludes device latency and does not measure time saved relative to an LLM request.
 
 ## 6. Spoken corrections

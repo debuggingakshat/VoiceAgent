@@ -1,14 +1,7 @@
 # Copyright (C) 2026 Akshat
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Conversational Resumption & Overlap Rewind Engine for Spoken Dialogue.
-
-Provides Zero-LLM instant conversational resumption when a turn is interrupted:
-1. Captures an `InterruptionEnvelope` upon confirmed barge-in (spoken text, anchor words, unspoken residual).
-2. Detects user conversational resume intents ("continue", "go on", "keep going", "what were you saying?").
-3. Synthesizes a 3-to-4 word overlap anchor ("As I was saying, [3 words] ... [residual]")
-   bypassing LLM generation when a saved continuation exists.
-"""
+"""Resume saved speech at a nearby sentence or clause without another LLM call."""
 
 from __future__ import annotations
 
@@ -36,6 +29,37 @@ RESUMPTION_REGEX = re.compile(
 )
 
 
+MAX_REWIND = 12
+_SENTENCE = re.compile(r"""[.!?…]+["'”’)]*\s+|\n""")
+_CLAUSE = re.compile(r"""[,:;]["'”’)]*\s+|[—–]|\s-\s""")
+_TITLE = re.compile(r"\b(?:mr|mrs|ms|dr|prof|sr|jr|e\.g|i\.e|[a-z])\.$", re.I)
+
+
+def restart_index(text: str, tokens: list[re.Match[str]], cutoff: int, fallback: int) -> int:
+    """Return a token index. Only search the already spoken side of the cut."""
+    if cutoff == len(tokens):
+        return cutoff
+    clause = None
+    for i in range(cutoff, max(0, cutoff - MAX_REWIND - 1), -1):
+        left = tokens[i - 1].end()
+        gap = text[left:tokens[i].start()]
+        if _SENTENCE.search(gap) and not _TITLE.search(text[:left + 1]):
+            return i
+        if clause is None and _CLAUSE.search(gap):
+            clause = i
+    if cutoff <= MAX_REWIND:
+        return 0
+    if clause is not None:
+        if clause < cutoff and tokens[clause].group().lower() == "and":
+            return clause + 1
+        return clause
+    start = cutoff - fallback
+    # Avoid starting in the middle of contractions, hyphenated words or numbers.
+    while start and not any(c.isspace() for c in text[tokens[start - 1].end():tokens[start].start()]):
+        start -= 1
+    return start if cutoff - start <= MAX_REWIND else cutoff - fallback
+
+
 @dataclass
 class InterruptionEnvelope:
     """State snapshot captured when an assistant utterance is aborted mid-speech."""
@@ -47,6 +71,7 @@ class InterruptionEnvelope:
     unspoken_residual: str
     interruption_type: str = "barge_in"
     timestamp: float = 0.0
+    restart_offset: int = 0
 
     def has_residual(self) -> bool:
         """Check if there is meaningful unspoken text remaining to resume."""
@@ -61,7 +86,7 @@ class ResumptionEngine:
 
     def __init__(
         self,
-        anchor_word_count: int = 3,
+        anchor_word_count: int = 5,
         default_preamble: str = "As I was saying, ",
     ) -> None:
         self.anchor_word_count = max(1, min(6, anchor_word_count))
@@ -88,51 +113,20 @@ class ResumptionEngine:
         full_clean = full_reply.strip()
         raw_spoken = spoken_reply.strip()
 
-        # Handle case where user interrupted before physical speech began
-        if raw_spoken in ("", "[interrupted before speaking]"):
-            envelope = InterruptionEnvelope(
-                turn_id=turn_id,
-                full_assistant_reply=full_clean,
-                spoken_reply="",
-                anchor_words="",
-                unspoken_residual=full_clean,
-                interruption_type=interruption_type,
-                timestamp=time.perf_counter(),
-            )
-            self.active_envelope = envelope
-            return envelope
-
-        # Strip UI interruption marker (`— [interrupted]`) so anchors and residual matching stay exact
         spoken_clean = re.sub(
             r"\s*—?\s*\[interrupted(?:\s+before\s+speaking)?\]\s*$",
-            "",
-            raw_spoken,
-            flags=re.IGNORECASE,
+            "", raw_spoken, flags=re.IGNORECASE,
         ).rstrip("— ").strip()
-        if not spoken_clean:
-            envelope = InterruptionEnvelope(
-                turn_id=turn_id,
-                full_assistant_reply=full_clean,
-                spoken_reply="",
-                anchor_words="",
-                unspoken_residual=full_clean,
-                interruption_type=interruption_type,
-                timestamp=time.perf_counter(),
-            )
-            self.active_envelope = envelope
-            return envelope
-
-        # The playback estimate can omit punctuation or normalize whitespace.
-        # Align whole words at the beginning, never a repeated phrase later on.
         tokens = list(re.finditer(r"\w+", full_clean))
         spoken = re.findall(r"\w+", spoken_clean)
-        if spoken and [t.group().casefold() for t in tokens[:len(spoken)]] == [w.casefold() for w in spoken]:
-            residual = full_clean[tokens[len(spoken) - 1].end():].lstrip(" ,;:.-!?…")
-            anchor_words = " ".join(spoken_clean.split()[-self.anchor_word_count:])
-        else:
-            # An uncertain alignment must not silently skip unspoken content.
-            residual = full_clean
-            anchor_words = ""
+        cutoff = len(spoken)
+        # Uncertain alignment must never drop potentially unheard words.
+        if [t.group().casefold() for t in tokens[:cutoff]] != [w.casefold() for w in spoken]:
+            cutoff = 0
+        start = restart_index(full_clean, tokens, cutoff, self.anchor_word_count)
+        end = tokens[cutoff - 1].end() if cutoff else 0
+        residual = full_clean[end:].lstrip(" ,;:.-!?…") if cutoff else full_clean
+        anchor_words = full_clean[tokens[start].start():end] if start < cutoff else ""
 
         envelope = InterruptionEnvelope(
             turn_id=turn_id,
@@ -142,6 +136,7 @@ class ResumptionEngine:
             unspoken_residual=residual,
             interruption_type=interruption_type,
             timestamp=time.perf_counter(),
+            restart_offset=tokens[start].start() if 0 < start < len(tokens) else 0,
         )
         self.active_envelope = envelope
         return envelope
@@ -157,22 +152,28 @@ class ResumptionEngine:
             return None
 
         lead = preamble if preamble is not None else self.default_preamble
-        if lead and target_env.full_assistant_reply.startswith(lead):
-            # A second interruption can land during the generated introduction.
-            if not target_env.anchor_words or len(target_env.spoken_reply) <= len(lead):
-                return target_env.full_assistant_reply
-            spoken_body = target_env.spoken_reply[len(lead):].replace(" ... ", " ")
-            anchor = " ".join(spoken_body.rstrip(" .").split()[-self.anchor_word_count:])
-        else:
-            anchor = target_env.anchor_words
-        if anchor:
-            # Repeat a short anchor to restore context.
-            resumption = f"{lead}{anchor} ... {target_env.unspoken_residual}"
-        else:
-            # Utterance was interrupted before speech onset
-            resumption = f"{lead}{target_env.unspoken_residual}"
+        # Slice the original text to preserve punctuation at the join.
+        body = target_env.full_assistant_reply[target_env.restart_offset:]
+        if lead and body.startswith(lead):
+            return body
+        return (lead + body).strip()
 
-        return resumption.strip()
+    def recapture(self, previous: InterruptionEnvelope, spoken: str, turn_id: int,
+                  interruption_type: str) -> InterruptionEnvelope:
+        """Map resumed playback back to the original reply, ignoring repeated words."""
+        playback = self.build_resumption_text(previous) or ""
+        heard = re.findall(r"\w+", spoken.split("[interrupted", 1)[0].casefold())
+        expected = re.findall(r"\w+", playback.casefold())
+        original = previous.full_assistant_reply
+        tokens = list(re.finditer(r"\w+", original))
+        remaining = len(re.findall(r"\w+", previous.unspoken_residual))
+        # The preamble and rewind precede the same suffix as the original.
+        progress = len(heard) - (len(expected) - remaining)
+        if progress <= 0 or heard != expected[:len(heard)]:
+            self.active_envelope = previous
+            return previous
+        end = tokens[len(tokens) - remaining + progress - 1].end()
+        return self.capture_interruption(turn_id, original, original[:end], interruption_type)
 
     def clear(self) -> None:
         """Clear active envelope upon normal turn completion or new topic query."""
@@ -180,5 +181,5 @@ class ResumptionEngine:
 
 
 def get_default_resumption_engine() -> ResumptionEngine:
-    """Return a singleton instance of ResumptionEngine."""
+    """Create a fresh resumption engine for one conversation."""
     return ResumptionEngine()

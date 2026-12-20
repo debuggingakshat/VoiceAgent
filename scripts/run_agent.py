@@ -404,7 +404,7 @@ class VoiceAgentCoordinator:
         unducking_ramp_ms: float = 100.0,
         barge_in_watermark_ms: float = 650.0,
         enable_lexical_backchannel: bool = True,
-        anchor_word_count: int = 3,
+        anchor_word_count: int = 5,
         disfluency_mode: str = "normalize",
         force_webrtc: bool = False,
         warm_llm: bool = False,
@@ -1397,13 +1397,15 @@ class VoiceAgentCoordinator:
                             f"\033[2m[Context Preservation] Assistant speech truncated to: \"{spoken_reply}\"\033[0m\n"
                         )
 
-                # Capture interruption envelope for Stage 20.3 / 20.4 conversational resumption!
-                env = self.resumption_engine.capture_interruption(
-                    turn_id=self.turn_counter,
-                    full_reply=stream_metrics["assistant_reply"],
-                    spoken_reply=spoken_reply,
-                    interruption_type=int_type,
-                )
+                if is_resumption and envelope is not None:
+                    env = self.resumption_engine.recapture(envelope, spoken_reply, self.turn_counter, int_type)
+                else:
+                    env = self.resumption_engine.capture_interruption(
+                        turn_id=self.turn_counter,
+                        full_reply=stream_metrics["assistant_reply"],
+                        spoken_reply=spoken_reply,
+                        interruption_type=int_type,
+                    )
                 if env.has_residual() and not self.compact:
                     residual_wc = len(env.unspoken_residual.split())
                     print(f"\033[2m[Resumption Context] Preserved unspoken residual ({residual_wc} words) with anchor \"{env.anchor_words}\" for overlap resumption.\033[0m\n")
@@ -1629,14 +1631,16 @@ class VoiceAgentCoordinator:
 
         # Update bounded conversational history using sanitized assistant text (never leak `[interrupted]` tags)
         history_assistant_text = strip_interruption_markers(recorded_reply)
-        if (is_resumption and envelope is not None and envelope.spoken_reply
-                and self.history and self.history[-1].get("role") == "assistant"
-                and self.history[-1].get("content") == strip_interruption_markers(envelope.spoken_reply)
-                and self.resumption_engine.active_envelope is None
-                and history_assistant_text):
-            # A completed continuation belongs to the original question. Keep
-            # the spoken overlap and resumption preamble out of model history.
-            self.history[-1]["content"] = strip_interruption_markers(envelope.full_assistant_reply)
+        if is_resumption and envelope is not None:
+            # Track progress in the original answer, even across repeated stops.
+            pending = self.resumption_engine.active_envelope
+            progress = pending.spoken_reply if pending is not None else envelope.full_assistant_reply
+            history_assistant_text = strip_interruption_markers(progress)
+            if (envelope.spoken_reply and self.history and self.history[-1].get("role") == "assistant"
+                    and self.history[-1].get("content") == strip_interruption_markers(envelope.spoken_reply)):
+                self.history[-1]["content"] = history_assistant_text
+            elif transcript and history_assistant_text:
+                self._append_history_turn(transcript, history_assistant_text)
         elif transcript and history_assistant_text:
             history_user_text = (
                 str(disfluency_meta.get("normalized_text", transcript))
@@ -2822,8 +2826,8 @@ def main() -> None:
     parser.add_argument(
         "--anchor-word-count",
         type=int,
-        default=3,
-        help="number of spoken words to rewind as conversational overlap anchor upon resumption (default: 3)",
+        default=5,
+        help="fallback rewind when no nearby sentence or clause is available (1–6 words, default: 5)",
     )
     parser.add_argument(
         "--disfluency-mode",

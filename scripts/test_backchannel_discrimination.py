@@ -10,8 +10,8 @@ Unifies and verifies the three core interactional dialogue behaviors:
 2. Interruption Test: User barking brief abort commands ("wait stop") halts playback in < 350 ms
    (including micro-STT classification) with a click-free 12ms fade-out, capturing an InterruptionEnvelope
    (state: ABORTED, interruption_type: 'lexical_barge_in').
-3. Resumption Test: User saying "continue" after interruption triggers 3-word overlap anchor rewind
-   ("As I was saying, [3 words] ... [residual]") executing Zero-LLM instant resumption in < 80 ms TTFA.
+3. Resumption Test: User saying "continue" after interruption triggers bounded overlap anchor rewind
+   ("As I was saying, [saved sentence or clause]") executing Zero-LLM instant resumption in < 80 ms TTFA.
 """
 
 from __future__ import annotations
@@ -260,15 +260,15 @@ def test_2_interruption_and_envelope_capture() -> tuple[bool, InterruptionEnvelo
     print(f"    - Residual:      \"{envelope.unspoken_residual[:60]}...\"")
 
     assert envelope.has_residual() is True, "Envelope must have unspoken residual!"
-    assert len(envelope.anchor_words.split()) <= 3, "Anchor words must be <= 3 words!"
+    assert len(envelope.anchor_words.split()) <= 12, "Rewind exceeded 12 words"
 
     print("  [PASS] Interruption test verified: abort command halted speech in < 350 ms!")
     return True, envelope
 
 
 def test_3_conversational_resumption_benchmark(envelope: InterruptionEnvelope) -> bool:
-    """Scenario 3: User says 'continue' -> 3-word overlap rewind in < 80 ms TTFA with Zero-LLM."""
-    print("\n--- Test 3: Resumption Test (3-Word Overlap Rewind & Zero-LLM Benchmark) ---")
+    """Scenario 3: User says 'continue' -> bounded overlap rewind in < 80 ms TTFA with Zero-LLM."""
+    print("\n--- Test 3: Resumption Test (Bounded Overlap Rewind & Zero-LLM Benchmark) ---")
     engine = ResumptionEngine(anchor_word_count=3)
     voice = load_piper_voice(DEFAULT_PIPER_MODEL)
     pipeline = StreamingPipeline(piper_voice=voice, play_audio=False)
@@ -315,7 +315,7 @@ def test_3_conversational_resumption_benchmark(envelope: InterruptionEnvelope) -
     print(f"  • LLM bypassed. Playback disabled.")
 
     assert median_ttfa < 80.0, f"Resumption TTFA {median_ttfa:.1f} ms exceeded 80 ms target!"
-    print("  [PASS] Resumption test verified: 3-word overlap rewind executed in sub-80ms with 0ms LLM overhead!")
+    print("  [PASS] Resumption test verified: bounded overlap rewind executed in sub-80ms with 0ms LLM overhead!")
     return True
 
 
@@ -486,7 +486,7 @@ def main() -> None:
     passed_2, envelope = test_2_interruption_and_envelope_capture()
     assert passed_2
 
-    # Scenario 3: Resumption Flow (3-Word Overlap Rewind & Zero-LLM Fast Path)
+    # Scenario 3: Resumption Flow (Bounded Overlap Rewind & Zero-LLM Fast Path)
     assert test_3_conversational_resumption_benchmark(envelope)
 
     # Scenario 4: Silence/AEC-Residual Artifact Guard (Must NEVER false-abort)
