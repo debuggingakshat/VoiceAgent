@@ -19,7 +19,19 @@ PUBLIC = (*METRICS, "id", "warmup", "streaming", "order", "early_cutoff", "silen
 
 def group(rows):
     groups = {}
+    settings = {}
+    inputs = {}
     for row in rows:
+        validate_numbers(row)
+        digest = public_digest(row["input_sha256"])
+        public_digest(row["manifest_sha256"])
+        if inputs.setdefault(row["id"], digest) != digest:
+            raise ValueError("Unmatched input_sha256")
+        for field in ("manifest_sha256", "silence_ms", "model", "input_voice", "reply_voice", "engine"):
+            if field == "engine" and row.get("error"):
+                continue
+            if settings.setdefault(field, row.get(field)) != row.get(field):
+                raise ValueError(f"Unmatched {field}")
         key = (row["warmup"], row["id"])
         variants = groups.setdefault(key, {})
         if row["streaming"] in variants:
@@ -33,9 +45,6 @@ def group(rows):
         base, stream = variants[False], variants[True]
         if {base["order"], stream["order"]} != {1, 2}:
             raise ValueError(f"Invalid trial order for {key}")
-        for field in ("input_sha256", "manifest_sha256", "silence_ms", "model", "input_voice", "reply_voice"):
-            if base[field] != stream[field]:
-                raise ValueError(f"Unmatched {field} for {key}")
         if key[0]:
             continue
         if any(r.get("error") or r.get("early_cutoff") for r in (base, stream)):
@@ -62,6 +71,11 @@ def report(rows):
     print("Complete pairs", len(pairs), "excluded prompt IDs", excluded)
     if not pairs:
         raise ValueError("No usable pairs")
+    for field in ("transcript", "reply"):
+        checked = [(a, b) for a, b in pairs if field in a and field in b]
+        if checked:
+            mismatches = [a["id"] for a, b in checked if a[field].strip() != b[field].strip()]
+            print(field, "checked", len(checked), "different prompt IDs", mismatches)
     print("Metric                       baseline p50 / p95     streaming p50 / p95")
     for key in METRICS:
         values = [distribution(pair[i][key] for pair in pairs) for i in (0, 1)]
@@ -88,8 +102,27 @@ def public_voice(voice):
     return "custom"
 
 
+def validate_numbers(row):
+    for field in ("warmup", "streaming", "early_cutoff"):
+        if type(row.get(field, False)) is not bool:
+            raise ValueError(f"Expected boolean {field}")
+    for field in ("id", "order", "silence_ms", "output_tokens", "cached_tokens"):
+        if field in row and (type(row[field]) is not int or row[field] < 0):
+            raise ValueError(f"Invalid {field}")
+    if row["order"] not in (1, 2) or row["silence_ms"] <= 0 or row["silence_ms"] % 32:
+        raise ValueError("Invalid order or silence threshold")
+    for field in (*METRICS, "load_ms", "vad_silence_ms"):
+        if field not in row:
+            continue
+        value = row[field]
+        signed = row.get("early_cutoff") and field in ("endpoint_ms", "estimated_onset_ms")
+        if type(value) not in (int, float) or not math.isfinite(value) or (value < 0 and not signed):
+            raise ValueError(f"Invalid {field}")
+
+
 def public_row(row):
     """Validate values even on warmups and failed trials skipped by group()."""
+    validate_numbers(row)
     safe = {}
     for key in PUBLIC:
         if key not in row:
@@ -101,14 +134,6 @@ def public_row(row):
             expected = "qwen3:4b-instruct" if key == "model" else "whisper-server (loopback)"
             if value != expected:
                 raise ValueError(f"Unreviewed {key} for export")
-        elif key in ("warmup", "streaming", "early_cutoff"):
-            if type(value) is not bool:
-                raise ValueError(f"Expected boolean {key}")
-        elif key in ("id", "order", "silence_ms"):
-            if type(value) is not int:
-                raise ValueError(f"Expected integer {key}")
-        elif type(value) not in (int, float) or not math.isfinite(value):
-            raise ValueError(f"Expected finite number for {key}")
         safe[key] = value
     safe["input_voice"] = {"model": public_voice(row["input_voice"])}
     reply = row["reply_voice"]

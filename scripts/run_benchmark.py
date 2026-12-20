@@ -41,7 +41,7 @@ from detect_speech import (
 )
 from latency_logger import EventName, LatencyLogger, TurnCollector
 from streaming_pipeline import StreamingPipeline
-from benchmark_fixtures import FixtureError, fixture_names, inspect_inputs, voice_identity
+from benchmark_fixtures import FixtureError, digest, fixture_names, inspect_inputs, voice_identity
 from piper_loader import PiperModelError, load_piper_voice
 from synthesize_speech import (
     DEFAULT_MODEL_PATH as DEFAULT_PIPER_MODEL,
@@ -240,6 +240,8 @@ def run_benchmark(
             history.clear()
 
         audio_file = audio_dir / filename
+        if digest(audio_file) != fixtures["files"][filename]:
+            raise FixtureError(f"Changed input for prompt {item_id}")
         raw_samples, sr = load_pcm16_wav(audio_file)
         if sr != SAMPLE_RATE:
             raise ValueError("Expected 16 kHz audio")
@@ -250,6 +252,8 @@ def run_benchmark(
         collector.set_metadata("reply_voice", reply_voice)
         collector.set_metadata("category", category)
         collector.set_metadata("replay_endpoint", True)
+        collector.set_metadata("silence_ms", silence_threshold_ms)
+        collector.set_metadata("play_audio", play_audio)
         collector.set_metadata("expected_prompt", expected_text)
 
         print(f"\n--- Interaction [{item_id:02d}/20]: {name} ({category}) ---")
@@ -428,11 +432,11 @@ def print_benchmark_report(results: list[dict[str, Any]], stream_tts: bool = Fal
         print(
             f"{r['id']:2d} | "
             f"{r['category'][:20]:20s} | "
-            f"{r['endpoint_delay_ms']:7.1f}m | "
-            f"{r['stt_ms']:6.1f}m | "
-            f"{r['llm_ttft_ms']:7.1f}m | "
-            f"{r['llm_total_ms']:7.1f}m | "
-            f"{r['tts_ttfa_ms']:7.1f}m | "
+            f"{r['endpoint_delay_ms']:7.1f}ms | "
+            f"{r['stt_ms']:6.1f}ms | "
+            f"{r['llm_ttft_ms']:7.1f}ms | "
+            f"{r['llm_total_ms']:7.1f}ms | "
+            f"{r['tts_ttfa_ms']:7.1f}ms | "
             f"{(r['total_ms']/1000.0):7.2f} s | "
             f"{status:8s}"
         )
@@ -458,6 +462,9 @@ def print_benchmark_report(results: list[dict[str, Any]], stream_tts: bool = Fal
     print(f"First turn: estimated latency = {cold_turn['total_ms']:.1f} ms ({cold_turn['total_ms']/1000.0:.2f} s)")
     print(f"  Endpoint: {cold_turn['endpoint_delay_ms']:.1f}ms | STT: {cold_turn['stt_ms']:.1f}ms | LLM: {cold_turn['llm_total_ms']:.1f}ms | TTS: {cold_turn['tts_ttfa_ms']:.1f}ms")
 
+    if not warm_turns:
+        print("No subsequent turns to summarize.")
+        return
     metrics = [
         ("Endpointing Delay", "endpoint_delay_ms"),
         ("Speech-to-Text (STT)", "stt_ms"),

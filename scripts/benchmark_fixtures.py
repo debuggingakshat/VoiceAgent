@@ -5,6 +5,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,8 @@ def inspect_inputs(folder: Path, manifest: Path, names: list[str]) -> dict[str, 
         voice = saved["input_voice"]
         for key in ("model", "model_sha256", "config_sha256"):
             if not isinstance(voice[key], str) or not voice[key]:
+                raise ValueError
+            if key != "model" and not re.fullmatch(r"[0-9a-f]{64}", voice[key]):
                 raise ValueError
     except (KeyError, TypeError, ValueError) as exc:
         raise FixtureError(f"Invalid fixture metadata: {record}") from exc

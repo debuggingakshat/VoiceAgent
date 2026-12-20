@@ -20,6 +20,18 @@ class PairTests(unittest.TestCase):
                               input_voice={"model": "unknown"}, reply_voice=dict(model="c", model_sha256="d"*64, config_sha256="e"*64)))
         self.stream = dict(self.base, streaming=True, order=2)
 
+    def test_mixed_settings_and_malformed_measurements(self):
+        for changes in (dict(silence_ms=1216), dict(model="other"), dict(manifest_sha256="f"*64)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                group([self.base, self.stream, dict(self.base, id=2, **changes),
+                       dict(self.stream, id=2, **changes)])
+        for changes in (dict(stt_ms=True), dict(engine="other"), dict(warmup=0),
+                        dict(output_tokens=-1), dict(input_sha256="bad")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                group([self.base, dict(self.stream, **changes)])
+        with self.assertRaises(ValueError):
+            public_row(dict(self.base, error="failed", cached_tokens=-1))
+
     def test_incomplete_or_inconsistent(self):
         for rows in ([self.base], [self.base, self.base],
                      [self.base, dict(self.stream, input_sha256="wrong")],

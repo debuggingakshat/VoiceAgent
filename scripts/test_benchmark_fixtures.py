@@ -46,3 +46,10 @@ class FixtureTests(unittest.TestCase):
         self.manifest.write_text("[]")
         with self.assertRaises(FixtureError):
             self.inspect()
+
+    def test_invalid_voice_hash(self):
+        data = self.inspect()
+        data["input_voice"] = dict(model="test", model_sha256="invalid", config_sha256="b"*64)
+        (self.folder / "fixtures.json").write_text(json.dumps(data))
+        with self.assertRaises(FixtureError):
+            self.inspect()
