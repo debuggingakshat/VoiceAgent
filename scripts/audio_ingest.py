@@ -271,8 +271,8 @@ def normalize_to_wav(
             _normalize_wav_python(src, temp_wav, target_rate)
             converter_used = "scipy-resample_poly"
         else:
-            supported = sorted(AFCONVERT_EXTENSIONS if has_afconvert and not ffmpeg_bin else FFMPEG_EXTENSIONS)
-            hint = " Install ffmpeg (`brew install ffmpeg`) for additional codecs." if not ffmpeg_bin else ""
+            supported = sorted(FFMPEG_EXTENSIONS if ffmpeg_bin else AFCONVERT_EXTENSIONS if has_afconvert else WAV_EXTENSIONS)
+            hint = " Install FFmpeg and put ffmpeg on PATH for additional codecs." if not ffmpeg_bin else ""
             raise AudioIngestionError(
                 f"Unsupported audio format '{ext}'. Supported extensions: {', '.join(supported)}.{hint}"
             )

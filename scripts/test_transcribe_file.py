@@ -16,11 +16,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import pty
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
 from typing import Any
@@ -335,6 +333,8 @@ def test_5_file_selection_and_drag_drop_ux() -> bool:
             .replace("#", r"\#")
             + " "
         )
+        if sys.platform == "win32":
+            drag_escaped = f'"{tricky_file}" '
         assert parse_audio_path_input(drag_escaped) == tricky_file
         assert parse_audio_path_input(f'"{tricky_file}"  ') == tricky_file
         assert parse_audio_path_input(str(tricky_file)) == tricky_file  # Raw Finder Copy Pathname
@@ -376,47 +376,54 @@ def test_6_arrow_key_menu_loop_and_cli_flags(voice: PiperVoice) -> bool:
     lines = render_menu_lines(init_items, active_index=0, ansi_highlight=True)
     assert "❯ 1. Live Voice Agent" in lines[3]
 
-    def _drive_pty(seq: bytes) -> tuple[str, Any, Any]:
-        master_fd, slave_fd = pty.openpty()
-        orig = termios.tcgetattr(slave_fd)
+    if sys.platform != "win32":
+        import pty
+        import termios
 
-        def _drain() -> None:
-            while True:
-                try:
-                    if not os.read(master_fd, 4096):
+        def _drive_pty(seq: bytes) -> tuple[str, Any, Any]:
+            master_fd, slave_fd = pty.openpty()
+            orig = termios.tcgetattr(slave_fd)
+
+            def _drain() -> None:
+                while True:
+                    try:
+                        if not os.read(master_fd, 4096):
+                            break
+                    except OSError:
                         break
-                except OSError:
-                    break
 
-        t_r = threading.Thread(target=_drain, daemon=True)
-        t_r.start()
-        t_w = threading.Timer(0.03, lambda: os.write(master_fd, seq))
-        t_w.daemon = True
-        t_w.start()
-        try:
-            with os.fdopen(slave_fd, "r", encoding="utf-8", closefd=False) as s_in:
-                with os.fdopen(slave_fd, "w", encoding="utf-8", closefd=False) as s_out:
-                    picked = interactive_menu_select(init_items, input_stream=s_in, output_stream=s_out)
-            after = termios.tcgetattr(slave_fd)
-        finally:
-            t_w.cancel()
-            for fd_to_close in (slave_fd, master_fd):
-                try:
-                    os.close(fd_to_close)
-                except OSError:
-                    pass
-            t_r.join(timeout=0.5)
-        return picked, orig, after
+            t_r = threading.Thread(target=_drain, daemon=True)
+            t_r.start()
+            t_w = threading.Timer(0.03, lambda: os.write(master_fd, seq))
+            t_w.daemon = True
+            t_w.start()
+            try:
+                with os.fdopen(slave_fd, "r", encoding="utf-8", closefd=False) as s_in:
+                    with os.fdopen(slave_fd, "w", encoding="utf-8", closefd=False) as s_out:
+                        picked = interactive_menu_select(init_items, input_stream=s_in, output_stream=s_out)
+                after = termios.tcgetattr(slave_fd)
+            finally:
+                t_w.cancel()
+                for fd_to_close in (slave_fd, master_fd):
+                    try:
+                        os.close(fd_to_close)
+                    except OSError:
+                        pass
+                t_r.join(timeout=0.5)
+            return picked, orig, after
 
-    lflag_mask = termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN
-    act_d1, a0, a1 = _drive_pty(b"\x1b[B\r")
-    assert act_d1 == LAUNCHER_ACTION_TRANSCRIBE and (a0[3] & lflag_mask) == (a1[3] & lflag_mask)
-    act_d2, b0, b1 = _drive_pty(b"\x1b[B\x1b[B\r")
-    assert act_d2 == LAUNCHER_ACTION_QUIT and (b0[3] & lflag_mask) == (b1[3] & lflag_mask)
-    act_cc, c0, c1 = _drive_pty(b"\x03")
-    assert act_cc == LAUNCHER_ACTION_QUIT and (c0[3] & lflag_mask) == (c1[3] & lflag_mask)
-    act_ent, _, _ = _drive_pty(b"\r")
-    assert act_ent == LAUNCHER_ACTION_LIVE
+        lflag_mask = termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN
+        act_d1, a0, a1 = _drive_pty(b"\x1b[B\r")
+        assert act_d1 == LAUNCHER_ACTION_TRANSCRIBE and (a0[3] & lflag_mask) == (a1[3] & lflag_mask)
+        act_d2, b0, b1 = _drive_pty(b"\x1b[B\x1b[B\r")
+        assert act_d2 == LAUNCHER_ACTION_QUIT and (b0[3] & lflag_mask) == (b1[3] & lflag_mask)
+        act_cc, c0, c1 = _drive_pty(b"\x03")
+        assert act_cc == LAUNCHER_ACTION_QUIT and (c0[3] & lflag_mask) == (c1[3] & lflag_mask)
+        act_ent, _, _ = _drive_pty(b"\r")
+        assert act_ent == LAUNCHER_ACTION_LIVE
+
+    else:
+        print("  [Skip] POSIX terminal checks unavailable on Windows.")
 
     # Non-TTY fallback rejects blind Enter
     nb_inputs = iter(["", "2"])
@@ -450,7 +457,7 @@ def test_6_arrow_key_menu_loop_and_cli_flags(voice: PiperVoice) -> bool:
             assert ("Engine(s):" in proc.stdout) == (not flags), proc.stdout
             assert ("Complete ·" in proc.stdout) == bool(flags), proc.stdout
 
-    print("  [PASS] Real PTY ↑/↓ menu, termios restore, loop-back & `--transcribe` CLI verified.")
+    print("  [PASS] Menu loop-back & `--transcribe` CLI verified.")
     return True
 
 

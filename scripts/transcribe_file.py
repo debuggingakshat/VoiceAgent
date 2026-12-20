@@ -38,7 +38,7 @@ from audio_chunker import (
     extract_wav_segment,
     plan_wav_chunks,
 )
-from audio_ingest import AudioIngestionError, TARGET_SAMPLE_RATE, open_normalized_audio
+from audio_ingest import AudioIngestionError, FFMPEG_EXTENSIONS, TARGET_SAMPLE_RATE, open_normalized_audio
 from chat_with_ollama import (
     DEFAULT_ENDPOINT as DEFAULT_OLLAMA_ENDPOINT,
     DEFAULT_MODEL as DEFAULT_OLLAMA_MODEL,
@@ -884,6 +884,12 @@ def parse_audio_path_input(raw_input: str) -> Path:
     if not raw_trimmed:
         return Path("")
 
+    # Windows backslashes are path separators, including the leading UNC pair.
+    if sys.platform == "win32":
+        if len(raw_trimmed) >= 2 and raw_trimmed[0] == raw_trimmed[-1] and raw_trimmed[0] in {"'", '"'}:
+            raw_trimmed = raw_trimmed[1:-1]
+        return Path(raw_trimmed).expanduser()
+
     # 1. Literal Finder Copy-as-Pathname check (e.g. unescaped "/Users/x/John's Audio.m4a")
     literal_candidate = Path(raw_trimmed).expanduser()
     if literal_candidate.is_file():
@@ -963,7 +969,7 @@ def _pick_via_tkinter() -> Path | None:
         selected = filedialog.askopenfilename(
             title="Select an audio file to transcribe",
             filetypes=[
-                ("Audio Files", "*.wav *.m4a *.mp3 *.aac *.caf *.aiff *.aif *.flac *.ogg *.opus"),
+                ("Audio Files", " ".join("*" + ext for ext in sorted(FFMPEG_EXTENSIONS))),
                 ("All Files", "*.*"),
             ],
         )
@@ -1004,12 +1010,12 @@ def prompt_for_audio_file(
     Supports `'back'` / `'cancel'` (or Ctrl+C / EOF) to abort selection cleanly.
     """
     picker = picker_fn if picker_fn is not None else open_native_audio_picker
-    output_fn("Drag & drop or paste an audio file path, or press [Enter] for Finder picker.")
+    output_fn("Drag & drop or paste an audio file path, or press [Enter] for a file picker.")
     output_fn("Type 'back' or 'cancel' to return.")
 
     while True:
         try:
-            raw = input_fn("Audio file [Enter=Finder / 'back']: ")
+            raw = input_fn("Audio file [Enter=picker / 'back']: ")
         except (EOFError, KeyboardInterrupt):
             output_fn("")
             return None
@@ -1386,6 +1392,8 @@ def run_self_tests() -> bool:
 
         # 8a. macOS Terminal unquoted drag-and-drop with backslash spaces/parens + trailing space
         escaped_drag = str(real_spaced).replace(" ", r"\ ").replace("(", r"\(").replace(")", r"\)").replace("'", r"\'").replace("#", r"\#") + "  "
+        if sys.platform == "win32":
+            escaped_drag = f'"{real_spaced}" '
         parsed_a = parse_audio_path_input(escaped_drag)
         assert parsed_a == real_spaced, f"Failed Terminal drag-drop unescaping: {parsed_a!r} != {real_spaced!r}"
 

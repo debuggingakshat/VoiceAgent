@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -23,9 +24,19 @@ import wave
 import numpy as np
 
 
+def _whisper_binary(name: str, directory: Path = Path("external/whisper.cpp/build/bin")) -> Path:
+    """Locate both single-config and Visual Studio Release builds."""
+    if sys.platform == "win32":
+        name += ".exe"
+        primary, alternate = directory / "Release" / name, directory / name
+    else:
+        primary, alternate = directory / name, directory / "Release" / name
+    return alternate if not primary.is_file() and alternate.is_file() else primary
+
+
 DEFAULT_MODEL_PATH = Path("external/whisper.cpp/models/ggml-base.en.bin")
-DEFAULT_CLI_PATH = Path("external/whisper.cpp/build/bin/whisper-cli")
-DEFAULT_SERVER_BINARY = Path("external/whisper.cpp/build/bin/whisper-server")
+DEFAULT_CLI_PATH = _whisper_binary("whisper-cli")
+DEFAULT_SERVER_BINARY = _whisper_binary("whisper-server")
 DEFAULT_SERVER_URL = "http://127.0.0.1:8080/inference"
 
 # Common whisper non-speech tags to filter
