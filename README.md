@@ -4,7 +4,9 @@
 [![Tested on macOS with Apple Silicon](https://img.shields.io/badge/tested-macOS%20%C2%B7%20Apple%20Silicon-353535)](docs/setup.md)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-276749)](LICENSE)
 
-**Talk to a local English voice assistant, interrupt it mid-sentence, or ask questions about a recording.** VoiceAgent runs Whisper, Qwen and Piper on your Mac. After setup, the core conversation and transcription paths work offline without API keys.
+**Talk to a local English voice assistant, interrupt it mid-sentence, or ask questions about a recording.** VoiceAgent runs Whisper, Qwen and Piper locally. After setup, conversation and transcription work offline without API keys.
+
+**Tested on macOS with Apple Silicon.** [Windows and Linux](docs/setup.md#windows-and-linux-validation) are experimental. Native builds and live audio still need testing on both platforms.
 
 [Install](docs/setup.md) · [Commands](docs/usage.md) · [Transcript Q&A](#ask-questions-about-a-recording) · [Architecture](docs/architecture.md) · [Benchmarks](benchmark/results/SUMMARY.md) · [Testing](docs/testing.md) · [Attribution](#license--attribution)
 
@@ -111,7 +113,7 @@ For a new run, follow the [replay instructions](docs/testing.md). New fixtures u
 - Local inference needs no paid API after setup. Initial installation and model downloads require network access. An already-running Ollama server retains its own settings.
 - Live sessions can write audio under `recordings/` and telemetry under `logs/`. Saved transcripts and the local search index live under `transcripts/`. These directories are Git-ignored. Review files before sharing them.
 - Tools are enabled by default and can search workspace notes. On macOS they can also read the clipboard. Opening URLs or apps and creating reminders on macOS require confirmation. Use `--no-tools` to disable them.
-- **Built and tested on macOS with Apple Silicon.** The [experimental Windows and Linux paths](docs/setup.md#windows-and-linux-validation) use WebRTC AEC3 and miniaudio. We tested the bridge on macOS only. Native builds and live audio on Windows and Linux remain unverified. If the agent falls back to sounddevice, use headphones because that path lacks echo cancellation.
+- On Windows and Linux, VoiceAgent attempts to use WebRTC AEC3 and miniaudio for echo cancellation. We tested this bridge on macOS only. If the agent falls back to sounddevice, use headphones because that path lacks echo cancellation.
 
 ## Development
 
