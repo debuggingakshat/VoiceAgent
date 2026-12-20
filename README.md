@@ -1,16 +1,30 @@
 # VoiceAgent
 
-**An English voice assistant that runs locally on Apple Silicon Macs.** Speak, interrupt a reply, then ask the assistant to continue. You can also transcribe a recording and ask questions about it using a local transcript index.
+[![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB)](pyproject.toml)
+[![Tested on macOS with Apple Silicon](https://img.shields.io/badge/tested-macOS%20%C2%B7%20Apple%20Silicon-353535)](docs/setup.md)
+[![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-276749)](LICENSE)
 
-[Setup](docs/setup.md) · [Architecture](docs/architecture.md) · [Command reference](docs/usage.md) · [Tests](docs/testing.md) · [Benchmark report](benchmark/results/SUMMARY.md)
+**Talk to a local English voice assistant, interrupt it mid-sentence, or ask questions about a recording.** VoiceAgent runs Whisper, Qwen and Piper on your Mac. After setup, the core conversation and transcription paths work offline without API keys.
 
-| Tested platform | Runtime | Inference | License |
-|---|---|---|---|
-| macOS on Apple Silicon | Python 3.13 · uv | Whisper · Qwen · Piper | [GPL-3.0-or-later](LICENSE) |
+[Install](docs/setup.md) · [Commands](docs/usage.md) · [Architecture](docs/architecture.md) · [Benchmarks](benchmark/results/SUMMARY.md) · [Testing](docs/testing.md) · [Attribution](#license--attribution)
 
-## Start a conversation
+## Quick start
 
-Follow the [installation guide](docs/setup.md) once to build whisper.cpp, install the locked Python dependencies and verify the model downloads. Allow microphone access for your terminal. The first session below disables tools so you can try conversation without enabling local actions.
+Follow the [Apple Silicon setup guide](docs/setup.md) to install the locked dependencies, build whisper.cpp and download the models. Then open the terminal launcher from the repository root.
+
+```bash
+uv run --offline --frozen python scripts/run_agent.py
+```
+
+| Choose | Try it |
+|---|---|
+| **Live Voice Agent** | Ask a question, interrupt the reply and say “Continue” to resume. |
+| **Audio File Transcription** | Pick a local file, export text or subtitles, and optionally index it for spoken questions. |
+| **Quit** | Close the launcher. |
+
+Use ↑ and ↓, then Enter. For a first conversation without access to local tools, use the command below.
+
+### Try an interruption
 
 ```bash
 OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live --no-tools
@@ -22,18 +36,21 @@ OLLAMA_NO_CLOUD=1 uv run --offline --frozen python scripts/run_agent.py --live -
 
 Resumption uses the generated text saved at interruption and may repeat up to three words. If the agent hears its own voice, check the selected audio backend and try headphones.
 
-### Other entry points
+### Transcribe a recording
+
+Choose **Audio File Transcription** and press Enter at the empty path prompt to open the file picker. You can also drag a recording into the terminal or pass a path directly.
 
 ```bash
-# Open the interactive launcher
-uv run --frozen python scripts/run_agent.py
-
-# Transcribe a file without prompting to save or index it
-uv run --frozen python scripts/run_agent.py --transcribe "/path/to/meeting.m4a" --no-save-prompt
-
-# Ask questions about a transcript you previously indexed
-uv run --frozen python scripts/run_agent.py --live --use-last-transcript --no-tools
+uv run --offline --frozen python scripts/run_agent.py --transcribe "$HOME/Downloads/meeting.m4a"
 ```
+
+The transcript prints as speech is recognized. Saving a file and indexing it for questions are separate choices. Select **yes** at the indexing prompt to use the following command, then ask “What did the speakers decide?”
+
+```bash
+uv run --offline --frozen python scripts/run_agent.py --live --use-last-transcript --no-tools
+```
+
+Use `--format srt` or `--format vtt` for subtitles and `--no-save-prompt` for terminal-only transcription. See [formats, duration and exports](docs/usage.md#file-transcription) before processing long recordings.
 
 ## How a turn works
 

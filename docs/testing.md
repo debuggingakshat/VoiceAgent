@@ -60,6 +60,12 @@ uv run python scripts/test_transcript_rag.py
 
 ---
 
+## File transcription checks
+
+The 30-minute endurance case in `test_transcribe_file.py` measures speech detection and chunk planning. Its five-second target applies to the scan on the development Mac. The suite exercises Whisper separately on a shorter recording. The picker tests simulate selection and cancellation.
+
+For a separate end-to-end check, a 30-minute WAV contained 90 repetitions of a two-sentence Cori passage spaced 20 seconds apart. Replaying the same file through `--transcribe` retained 3 passages before the pause reset and all 90 after it. This checks passage retention. The file contains substantial silence and does not establish accuracy or speed for a continuous meeting.
+
 ## Benchmarks
 
 Sanitized JSON Lines datasets and methodology notes for both tasks live under [benchmark/results/](../benchmark/results/SUMMARY.md).

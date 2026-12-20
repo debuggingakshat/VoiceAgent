@@ -3,15 +3,26 @@
 Complete [setup](setup.md) first.
 
 ## Interactive launcher
-Launch the interactive `↑`/`↓` arrow-key menu:
+Run the launcher from the project root.
+
 ```bash
-uv run python scripts/run_agent.py
+uv run --offline --frozen python scripts/run_agent.py
 ```
 
-- **Option 1 (`Live Voice Agent`)** — Highlighted initially; starts full-duplex spoken conversation with startup `[1/4]–[4/4]` model pre-warming. Speak naturally through headphones or built-in speakers (hardware AEC is enabled by default).
-- **Option 2 (`Audio File Transcription`)** — Press `↓` then `Enter`:
-  - Press `Enter` on an empty prompt to open the native **macOS Finder** audio picker (`osascript`, with `tkinter` fallback), **or** drag-and-drop / paste any audio file path, **or** type `'back'`/`'cancel'`.
-  - After progressive `[MM:SS / MM:SS]` transcription completes (or partial capture on `Ctrl+C`), formatted output and telemetry print to the terminal and ask `Save transcript to .txt file? [y/N]:` followed by `Index transcript for Voice Q&A? [y/N]:` before looping back to the launcher menu (switching directly to **Live Voice Agent** carries over an indexed recording).
+Use ↑ or ↓ and Enter, or enter a number if the terminal shows the numbered menu.
+
+1. **Live Voice Agent** starts a microphone session. Use headphones if echo cancellation is unavailable.
+2. **Audio File Transcription** opens a path prompt. After a successful transcription this becomes **Transcribe Another Audio File**.
+3. **Quit** exits the launcher.
+
+## File transcription
+
+Press Enter at the empty path prompt for the macOS picker, paste a path or drag a file into the terminal. Type `back` or `cancel` to return. The file stays local. Ordinary transcription requires Whisper and Silero. Summaries and spoken answers also need Ollama.
+
+- **Formats.** A mono 16 kHz PCM16 WAV is read directly. Other WAVs may need conversion. On macOS, `afconvert` handles supported codecs in formats including M4A, MP3, AAC, AIFF and FLAC. Ogg, Opus and WebM require FFmpeg. A filename extension alone does not guarantee decoder support.
+- **Duration.** A 30-minute synthetic WAV was tested end to end. There is no fixed 30-minute cutoff. Longer files require more processing time and may need extra memory and temporary disk space.
+- **Output.** After scanning, recognized passages appear with timestamps. Ctrl+C during chunk transcription preserves completed chunks for review. The completion count includes filtered chunks. Review important names and numbers against the recording.
+- **Storage.** Saving writes TXT, SRT or VTT under `transcripts/`. A numeric suffix protects existing exports. Indexing separately stores searchable text in `transcripts/.index.db`, even if you declined the file export. Choose Live Voice Agent next to query that index. Use `--no-save-prompt` to skip both prompts.
 
 ### Direct CLI Shortcuts
 ```bash
@@ -26,7 +37,7 @@ uv run python scripts/run_agent.py --live --no-tools
 # Open the file picker / drag-and-drop prompt directly
 uv run python scripts/run_agent.py --transcribe
 
-# Transcribe a specific file directly, optionally exporting subtitles, cleaning disfluencies, or summarizing
+# Transcribe a specific file directly, optionally displaying subtitles, cleaning disfluencies, or summarizing
 uv run python scripts/run_agent.py --transcribe "/path/to/recording.m4a"
 uv run python scripts/run_agent.py --transcribe "/path/to/recording.m4a" --format srt --clean-disfluencies --summarize --no-save-prompt
 uv run python scripts/transcribe_file.py "/path/to/recording.m4a" --no-save-prompt
