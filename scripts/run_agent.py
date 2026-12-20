@@ -370,8 +370,8 @@ def print_turn_scorecard(
 
 def print_compact_reply(metrics: dict[str, Any]) -> None:
     """Use playback accounting so cancellation does not reveal an unspoken tail."""
-    text = metrics.get("spoken_reply")
-    if text and text != "[interrupted before speaking]" and not metrics.get("pre_playback_collision"):
+    text = strip_interruption_markers(metrics.get("spoken_reply") or "")
+    if text and not metrics.get("pre_playback_collision"):
         print(f"Assistant  {text}")
 
 
@@ -553,9 +553,7 @@ class VoiceAgentCoordinator:
             llm_ready = warm_res.reachable
             if llm_ready:
                 extra = "auto-started ollama serve, " if warm_res.started_server else ""
-                if self.compact:
-                    print("ready")
-                else:
+                if not self.compact:
                     print(
                         f"ready ({extra}{warm_res.latency_ms:.1f} ms, "
                         f"load={warm_res.load_duration_ms:.1f} ms, "
@@ -1133,7 +1131,8 @@ class VoiceAgentCoordinator:
 
         control_intent = classify_session_control_command(effective_transcript)
         if control_intent == "exit":
-            print("\n[Coordinator] Exit command detected. Shutting down gracefully.")
+            if not self.compact:
+                print("\n[Coordinator] Exit command detected. Shutting down gracefully.")
             collector.set_transcripts(transcript, "Goodbye.")
             collector.finish(include_transcripts=False)
             return False

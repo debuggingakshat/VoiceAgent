@@ -29,7 +29,7 @@ class CompactTests(unittest.TestCase):
 
     def test_only_played_text_is_displayed(self):
         with redirect_stdout(StringIO()) as out:
-            agent.print_compact_reply(dict(spoken_reply="Hello", assistant_reply="Hello there"))
+            agent.print_compact_reply(dict(spoken_reply="Hello— [interrupted]", assistant_reply="Hello there"))
             agent.print_compact_reply(dict(pre_playback_collision=True, spoken_reply="Hidden"))
             agent.print_compact_reply(dict(spoken_reply="[interrupted before speaking]"))
         self.assertEqual(out.getvalue().split(), ["Assistant", "Hello"])
@@ -95,3 +95,8 @@ class CompactTests(unittest.TestCase):
             self.assertIn("garden", out.getvalue())
             self.assertNotIn("Scorecard", out.getvalue())
             self.assertEqual(a.logger.new_turn.return_value.finish.call_count, 2)
+            meta = dict(stream_text="Goodbye.", audio_duration_sec=1, endpoint_delay_ms=300)
+            with patch.object(agent, "listen_and_endpoint", return_value=(Mock(), meta)):
+                self.assertFalse(a.run_turn())
+            self.assertNotIn("Exit command detected", out.getvalue())
+            self.assertEqual(a.logger.new_turn.return_value.finish.call_count, 3)
