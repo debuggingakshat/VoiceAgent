@@ -2,6 +2,10 @@
 
 Complete [setup](setup.md) before running local models. All commands run from the repository root.
 
+## Platform coverage
+
+Development and live audio testing use macOS on Apple Silicon. [Windows and Linux validation](setup.md#windows-and-linux-validation) is still pending. `scripts/test_platforms.py` checks platform selection with simulated inputs. It cannot establish driver compatibility, microphone access or echo performance. The standalone POSIX terminal, CoreAudio and macOS integration tests require their respective environments.
+
 ## Tests
 
 Run unit tests first. Some standalone scripts below require local models, microphone access or speakers and may play audio.

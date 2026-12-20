@@ -33,11 +33,11 @@ flowchart TD
 ## Paired replay
 
 ```mermaid
-flowchart LR
+flowchart TD
     WAV[Frozen WAV] --> Gate[Fixed silence decision]
     Gate --> ASR[Batch Whisper request]
     ASR --> LLM[Qwen]
-    LLM --> Full[Wait for full reply and synthesize all audio]
+    LLM --> Full[Wait for the full reply and synthesize all audio]
     LLM --> Stream[Synthesize phrases during generation]
     Full --> Output[Standard output callback]
     Stream --> Output
@@ -54,14 +54,14 @@ Live mode uses an 800 ms base silence threshold. When speech patterns and partia
 ## 2. Echo cancellation
 On macOS the default [CoreAudio VPIO bridge](../src/audio/coreaudio_vpio.c) reduces speaker audio captured by the microphone. The standard sounddevice fallback lacks this processing. Use headphones if the agent hears itself.
 
-On Windows and Linux, the [audio backend](../scripts/audio_backend.py) tries the [WebRTC AEC3 bridge](../scripts/webrtc_aec3.py) with miniaudio. The [CMake configuration](../src/audio/CMakeLists.txt) includes Windows and MSVC settings. The Python loader expects `webrtc_aec3.dll` on Windows and `libwebrtc_aec3.so` on Linux. If initialization fails, the agent falls back to sounddevice without echo cancellation. Only the macOS path has been tested on hardware. See the [bridge setup](setup.md#optional-webrtc-echo-cancellation).
+On Windows and Linux, the [audio backend](../scripts/audio_backend.py) tries the [WebRTC AEC3 bridge](../scripts/webrtc_aec3.py) with miniaudio. The bridge runs mono capture and playback at 16 kHz. The initial echo delay estimate uses one period per direction at each device’s negotiated sample rate. This estimate does not measure physical speaker latency. The [CMake configuration](../src/audio/CMakeLists.txt) enables AVX2 only for the specialized x86 kernels. The Python loader expects `webrtc_aec3.dll` on Windows and `libwebrtc_aec3.so` on Linux. If initialization fails, the agent falls back to sounddevice without echo cancellation. We developed and tested VoiceAgent on Apple Silicon Macs. Native Windows and Linux builds and live audio remain unverified. See the [validation steps](setup.md#windows-and-linux-validation).
 
 VPIO requests 48 kHz for both directions. If initialization fails, the factory retries VPIO at 16 kHz. The 48 kHz path converts Cori speech in blocks of 1,029 source samples (2,240 output frames). Each block includes up to 147 neighboring samples on either side for filtering. Discarding that overlap keeps the waveform continuous and lets playback start before the whole phrase is converted. Playback queues count native frames, while resumption tracks the original Cori samples. At 48 kHz the 256 ms queue threshold is 12,288 frames and a 12 ms fade is 576 frames.
 
 The microphone path filters the 48 kHz signal before keeping every third sample. Filter history carries across reads and resets when capture is cleared. This supplies 512 samples per 32 ms to Silero and keeps Whisper input at 16 kHz. The filter adds 1 ms of signal delay.
 
 ## 3. Volume and cancellation
-When the listener speaks, the agent lowers playback gain toward 25% over 50 ms by default. A confirmed interruption requests a 12 ms fade to reduce clicks. Queued samples and device buffering affect when the listener hears silence.
+When the listener speaks, the agent lowers playback gain toward 25% over 50 ms by default. VPIO applies the change as it renders queued audio. On the WebRTC path the change affects new writes, so audio already in the queue can delay the audible response. A confirmed interruption requests a 12 ms fade to reduce clicks. Queued samples and device buffering affect when the listener hears silence.
 
 ## 4. Acknowledgements and interruptions
 - During playback, detected speech lowers the volume to 25%. A local transcription of the first 320 ms can trigger an early interruption.
@@ -89,7 +89,7 @@ The streaming pipeline stops waiting after two seconds without playback queue pr
 Streaming recognition distinguishes a completed empty result from an incomplete one. If the final segment fails or times out, the coordinator can transcribe the full captured turn. Resetting a turn invalidates earlier recognition work.
 
 ## 8. Tools and timers
-The [tool registry](../scripts/local_tools.py) checks arguments before dispatch. Read operations can access the clipboard and workspace notes. Opening an application or URL and adding a reminder require spoken confirmation. Use `--no-tools` to disable tools.
+The [tool registry](../scripts/local_tools.py) checks arguments before dispatch. The platform-independent tools cover time, disk space, workspace notes, timers and alarms. Only macOS registers battery, Wi-Fi and clipboard queries and the three actions that require spoken confirmation (opening an application, opening a URL and adding a reminder). Use `--no-tools` to disable tools.
 
 During monitored playback the microphone monitor must acknowledge a pause within 250 ms before the confirmation prompt can start. The tool loop checks cancellation after approval, after the indicator and at worker entry. A refusal ends tool use for the turn. Only requests with matching results enter history. A timeout or interruption cannot undo an action already started by macOS.
 

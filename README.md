@@ -63,17 +63,16 @@ Use [`--kb`](docs/usage.md) to choose a different source. See [how transcript re
 ## How a turn works
 
 ```mermaid
-flowchart LR
-    Mic[Microphone] --> VAD[Silero VAD]
-    VAD --> STT[Whisper base.en]
-    STT --> Agent[Turn coordinator]
-    Agent --> LLM[Qwen via Ollama]
-    LLM --> Chunk[Text chunker]
-    Chunk --> TTS[Piper with Cori Medium]
+flowchart TD
+    Mic[Microphone] --> VAD[Silero speech detection]
+    VAD --> STT[Whisper transcription]
+    STT --> Turn[Turn coordinator]
+    Turn --> LLM[Qwen via Ollama]
+    LLM --> TTS[Stream phrases to Piper]
     TTS --> Audio[Playback queue]
-    Audio --> Speakers[Speakers]
     VAD --> Monitor[Interruption monitor]
-    Monitor -->|Lower volume, resume or stop| Audio
+    Monitor -->|Lower volume, restore or stop| Audio
+    Audio --> Speakers[Speakers]
 ```
 
 The [coordinator](scripts/run_agent.py) combines speech detection with partial transcripts to decide when to answer. The [streaming pipeline](scripts/streaming_pipeline.py) sends early phrases to Piper while Qwen generates the rest. Piper runs inside the Python process. Whisper and Ollama listen locally on ports 8080 and 11434.
@@ -111,8 +110,8 @@ For a new run, follow the [replay instructions](docs/testing.md). New fixtures u
 - Short speech can trigger the wrong action. For example, Whisper sometimes heard “shop” as “stop”. See [short-utterance tests](docs/testing.md#short-utterance-tests) for observed failures and retry costs.
 - Local inference needs no paid API after setup. Initial installation and model downloads require network access. An already-running Ollama server retains its own settings.
 - Live sessions can write audio under `recordings/` and telemetry under `logs/`. Saved transcripts and the local search index live under `transcripts/`. These directories are Git-ignored. Review files before sharing them.
-- Tools are enabled by default. They can read local information, including clipboard contents. Opening URLs or apps and creating reminders require confirmation. Use `--no-tools` to disable them.
-- Apple Silicon macOS is the tested platform. On Windows and Linux, the audio backend attempts to use the [WebRTC AEC3 and miniaudio bridge](docs/setup.md#optional-webrtc-echo-cancellation) for echo cancellation. We tested this bridge on macOS. Windows and Linux builds and live audio remain unverified. The standard fallback lacks echo cancellation.
+- Tools are enabled by default and can search workspace notes. On macOS they can also read the clipboard. Opening URLs or apps and creating reminders on macOS require confirmation. Use `--no-tools` to disable them.
+- **Built and tested on macOS with Apple Silicon.** The [experimental Windows and Linux paths](docs/setup.md#windows-and-linux-validation) use WebRTC AEC3 and miniaudio. We tested the bridge on macOS only. Native builds and live audio on Windows and Linux remain unverified. If the agent falls back to sounddevice, use headphones because that path lacks echo cancellation.
 
 ## Development
 
