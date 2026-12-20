@@ -16,10 +16,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import pty
 import sys
 import tempfile
-import termios
 import threading
 import time
 from collections import deque
@@ -473,36 +471,43 @@ def test_5_push_to_talk_triggers_and_pty_restoration(voice: PiperVoice, vad: Sil
     assert wait_for_ptt_trigger(input_fn=lambda _p: next(fb), output_fn=lambda _s: None) is True
     assert wait_for_ptt_trigger(input_fn=lambda _p: next(fb), output_fn=lambda _s: None) is False
 
-    lflag_mask = termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN
+    if sys.platform != "win32":
+        import pty
+        import termios
 
-    def _pty_send(seq: bytes) -> bool:
-        m_fd, s_fd = pty.openpty()
-        orig = termios.tcgetattr(s_fd)
-        s_in = os.fdopen(s_fd, "r", buffering=1, closefd=False)
-        s_out = os.fdopen(s_fd, "w", buffering=1, closefd=False)
-        def _write_seq() -> None:
+        lflag_mask = termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN
+
+        def _pty_send(seq: bytes) -> bool:
+            m_fd, s_fd = pty.openpty()
+            orig = termios.tcgetattr(s_fd)
+            s_in = os.fdopen(s_fd, "r", buffering=1, closefd=False)
+            s_out = os.fdopen(s_fd, "w", buffering=1, closefd=False)
+            def _write_seq() -> None:
+                try:
+                    os.write(m_fd, seq)
+                except OSError:
+                    pass
+
+            t = threading.Timer(0.03, _write_seq)
+            t.start()
             try:
-                os.write(m_fd, seq)
-            except OSError:
-                pass
+                out = wait_for_ptt_trigger(input_stream=s_in, output_stream=s_out, output_fn=lambda _s: None)
+                restored = termios.tcgetattr(s_fd)
+                assert (orig[3] & lflag_mask) == (restored[3] & lflag_mask), "TTY flags were not restored!"
+                return out
+            finally:
+                t.cancel()
+                s_in.close()
+                s_out.close()
+                os.close(m_fd)
+                os.close(s_fd)
 
-        t = threading.Timer(0.03, _write_seq)
-        t.start()
-        try:
-            out = wait_for_ptt_trigger(input_stream=s_in, output_stream=s_out, output_fn=lambda _s: None)
-            restored = termios.tcgetattr(s_fd)
-            assert (orig[3] & lflag_mask) == (restored[3] & lflag_mask), "TTY flags were not restored!"
-            return out
-        finally:
-            t.cancel()
-            s_in.close()
-            s_out.close()
-            os.close(m_fd)
-            os.close(s_fd)
+        assert _pty_send(b" ") is True
+        assert _pty_send(b"\r") is True
+        assert _pty_send(b"q") is False
 
-    assert _pty_send(b" ") is True
-    assert _pty_send(b"\r") is True
-    assert _pty_send(b"q") is False
+    else:
+        print("  [Skip] POSIX terminal checks unavailable on Windows.")
 
     # Verify PTT stop_event concludes speech capture before 2000ms silence cutoff elapses
     ptt_stop = threading.Event()
@@ -526,7 +531,7 @@ def test_5_push_to_talk_triggers_and_pty_restoration(voice: PiperVoice, vad: Sil
         timer.cancel()
         spy.close()
 
-    print("  • Fallback & real PTY Space/Enter/q triggers + termios restoration + stop_event verified")
+    print("  • Fallback triggers and stop_event verified")
     print("  [PASS] Push-to-Talk gating and cleanup verified cleanly!")
     return True
 

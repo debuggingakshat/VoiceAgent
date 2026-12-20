@@ -545,6 +545,7 @@ def create_builtin_tool_registry(
     workspace_root: Path | None = None,
     extra_notes_dirs: Sequence[Path] = (),
     now_provider: Callable[[], datetime] | None = None,
+    platform_name: str | None = None,
     command_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
 ) -> tuple[ToolRegistry, TimerManager]:
     """Build an allowlisted `ToolRegistry` wired with all Stage 25.3-25.4 local utility tools."""
@@ -1021,8 +1022,14 @@ def create_builtin_tool_registry(
         ),
     )
 
+    # Even URL opening uses the macOS "open" executable in this registry.
+    mac_only = {
+        "get_battery_status", "get_wifi_status", "read_clipboard",
+        "open_macos_app", "open_web_url", "add_macos_reminder",
+    }
     for spec in specs:
-        registry.register(spec)
+        if (platform_name or sys.platform) == "darwin" or spec.name not in mac_only:
+            registry.register(spec)
 
     return registry, tm
 
@@ -1057,7 +1064,7 @@ def run_self_tests() -> bool:
             recorded_cmds.append(list(argv))
             return 0, "", ""
 
-        registry, tm = create_builtin_tool_registry(workspace_root=notes_dir, command_runner=_fake_runner)
+        registry, tm = create_builtin_tool_registry(workspace_root=notes_dir, platform_name="darwin", command_runner=_fake_runner)
         try:
             # Test 1: All 13 tools export valid Ollama schemas
             schemas = registry.ollama_tools()
@@ -1084,21 +1091,22 @@ def run_self_tests() -> bool:
             dt_res = registry.execute("get_current_datetime")
             assert dt_res.ok and dt_res.output["iso"] and dt_res.output["timezone"]
 
-            batt_res = registry.execute("get_battery_status")
+            from unittest.mock import patch
+            with patch.dict(globals(), {"_run_readonly_cmd": lambda *a, **kw: (0, "AC Power", "")}):
+                batt_res = registry.execute("get_battery_status")
+                wifi_res = registry.execute("get_wifi_status")
             assert batt_res.ok and batt_res.output["power_source"] in ("AC Power", "Battery Power")
 
-            wifi_res = registry.execute("get_wifi_status")
             assert wifi_res.ok and "connected" in wifi_res.output and wifi_res.output["interface"]
 
             disk_res = registry.execute("get_disk_space", {"scope": "system"})
             assert disk_res.ok and disk_res.output["total_gb"] > 0 and disk_res.output["free_gb"] >= 0
 
-            from unittest.mock import patch
             with patch.dict(globals(), {"_run_readonly_cmd": lambda *a, **kw: (0, "fixture", "")}):
                 clip_res = registry.execute("read_clipboard", {"max_chars": 200})
             assert clip_res.ok and clip_res.output["text"] == "fixture"
             print(
-                f"  [Pass 2/7] Telemetry & simulated clipboard OK: "
+                f"  [Pass 2/7] Simulated Mac tools and disk check OK: "
                 f"disk={disk_res.output['free_gb']}GB free, wifi_conn={wifi_res.output['connected']}, "
                 f"batt={batt_res.output.get('percent', 'n/a')}%"
             )

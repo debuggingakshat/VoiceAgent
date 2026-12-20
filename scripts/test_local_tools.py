@@ -164,7 +164,7 @@ def test_1_disfluency_repaired_timer_dispatch() -> bool:
     print("\n--- Test 1: End-to-End Disfluency-Aware Spoken Timer Dispatch ---")
     recorded_cmds: list[list[str]] = []
     reg, tm = create_builtin_tool_registry(
-        command_runner=lambda argv: (recorded_cmds.append(list(argv)) or (0, "", ""))
+        platform_name="darwin", command_runner=lambda argv: (recorded_cmds.append(list(argv)) or (0, "", ""))
     )
     backend = ScriptedTurnBackend()
     coord = VoiceAgentCoordinator(
@@ -212,7 +212,7 @@ def test_2_disfluency_side_effect_confirm_and_abort() -> bool:
     print("\n--- Test 2: Disfluency Side-Effect Dispatch, Spoken Yes Confirm & Emergency Cancel ---")
     recorded_cmds: list[list[str]] = []
     reg, tm = create_builtin_tool_registry(
-        command_runner=lambda argv: (recorded_cmds.append(list(argv)) or (0, "", ""))
+        platform_name="darwin", command_runner=lambda argv: (recorded_cmds.append(list(argv)) or (0, "", ""))
     )
     backend = ScriptedTurnBackend()
     coord = VoiceAgentCoordinator(
@@ -298,7 +298,7 @@ def test_3_schema_injection_and_path_security() -> bool:
         executed: list[list[str]] = []
         reg, tm = create_builtin_tool_registry(
             workspace_root=ws,
-            command_runner=lambda argv: (executed.append(list(argv)) or (0, "", "")),
+            platform_name="darwin", command_runner=lambda argv: (executed.append(list(argv)) or (0, "", "")),
         )
         try:
             # 1. Unknown/injected tool names blocked

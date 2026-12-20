@@ -1847,6 +1847,8 @@ def _posix_raw_cbreak(
     output_stream: TextIO | None = None,
 ) -> Generator[int, None, None]:
     """Enter raw POSIX cbreak mode (passing Ctrl+C as 0x03) and restore termios in finally."""
+    if sys.platform == "win32":
+        raise OSError("Raw terminal mode requires POSIX.")
     import termios
     import tty
 
@@ -2170,6 +2172,8 @@ def run_launcher_loop(
 
 def run_menu_self_tests() -> bool:
     """Automated Stage 23.6 verification: PTY arrow-key termios, non-TTY validation, loop & CLI flags."""
+    if sys.platform == "win32":
+        raise OSError("Menu self-tests require POSIX terminal support.")
     import pty
     import subprocess
     import tempfile
@@ -2957,6 +2961,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.test_menu:
+        if sys.platform == "win32":
+            parser.error("--test-menu requires a POSIX terminal. Use the numbered menu on Windows.")
         sys.exit(0 if run_menu_self_tests() else 1)
 
     if args.live and args.transcribe is not None:

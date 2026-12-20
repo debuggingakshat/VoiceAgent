@@ -32,7 +32,7 @@ class ConversationTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.runner = Mock(return_value=(0, "", ""))
         self.registry, self.timers = create_builtin_tool_registry(
-            command_runner=self.runner, workspace_root=self.root)
+            platform_name="darwin", command_runner=self.runner, workspace_root=self.root)
         self.addCleanup(self.timers.shutdown)
 
     def dispatch(self, name, args, when):

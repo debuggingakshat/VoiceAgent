@@ -8,9 +8,9 @@ import sys
 
 def main() -> None:
     if sys.version_info[:2] != (3, 13):
-        raise SystemExit("Expected Python 3.13. Run this with .venv/bin/python.")
+        raise SystemExit("Expected Python 3.13. Run this with uv run --frozen python scripts/check_environment.py.")
     if sys.prefix == sys.base_prefix:
-        raise SystemExit("No virtual environment detected. Use .venv/bin/python.")
+        raise SystemExit("No virtual environment detected. Use uv run --frozen python scripts/check_environment.py.")
     print(f"Python {sys.version.split()[0]}")
     print("Virtual environment: active")
     import numpy as np

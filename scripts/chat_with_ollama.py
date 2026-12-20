@@ -36,6 +36,9 @@ DEFAULT_TOOLS_SYSTEM_SUFFIX = (
     "clipboard, workspace notes, timers, alarms, opening an app or URL, or adding/creating "
     "a reminder, you MUST invoke the matching local tool before answering. Never say a timer "
     "was set, an app was opened, or a reminder was added unless the tool executed in this turn."
+) if sys.platform == "darwin" else (
+    " Use the matching local tool for time, date, disk space, workspace notes, timers and alarms."
+    " If a requested tool is unavailable, say so. Never claim an action succeeded without a tool result."
 )
 DEFAULT_KEEP_ALIVE = "10m"
 DEFAULT_TIMEOUT_SECONDS = 30.0
