@@ -22,7 +22,6 @@ End-to-end verification across:
 
 from __future__ import annotations
 
-from glob import glob
 from contextlib import chdir
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -713,9 +712,8 @@ def test_5_cli_kb_resolution_and_pyrefly() -> bool:
 
     pyrefly_bin = shutil.which("pyrefly")
     if not pyrefly_bin:
-        candidates = sorted(glob("/Users/*/.antigravity-ide/extensions/meta.pyrefly-*-darwin-*/bin/pyrefly"))
-        pyrefly_bin = candidates[0] if candidates else None
-    assert pyrefly_bin is not None, "Pyrefly binary not found in PATH or IDE extensions."
+        print("  [SKIP] Optional Pyrefly check requires pyrefly on PATH. See docs/testing.md.")
+        return True
 
     pf = subprocess.run(
         [pyrefly_bin, "check", str(SCRIPTS_DIR)],

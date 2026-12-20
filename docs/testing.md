@@ -89,6 +89,18 @@ uvx pyright@1.1.414 --pythonpath .venv/bin/python scripts
 uvx pyrefly@1.5.3 check --python-interpreter-path "$PWD/.venv/bin/python" scripts
 ```
 
+## Conversation and data checks
+
+```bash
+uv run --offline --frozen python -m unittest discover -s scripts -p test_conversation_data.py
+uv run --offline --frozen python -m unittest discover -s scripts -p test_mic_monitor.py
+uv run --offline --frozen python scripts/turn_predictor.py --test
+```
+
+These checks use synthetic frames, temporary files and fake actions. They cover pause resets, history, declined and interrupted tool calls, timer cleanup, metadata filtering and SQLite rollback. The built-in utility self-test uses sample clipboard text. The standalone tool and retrieval suites use local models and run their optional Pyrefly step only when it is on PATH. Use the pinned command above for a separate type check.
+
+The 30-minute fixture checks chunking and memory use. Shorter recordings exercise end-to-end transcription. Neither check measures word accuracy on a full 30-minute conversation.
+
 ## Terminal output
 
 `test_compact.py` uses simulated model output and playback to check token delivery, interruption, resumption, telemetry and confirmation failures. The standalone file suite checks both default and compact CLI routing with local speech recognition.

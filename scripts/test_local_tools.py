@@ -24,7 +24,6 @@ from contextlib import chdir
 from functools import wraps
 from unittest.mock import patch
 from piper.config import SynthesisConfig
-from glob import glob
 import json
 from pathlib import Path
 import shutil
@@ -412,13 +411,7 @@ def test_5_pyrefly_static_type_check() -> bool:
     print("\n--- Test 5: Pyrefly Static Type Check Across scripts/ ---")
     pyrefly_bin = shutil.which("pyrefly")
     if not pyrefly_bin:
-        candidates = sorted(
-            glob("/Users/*/.antigravity-ide/extensions/meta.pyrefly-*-darwin-*/bin/pyrefly")
-        )
-        pyrefly_bin = candidates[0] if candidates else None
-
-    if not pyrefly_bin:
-        print("  [SKIP] Pyrefly binary not found in PATH or IDE extensions.")
+        print("  [SKIP] Optional Pyrefly check requires pyrefly on PATH. See docs/testing.md.")
         return True
 
     proc = subprocess.run(

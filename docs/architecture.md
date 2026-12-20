@@ -13,8 +13,13 @@ flowchart TD
     Turn --> Chat[Local Qwen via Ollama]
     Turn --> KB[Optional transcript retrieval]
     KB --> Chat
-    Chat --> Tools[Optional tools and action confirmation]
-    Tools --> Chat
+    Chat --> Tools[Validate optional tool requests]
+    Tools -->|Local queries and timers| Dispatch[Check cancellation and dispatch]
+    Tools -->|App, URL or reminder| Gate{Spoken approval}
+    Gate -->|Yes| Dispatch
+    Gate -->|Refused or unclear| EndTools[Disable tools for the rest of this turn]
+    EndTools --> Chat
+    Dispatch --> Chat
     Turn --> Resume[Resume saved reply on request]
     Resume --> Piper
     Chat --> Piper[Cori Medium in process at 22050 Hz]
@@ -44,7 +49,7 @@ Each replay runs the two paths separately in alternating order. The [report](../
 ## Design decisions
 
 ## 1. Turn prediction and streaming
-Live mode uses an 800 ms base silence threshold. When speech patterns and partial text suggest a complete thought, the predictor can shorten the wait to 288 ms. Streaming lets Piper speak a phrase while Qwen continues writing.
+Live mode uses an 800 ms base silence threshold. When speech patterns and partial text suggest a complete thought, the predictor can shorten the wait to 288 ms. The shorter cutoff applies to one pause. Resumed speech or discarded noise restores the base cutoff. Dynamic prediction requires streaming recognition. Streaming lets Piper speak a phrase while Qwen continues writing.
 
 ## 2. Echo cancellation
 On macOS the default [CoreAudio VPIO bridge](../src/audio/coreaudio_vpio.c) reduces speaker audio captured by the microphone. The standard sounddevice fallback lacks this processing. Use headphones if the agent hears itself.
@@ -83,6 +88,10 @@ Streaming recognition distinguishes a completed empty result from an incomplete 
 
 ## 8. Tools and timers
 The [tool registry](../scripts/local_tools.py) checks arguments before dispatch. Read operations can access the clipboard and workspace notes. Opening an application or URL and adding a reminder require spoken confirmation. Use `--no-tools` to disable tools.
+
+During monitored playback the microphone monitor must acknowledge a pause within 250 ms before the confirmation prompt can start. The tool loop checks cancellation after approval, after the indicator and at worker entry. A refusal ends tool use for the turn. Only requests with matching results enter history. A timeout or interruption cannot undo an action already started by macOS.
+
+Countdown timers and alarms run in memory. Cancelling, firing or failing to start removes the active entry. Shutdown cancels pending timers and discards unannounced alerts.
 
 ## 9. File transcription
 [Audio ingestion](../scripts/audio_ingest.py) converts recordings to mono 16 kHz audio. The [chunker](../scripts/audio_chunker.py) splits long recordings near pauses for Whisper. The launcher offers transcript export and indexing separately.

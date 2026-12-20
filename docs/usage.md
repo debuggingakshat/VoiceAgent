@@ -71,6 +71,12 @@ uv run python scripts/transcript_rag.py --search "echo cancellation"
   ollama stop qwen3:4b-instruct
   ```
 
+### Tool access and local records
+
+Tools are on by default. The assistant can read clipboard text and search supported note files in the workspace. Search skips hidden files, symbolic links, local project notes and the recordings, models, transcripts, logs and local-data directories. This filter does not apply every Git ignore rule. Use `--no-tools` when working with sensitive material.
+
+Live timing logs omit transcripts by default. The logger also removes corrected phrases and tool summaries from that metadata and records error flags without exception messages. The terminal, saved audio, explicitly exported files and earlier logs can still contain private information. Treat local records as private.
+
 ### Reading live timings
 
 The scorecard tracks endpoint delay, transcription, first model text and first synthesized audio. These stages can overlap. Live playback timing is a software estimate. A microphone or independent recorder is needed to measure physical onset.
@@ -96,7 +102,7 @@ uv run --frozen python scripts/run_agent.py --help
 | `--use-last-transcript` | `False` | Ground Live Voice Agent in the most recently indexed recording from `transcripts/.index.db`. |
 | `--no-warm-llm` | `False` | Skip `[4/4]` Ollama startup auto-start and system-prompt KV cache pre-warming. |
 | `--silence-ms` | `800.0` | Base silence duration (ms) to declare turn completion. |
-| `--dynamic-endpointing` / `--no-dynamic-endpointing` | `True` | Fast 288ms turn prediction on complete clauses. |
+| `--dynamic-endpointing` / `--no-dynamic-endpointing` | `True` | With streaming STT, shorten a pause to 288 ms when the thought appears complete. |
 | `--stream-tts` / `--no-stream-tts` | `True` | Pipelined sentence-chunked streaming TTS. |
 | `--phrase-tts` / `--no-phrase-tts` | `True` | Split the first phrase at early punctuation or a word boundary (`TextChunker`). |
 | `--stream-stt` / `--no-stream-stt` | `True` | Overlapped chunked speech-to-text recognition. |
