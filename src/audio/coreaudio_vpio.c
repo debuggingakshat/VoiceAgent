@@ -14,6 +14,7 @@
 #include <string.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <AudioToolbox/AudioToolbox.h>
 
 #define RING_BUFFER_CAPACITY (64 * 1024) // 1.37 s at 48 kHz, 4.10 s at 16 kHz
@@ -134,12 +135,12 @@ typedef struct {
     float *temp_input_buffer;
     int temp_input_capacity;
     int sample_rate;
-    int is_running;
+    atomic_int is_running;
     int is_initialized;
     pthread_mutex_t state_lock;
 } VPIOContext;
 
-static VPIOContext g_vpio = {0};
+static VPIOContext g_vpio = { .state_lock = PTHREAD_MUTEX_INITIALIZER };
 
 /* CoreAudio Input Callback (Microphone Capture with AEC) */
 static OSStatus InputCallbackProc(
@@ -190,6 +191,10 @@ static OSStatus RenderCallbackProc(
     AudioBufferList *ioData)
 {
     VPIOContext *ctx = (VPIOContext *)inRefCon;
+    if (!ioData || !ioData->mNumberBuffers || !ioData->mBuffers[0].mData ||
+        inNumberFrames > ioData->mBuffers[0].mDataByteSize / sizeof(float)) {
+        return kAudio_ParamError;
+    }
     float *outBuffer = (float *)ioData->mBuffers[0].mData;
 
     if (!ctx->is_running) {
@@ -211,7 +216,7 @@ int vpio_init(int sample_rate) {
     pthread_mutex_lock(&g_vpio.state_lock);
     if (g_vpio.is_initialized) {
         pthread_mutex_unlock(&g_vpio.state_lock);
-        return 0; // Already initialized
+        return -11; // The singleton already has an owner.
     }
 
     g_vpio.sample_rate = sample_rate > 0 ? sample_rate : 16000;
@@ -370,7 +375,8 @@ int vpio_stop(void) {
         status = AudioOutputUnitStop(g_vpio.audio_unit);
         g_vpio.is_running = 0;
     }
-    ring_buffer_clear(&g_vpio.playback_ring);
+    ring_buffer_fade_and_clear(&g_vpio.playback_ring, 0);
+    ring_buffer_clear(&g_vpio.capture_ring);
     pthread_mutex_unlock(&g_vpio.state_lock);
     return (status == noErr) ? 0 : (int)status;
 }

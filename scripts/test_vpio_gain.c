@@ -34,6 +34,13 @@ int main(void) {
     vpio_clear_playback();
     assert(ring_buffer_read(speaker, out, 4096) == 576);
     assert(out[575] == 0.0f);
+    assert(vpio_init(16000) != 0);
+    assert(RenderCallbackProc(&g_vpio, NULL, NULL, 0, 1, NULL) == kAudio_ParamError);
+    ring_buffer_init(&g_vpio.capture_ring);
+    assert(ring_buffer_write(&g_vpio.capture_ring, in, 16) == 16);
+    assert(vpio_stop() == 0);
+    assert(vpio_get_mic_available() == 0 && vpio_get_playback_queued() == 0);
+    ring_buffer_destroy(&g_vpio.capture_ring);
     ring_buffer_destroy(speaker);
     return 0;
 }

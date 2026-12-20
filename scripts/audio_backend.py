@@ -252,6 +252,8 @@ class CoreAudioVPIOBackend(AudioBackend):
                     filtered, self._state = lfilter(self._taps, [1.0], raw, zi=self._state)
                     out[start:end] = filtered[::self._ratio]
             return out
+        except TimeoutError:
+            raise
         except Exception as err:
             print(f"\033[1;93m⚠️ [AUDIO DISCONNECT] CoreAudio VPIO read failed ({err}). Handling gracefully.\033[0m")
             return np.zeros(num_samples, dtype=np.float32)
@@ -329,6 +331,8 @@ class WebRTCAEC3Backend(AudioBackend):
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         try:
             return self.aec3.read_mic(num_samples, blocking=blocking)
+        except TimeoutError:
+            raise
         except Exception as err:
             print(f"\033[1;93m⚠️ [AUDIO DISCONNECT] WebRTC AEC3 read failed ({err}). Handling gracefully.\033[0m")
             return np.zeros(num_samples, dtype=np.float32)
@@ -370,6 +374,9 @@ class StandardSoundDeviceBackend(AudioBackend):
         self._is_running = False
         self._stream: Any = None
         self._lock = Lock()
+        # Device operations may wait for callbacks. The callback only takes _lock.
+        self._lifecycle = Lock()
+        self._generation = 0
         self._blocks: deque[np.ndarray] = deque()
         self._pending = 0
 
@@ -413,9 +420,10 @@ class StandardSoundDeviceBackend(AudioBackend):
         self._stream = stream
 
     def start(self) -> None:
-        if not self._is_running:
-            self._open(self.device)
-            self._is_running = True
+        with self._lifecycle:
+            if not self._is_running:
+                self._open(self.device)
+                self._is_running = True
 
     def _ensure_active(self) -> None:
         try:
@@ -438,29 +446,36 @@ class StandardSoundDeviceBackend(AudioBackend):
             raise
 
     def stop(self) -> None:
-        self._is_running = False
-        stream, self._stream = self._stream, None
-        try:
-            if stream is not None:
-                try:
-                    stream.stop()
-                finally:
-                    stream.close()
-        finally:
-            self.clear_playback(0)
+        with self._lifecycle:
+            self._is_running = False
+            stream, self._stream = self._stream, None
+            try:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                    finally:
+                        stream.close()
+            finally:
+                self.clear_playback(0)
 
     def write_speaker(self, audio: np.ndarray, source_rate: int = 22050) -> int:
+        generation = self._generation
         if not self._is_running or len(audio) == 0:
             return 0
         audio = _resample_float32_linear(audio, source_rate=source_rate, target_rate=self.sample_rate)
         if len(audio) == 0:
             return 0
-        self._ensure_active()
         block = audio.reshape(-1).copy()
-        with self._lock:
-            self._blocks.append(block)
-            self._pending += len(block)
-        return len(block)
+        with self._lifecycle:
+            if not self._is_running or generation != self._generation:
+                return 0
+            self._ensure_active()
+            with self._lock:
+                if generation != self._generation:
+                    return 0
+                self._blocks.append(block)
+                self._pending += len(block)
+            return len(block)
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         return np.zeros(num_samples, dtype=np.float32)
@@ -471,6 +486,7 @@ class StandardSoundDeviceBackend(AudioBackend):
     def clear_playback(self, fade_ms: float = 12.0) -> None:
         # Samples already handed to the OS cannot be recalled.
         with self._lock:
+            self._generation += 1
             count = min(self._pending, max(0, round(self.sample_rate * fade_ms / 1000)))
             if count > 1:
                 tail = np.empty(count, dtype=np.float32)
@@ -487,10 +503,11 @@ class StandardSoundDeviceBackend(AudioBackend):
         pass
 
     def playback_queued(self) -> int:
-        if self._is_running and self._pending:
-            self._ensure_active()
-        with self._lock:
-            return self._pending
+        with self._lifecycle:
+            if self._is_running and self._pending:
+                self._ensure_active()
+            with self._lock:
+                return self._pending
 
     def is_running(self) -> bool:
         return self._is_running

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import threading
 from ctypes import POINTER, c_float, c_int, c_void_p
 import os
 from pathlib import Path
@@ -20,6 +21,11 @@ import time
 from typing import Any
 
 import numpy as np
+
+if __package__:
+    from .native_audio import serialized, wait_for_capture
+else:
+    from native_audio import serialized, wait_for_capture
 
 DYLIB_PATH = Path(__file__).resolve().parent.parent / "src" / "audio" / "libcoreaudio_vpio.dylib"
 C_SOURCE_PATH = Path(__file__).resolve().parent.parent / "src" / "audio" / "coreaudio_vpio.c"
@@ -48,7 +54,7 @@ def ensure_dylib_built() -> Path:
             "-o",
             str(DYLIB_PATH),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode != 0:
             raise RuntimeError(f"Failed to compile libcoreaudio_vpio.dylib:\n{res.stderr}")
     return DYLIB_PATH
@@ -58,10 +64,13 @@ class CoreAudioVPIO:
     """Python interface to Apple CoreAudio VoiceProcessingIO."""
 
     def __init__(self, sample_rate: int = 16000) -> None:
+        self._native_lock = threading.RLock()
+        self._is_open = False
+        if sample_rate <= 0:
+            raise ValueError("Expected a positive sample rate")
         if sys.platform != "darwin":
             raise OSError("CoreAudioVPIO is only supported on macOS (Darwin).")
 
-        self._is_open = False
         self.sample_rate = sample_rate
         dylib_file = ensure_dylib_built()
         self._lib = ctypes.CDLL(str(dylib_file))
@@ -112,6 +121,7 @@ class CoreAudioVPIO:
             raise RuntimeError(f"vpio_init failed with error code: {res}")
         self._is_open = True
 
+    @serialized
     def start(self) -> None:
         """Start the CoreAudio VoiceProcessing audio stream."""
         if not self._is_open:
@@ -120,23 +130,29 @@ class CoreAudioVPIO:
         if res != 0:
             raise RuntimeError(f"vpio_start failed with error code: {res}")
 
+    @serialized
     def stop(self) -> None:
         """Stop audio processing."""
         if self._is_open:
             self._lib.vpio_stop()
 
+    @serialized
     def is_running(self) -> bool:
         """Check if audio stream is running."""
         return bool(self._lib.vpio_is_running()) if self._is_open else False
 
+    @serialized
     def set_playback_gain(self, gain: float, ramp_ms: float) -> None:
         if self._is_open:
             self._lib.vpio_set_playback_gain(gain, round(self.sample_rate * ramp_ms / 1000))
 
+    @serialized
     def write_speaker(self, audio: np.ndarray) -> int:
         """Write floating point audio samples to speaker playback buffer."""
         if not self._is_open:
             return 0
+        if audio.ndim != 1:
+            raise ValueError("Expected a mono speaker vector")
         if audio.dtype != np.float32:
             audio = audio.astype(np.float32)
         if not audio.flags.c_contiguous:
@@ -150,40 +166,45 @@ class CoreAudioVPIO:
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         """Read echo-cancelled microphone samples. Returns float32 numpy array."""
-        if not self._is_open or num_samples <= 0:
-            return np.zeros(num_samples, dtype=np.float32)
-
+        if num_samples <= 0:
+            return np.zeros(0, dtype=np.float32)
         if blocking:
-            while self._is_open and self.is_running() and self._lib.vpio_get_mic_available() < num_samples:
-                time.sleep(0.005)
+            wait_for_capture(self, num_samples)
+        with self._native_lock:
+            if not self._is_open:
+                return np.zeros(num_samples, dtype=np.float32)
+            out_arr = np.zeros(num_samples, dtype=np.float32)
+            ptr = out_arr.ctypes.data_as(POINTER(c_float))
+            read_count = self._lib.vpio_read_mic(ptr, num_samples)
+            if read_count < num_samples:
+                # Zero-pad remaining if buffer had fewer samples than requested
+                out_arr[read_count:] = 0.0
+            return out_arr
 
-        out_arr = np.zeros(num_samples, dtype=np.float32)
-        ptr = out_arr.ctypes.data_as(POINTER(c_float))
-        read_count = self._lib.vpio_read_mic(ptr, num_samples)
-        if read_count < num_samples:
-            # Zero-pad remaining if buffer had fewer samples than requested
-            out_arr[read_count:] = 0.0
-        return out_arr
-
+    @serialized
     def mic_available(self) -> int:
         """Get number of captured microphone samples waiting in ring buffer."""
         return self._lib.vpio_get_mic_available() if self._is_open else 0
 
+    @serialized
     def playback_queued(self) -> int:
         """Get number of playback samples currently queued for speakers."""
         return self._lib.vpio_get_playback_queued() if self._is_open else 0
 
+    @serialized
     def clear_playback(self, fade_ms: float = 12.0) -> None:
         """Immediately purge pending speaker playback audio with smooth raised-cosine fade-out."""
         if self._is_open:
-            fade_samples = max(4, round(self.sample_rate * (fade_ms / 1000.0)))
+            fade_samples = max(4, round(self.sample_rate * (fade_ms / 1000.0))) if fade_ms > 0 else 0
             self._lib.vpio_fade_and_clear_playback(fade_samples)
 
+    @serialized
     def clear_capture(self) -> None:
         """Purge any stale microphone samples recorded before playback onset."""
         if self._is_open:
             self._lib.vpio_clear_capture()
 
+    @serialized
     def close(self) -> None:
         """Tear down and release CoreAudio resources."""
         if self._is_open:
@@ -191,7 +212,11 @@ class CoreAudioVPIO:
             self._is_open = False
 
     def __enter__(self) -> CoreAudioVPIO:
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -233,7 +258,7 @@ def run_self_tests() -> bool:
     assert written > 0
     queued = vpio.playback_queued()
     assert queued > 0
-    vpio.clear_playback()
+    vpio.clear_playback(0)
     assert vpio.playback_queued() == 0
     print("  [Pass 4/5] Speaker queue feeding and instant barge-in purge verified")
 

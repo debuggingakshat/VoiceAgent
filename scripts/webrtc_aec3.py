@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import threading
 from ctypes import POINTER, byref, c_double, c_float, c_int, c_void_p
 from pathlib import Path
 import subprocess
@@ -20,6 +21,11 @@ import time
 from typing import Any
 
 import numpy as np
+
+if __package__:
+    from .native_audio import serialized, wait_for_capture
+else:
+    from native_audio import serialized, wait_for_capture
 
 AUDIO_SRC_DIR = Path(__file__).resolve().parent.parent / "src" / "audio"
 BUILD_DIR = AUDIO_SRC_DIR / "build"
@@ -59,7 +65,7 @@ def ensure_library_built() -> Path:
         if not ext_aec3.exists() or not ext_ma.exists():
             raise FileNotFoundError(
                 "Missing external WebRTC AEC3 / miniaudio dependencies under external/. "
-                "See Step 5.1 setup instructions in todo.md."
+                "See docs/setup.md."
             )
 
         configure_cmd = [
@@ -70,12 +76,12 @@ def ensure_library_built() -> Path:
             str(BUILD_DIR),
             "-DCMAKE_BUILD_TYPE=Release",
         ]
-        res_cfg = subprocess.run(configure_cmd, capture_output=True, text=True)
+        res_cfg = subprocess.run(configure_cmd, capture_output=True, text=True, timeout=600)
         if res_cfg.returncode != 0:
             raise RuntimeError(f"CMake configure failed for webrtc_aec3:\n{res_cfg.stderr}")
 
         build_cmd = ["cmake", "--build", str(BUILD_DIR), "--config", "Release", "-j"]
-        res_bld = subprocess.run(build_cmd, capture_output=True, text=True)
+        res_bld = subprocess.run(build_cmd, capture_output=True, text=True, timeout=600)
         if res_bld.returncode != 0:
             raise RuntimeError(f"CMake build failed for webrtc_aec3:\n{res_bld.stderr}")
 
@@ -95,6 +101,10 @@ class WebRTCAEC3:
         initial_delay_ms: int = 0,
         offline: bool = False,
     ) -> None:
+        self._native_lock = threading.RLock()
+        self._handle: int | None = None
+        if sample_rate not in (16000, 32000, 48000):
+            raise ValueError("WebRTC AEC3 expects 16, 32 or 48 kHz")
         self.sample_rate = sample_rate
         self.enable_hpf = enable_hpf
         self.initial_delay_ms = initial_delay_ms
@@ -114,7 +124,7 @@ class WebRTCAEC3:
             mode_str = "offline" if offline else "live duplex"
             raise RuntimeError(f"Failed to initialize WebRTC AEC3 ({mode_str} mode at {sample_rate} Hz).")
 
-        self._handle: int | None = handle
+        self._handle = handle
 
     def _bind_abi(self) -> None:
         lib = self._lib
@@ -170,6 +180,7 @@ class WebRTCAEC3:
         lib.aec3_destroy.argtypes = [c_void_p]
         lib.aec3_destroy.restype = None
 
+    @serialized
     def start(self) -> None:
         """Start audio capture/playback processing."""
         if self._handle is None:
@@ -178,21 +189,26 @@ class WebRTCAEC3:
         if res != 0:
             raise RuntimeError(f"aec3_start failed with error code: {res}")
 
+    @serialized
     def stop(self) -> None:
         """Stop audio capture/playback processing and clear pending speaker queue."""
         if self._handle is not None:
             self._lib.aec3_stop(self._handle)
 
+    @serialized
     def is_running(self) -> bool:
         """Return True if the duplex stream is active."""
         if self._handle is None:
             return False
         return bool(self._lib.aec3_is_running(self._handle))
 
+    @serialized
     def write_speaker(self, audio: np.ndarray) -> int:
         """Write 16 kHz float32 audio samples into the playback ring buffer."""
         if self._handle is None:
             return 0
+        if audio.ndim != 1:
+            raise ValueError("Expected a mono speaker vector")
         if audio.dtype != np.float32:
             audio = audio.astype(np.float32)
         if not audio.flags.c_contiguous:
@@ -206,54 +222,54 @@ class WebRTCAEC3:
 
     def read_mic(self, num_samples: int = 512, blocking: bool = True) -> np.ndarray:
         """Read echo-cancelled float32 microphone samples."""
-        if self._handle is None or num_samples <= 0:
-            return np.zeros(max(0, num_samples), dtype=np.float32)
-
+        if num_samples <= 0:
+            return np.zeros(0, dtype=np.float32)
         if blocking:
-            while (
-                self._handle is not None
-                and self.is_running()
-                and self._lib.aec3_mic_available(self._handle) < num_samples
-            ):
-                time.sleep(0.005)
-
-        out_arr = np.zeros(num_samples, dtype=np.float32)
-        if self._handle is None:
+            wait_for_capture(self, num_samples)
+        with self._native_lock:
+            if self._handle is None:
+                return np.zeros(num_samples, dtype=np.float32)
+            out_arr = np.zeros(num_samples, dtype=np.float32)
+            ptr = out_arr.ctypes.data_as(POINTER(c_float))
+            read_count = int(self._lib.aec3_read_mic(self._handle, ptr, num_samples))
+            if read_count < num_samples:
+                out_arr[read_count:] = 0.0
             return out_arr
-        ptr = out_arr.ctypes.data_as(POINTER(c_float))
-        read_count = int(self._lib.aec3_read_mic(self._handle, ptr, num_samples))
-        if read_count < num_samples:
-            out_arr[read_count:] = 0.0
-        return out_arr
 
+    @serialized
     def mic_available(self) -> int:
         """Return number of captured microphone samples waiting in capture_ring."""
         if self._handle is None:
             return 0
         return int(self._lib.aec3_mic_available(self._handle))
 
+    @serialized
     def playback_queued(self) -> int:
         """Return number of playback samples currently queued for speakers."""
         if self._handle is None:
             return 0
         return int(self._lib.aec3_playback_queued(self._handle))
 
+    @serialized
     def clear_playback(self, fade_ms: float = 12.0) -> None:
         """Apply smooth raised-cosine fade-out and purge pending playback samples."""
         if self._handle is not None:
             fade_samples = max(4, round(self.sample_rate * (fade_ms / 1000.0))) if fade_ms > 0 else 0
             self._lib.aec3_clear_playback(self._handle, fade_samples)
 
+    @serialized
     def clear_capture(self) -> None:
         """Purge stale captured microphone samples."""
         if self._handle is not None:
             self._lib.aec3_clear_capture(self._handle)
 
+    @serialized
     def set_stream_delay_ms(self, delay_ms: int) -> None:
         """Provide external audio buffer delay hint in milliseconds."""
         if self._handle is not None:
             self._lib.aec3_set_stream_delay_ms(self._handle, delay_ms)
 
+    @serialized
     def get_metrics(self) -> tuple[float, float, int]:
         """Return (erl_db, erle_db, estimated_delay_ms) from WebRTC AEC3."""
         if self._handle is None:
@@ -266,10 +282,13 @@ class WebRTCAEC3:
             return 0.0, 0.0, 0
         return float(erl.value), float(erle.value), delay.value
 
+    @serialized
     def process_frame_offline(self, far_audio: np.ndarray, near_audio: np.ndarray) -> np.ndarray:
         """Process matching far-end/near-end arrays in 10 ms frames without opening hardware audio."""
         if self._handle is None:
             raise RuntimeError("WebRTCAEC3 handle is closed.")
+        if far_audio.ndim != 1 or near_audio.ndim != 1:
+            raise ValueError("Expected mono vectors")
         n = min(len(far_audio), len(near_audio))
         frame_step = self.sample_rate // 100
         usable = (n // frame_step) * frame_step
@@ -291,6 +310,7 @@ class WebRTCAEC3:
         )
         return out_c[: max(0, processed)]
 
+    @serialized
     def close(self) -> None:
         """Destroy native resources cleanly."""
         if self._handle is not None:
@@ -298,7 +318,11 @@ class WebRTCAEC3:
             self._handle = None
 
     def __enter__(self) -> WebRTCAEC3:
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

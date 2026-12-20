@@ -46,6 +46,16 @@ class StandardPlaybackTests(unittest.TestCase):
         b.write_speaker(np.array([0.5], dtype=np.float32), 16000)
         np.testing.assert_array_equal(self.render(2), [0.5, 0])
 
+    def test_stop_during_resample_does_not_reopen_output(self):
+        def interrupted(audio, **kwargs):
+            self.backend.stop()
+            return audio
+
+        with patch("audio_backend._resample_float32_linear", side_effect=interrupted):
+            self.assertEqual(self.backend.write_speaker(np.ones(32)), 0)
+        self.assertEqual(self.factory.call_count, 1)
+        self.assertEqual(self.backend.playback_queued(), 0)
+
     def test_immediate_cancel_and_restart(self):
         b = self.backend
         b.write_speaker(np.ones(300), 16000)

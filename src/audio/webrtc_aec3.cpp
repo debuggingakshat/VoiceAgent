@@ -277,7 +277,7 @@ void ma_duplex_callback(
 
 Aec3Context* create_common(int sample_rate, int enable_hpf, int initial_delay_ms, bool offline_only) {
     int rate = sample_rate > 0 ? sample_rate : kDefaultSampleRate;
-    if (rate % 100 != 0 || rate > 48000) {
+    if (rate != 16000 && rate != 32000 && rate != 48000) {
         return nullptr;
     }
     int frame_len = rate / 100;
@@ -395,6 +395,7 @@ VA_AEC3_EXPORT int aec3_stop(void* handle) {
         ma_device_stop(&ctx->device);
     }
     ctx->playback_ring.clear();
+    ctx->capture_ring.clear();
     return 0;
 }
 
