@@ -179,7 +179,7 @@ def _coerce_chunk(source_key: str, raw: Any, fallback_index: int) -> IndexedChun
             source_file=source_key,
             chunk_index=int(idx_val),
             start_sec=start_val,
-            end_sec=max(start_val, end_val),
+            end_sec=end_val,
             text=text,
             embedding=emb_arr,
         )
@@ -189,7 +189,7 @@ def _coerce_chunk(source_key: str, raw: Any, fallback_index: int) -> IndexedChun
         return None
     chunk_idx = int(getattr(raw, "chunk_index", fallback_index))
     start_sec = float(getattr(raw, "start_sec", 0.0))
-    end_sec = max(start_sec, float(getattr(raw, "end_sec", start_sec)))
+    end_sec = float(getattr(raw, "end_sec", start_sec))
     emb_attr = getattr(raw, "embedding", None)
     emb_arr = None if emb_attr is None else np.asarray(emb_attr, dtype=np.float32)
     return IndexedChunk(
@@ -216,6 +216,8 @@ def prepare_chunks(
         coerced = _coerce_chunk(source_key, item, fallback_index=idx)
         if coerced is None:
             continue
+        if not (0 <= coerced.start_sec <= coerced.end_sec < math.inf):
+            raise ValueError("Chunk timestamps must be finite, nonnegative and ordered")
         max_end = max(max_end, coerced.end_sec)
         normalized.append(coerced)
 
@@ -229,7 +231,9 @@ def prepare_chunks(
         seen_indices.add(item.chunk_index)
 
     duration = float(total_duration_sec) if total_duration_sec is not None else max_end
-    return normalized, max(0.0, duration)
+    if not math.isfinite(duration) or duration < 0:
+        raise ValueError("Invalid recording duration")
+    return normalized, max(duration, max_end)
 
 
 class TranscriptIndexStore:
@@ -411,6 +415,8 @@ class TranscriptIndexStore:
                 """,
                 updates,
             )
+            if cur.rowcount != len(updates):
+                raise ValueError("Embedding update references a missing transcript chunk")
             conn.execute(
                 """
                 UPDATE recordings

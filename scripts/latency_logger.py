@@ -86,6 +86,23 @@ class TurnTimingRecord:
         if not include_transcripts:
             data.pop("transcript", None)
             data.pop("assistant_reply", None)
+            # Corrections and tool summaries can repeat spoken or retrieved text.
+            meta = data["metadata"]
+            if "disfluency" in meta:
+                meta["disfluency"] = {
+                    k: v for k, v in (meta["disfluency"] or {}).items()
+                    if k in {"is_disfluent", "pivot_category", "confidence", "latency_ms"}
+                }
+            if "tool_calls_executed" in meta:
+                fields = {"tool", "ok", "risk_tier", "elapsed_ms", "timed_out",
+                          "confirmation_required", "confirmed"}
+                meta["tool_calls_executed"] = [
+                    {k: v for k, v in call.items() if k in fields}
+                    for call in (meta["tool_calls_executed"] or [])
+                ]
+            for key in meta:
+                if key.endswith("_error"):
+                    meta[key] = bool(meta[key])
         return data
 
 
