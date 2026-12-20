@@ -62,6 +62,25 @@ from text_chunker import TextChunker, truncate_sentence_to_duration
 DEFAULT_FALLBACK_RECOVERY_PHRASE = "I'm sorry, I had a brief delay processing that. Could you repeat your question?"
 
 
+PLAYBACK_STALL_SEC = 2.0
+
+
+def _wait_for_queue(backend: AudioBackend, limit: int, cancelled: threading.Event) -> None:
+    """Bound waits by time without progress, independent of utterance length."""
+    deadline = time.monotonic() + PLAYBACK_STALL_SEC
+    previous = None
+    while not cancelled.is_set():
+        depth = backend.playback_queued()
+        if depth <= limit or cancelled.is_set():
+            return
+        if previous is None or depth < previous:
+            deadline = time.monotonic() + PLAYBACK_STALL_SEC
+        if not backend.is_running() or time.monotonic() >= deadline:
+            raise TimeoutError("Speaker queue stopped draining")
+        previous = depth
+        cancelled.wait(.01 if limit else .02)
+
+
 def synthesize_tool_indicator_chime(sample_rate: int = 16000) -> np.ndarray:
     """Synthesize a brief (~75 ms) soft click-free dual-tone chime for tool execution."""
     note_samples = max(1, round(sample_rate * 0.0375))
@@ -158,6 +177,7 @@ class StreamingPipeline:
 
         # Cancellation control & active hardware stream handle for instant abort
         self.cancel_event = threading.Event()
+        self._turn_workers: list[threading.Thread] = []
         self.active_stream: sd.OutputStream | None = None
         self.audio_backend: AudioBackend | None = None
         self._speaker_lock = threading.RLock()
@@ -174,6 +194,10 @@ class StreamingPipeline:
 
     def reset(self) -> None:
         """Reset internal chunker, repetition detector, and clear queues."""
+        # Never reopen queues to a previous turn whose timed join expired.
+        if any(worker.is_alive() for worker in self._turn_workers):
+            raise RuntimeError("Previous audio turn is still shutting down")
+        self._turn_workers.clear()
         self.cancel_event.clear()
         self._queued_at_cancel = 0
         self._render_gain = False
@@ -203,12 +227,18 @@ class StreamingPipeline:
                 return
             self.cancel_event.set()
             self.playback_state = "ABORTED"
-            if self.audio_backend is not None:
-                # Snapshot before the fade discards the unrendered suffix.
-                self._queued_at_cancel = self.audio_backend.playback_queued()
-                self.audio_backend.clear_playback(fade_ms=fade_ms)
+            backend = self.audio_backend
+            try:
+                if backend is not None:
+                    try:
+                        self._queued_at_cancel = backend.playback_queued()
+                    finally:
+                        backend.clear_playback(fade_ms=fade_ms)
+            finally:
+                self._wake_cancelled_workers()
 
-        # Atomically purge and drain sentence_queue and audio_queue
+    def _wake_cancelled_workers(self) -> None:
+        """Release consumers even if a disconnected device rejected cleanup."""
         self._drain_queues()
 
         # Unblock any waiting get() calls
@@ -365,10 +395,20 @@ class StreamingPipeline:
             "tool_indicators_emitted": 0,
         }
 
-        # Start background TTS synthesis worker
+        tts_errors: list[Exception] = []
+
+        def synthesize() -> None:
+            try:
+                self._tts_worker(metrics)
+            except Exception as exc:
+                tts_errors.append(exc)
+                try:
+                    self.cancel(fade_ms=0)
+                except Exception as cleanup_error:
+                    exc.add_note(f"Playback cleanup failed: {cleanup_error}")
+
         tts_thread = threading.Thread(
-            target=self._tts_worker,
-            args=(metrics,),
+            target=synthesize,
             daemon=True,
             name="TTS-Synthesizer",
         )
@@ -594,6 +634,7 @@ class StreamingPipeline:
         }
 
         try:
+            self._turn_workers.extend((tts_thread, llm_thread))
             tts_thread.start()
             llm_thread.start()
             if self.play_audio:
@@ -823,6 +864,8 @@ class StreamingPipeline:
 
                                     should_cancel = False
                                     with state_lock:
+                                        if monitor_stop.is_set():
+                                            return
                                         if not interruption_data["detected"] and not self.cancel_event.is_set():
                                             if checking_ack and (monitor_stop.is_set() or latest_end != end):
                                                 return
@@ -857,6 +900,7 @@ class StreamingPipeline:
                                 daemon=True,
                                 name="Backchannel-Peek" if is_peek else "Backchannel-Classifier",
                             )
+                            self._turn_workers.append(t_worker)
                             classification_threads.append(t_worker)
                             t_worker.start()
 
@@ -891,7 +935,11 @@ class StreamingPipeline:
                                         # Playback started: clear residual buffer and reset VAD state for AEC
                                         backend.clear_capture()
                                         vad.reset()
-                                        mic_history.clear()
+                                        with state_lock:
+                                            mic_history.clear()
+                                            recent.clear()
+                                            interruption_data["audio_frames"] = []
+                                            interruption_data["t_onset"] = None
                                         sustained_frames = 0
                                         peek_dispatched = False
                                         is_pre_playback = False
@@ -1048,6 +1096,7 @@ class StreamingPipeline:
                             daemon=True,
                             name="BargeIn-MicMonitor",
                         )
+                        self._turn_workers.append(barge_in_thread)
                         barge_in_thread.start()
 
                     try:
@@ -1067,8 +1116,7 @@ class StreamingPipeline:
                             played_chunks.append(dict(text=sent, total_samples=len(audio_float),
                                                       samples_played=0, completed=False))
                             for blk, rate, source_count in playback_blocks(backend, audio_float, self.sample_rate):
-                                while backend.playback_queued() > queue_limit(backend) and not self.cancel_event.is_set():
-                                    time.sleep(0.01)
+                                _wait_for_queue(backend, queue_limit(backend), self.cancel_event)
 
                                 if self.cancel_event.is_set():
                                     break
@@ -1100,8 +1148,7 @@ class StreamingPipeline:
                                     writes.append((len(phrases) - 1, source_count, frames))
 
                         # Wait for the software queue to drain. Device output can still be pending.
-                        while not self.cancel_event.is_set() and backend.playback_queued() > 0:
-                            time.sleep(0.02)
+                        _wait_for_queue(backend, 0, self.cancel_event)
 
                         # Unwind the FIFO from the newest write, even across phrase
                         # boundaries. Only a partial block needs rate conversion.
@@ -1138,7 +1185,12 @@ class StreamingPipeline:
             else:
                 # Simulated playback (for quiet benchmark runs)
                 while not self.cancel_event.is_set():
-                    item = self.audio_queue.get()
+                    try:
+                        item = self.audio_queue.get(timeout=.1)
+                    except queue.Empty:
+                        if not tts_thread.is_alive():
+                            break
+                        continue
                     if item is None:
                         break
 
@@ -1264,6 +1316,8 @@ class StreamingPipeline:
         metrics["played_chunks"] = played_chunks
         metrics["samples_played_total"] = total_samples_played
 
+        if tts_errors:
+            raise tts_errors[0]
         if llm_exception and not metrics.get("stream_stalled", False):
             raise llm_exception[0]
 

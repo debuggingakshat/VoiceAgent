@@ -8,7 +8,7 @@ Optimization 2 of Stage 16:
 - Periodically dispatches progressive in-flight transcription every `chunk_step_sec` (e.g. 500 ms) in a background worker thread.
 - Emits real-time partial transcripts as the user speaks.
 - Triggers eager pause pre-dispatch upon VAD speech pause onset, overlapping Whisper inference with the VAD silence countdown.
-- Finalizes transcript in <30 ms upon endpointing confirmation, eliminating post-speech STT latency from the critical path.
+- Reuses completed recognition at the endpoint. Outstanding work may still add latency.
 """
 
 from __future__ import annotations
@@ -61,6 +61,7 @@ class StreamingSTT:
         self.pending_audio: np.ndarray | None = None
         self.pending_sample_count: int = 0
         self._generation = 0
+        self._failed = False
         self.running: bool = True
 
         self.worker_thread = threading.Thread(
@@ -100,16 +101,27 @@ class StreamingSTT:
                     if not self.running or generation != self._generation:
                         continue
                 # If server fails, try with CLI fallback
-                text, _, _ = transcribe(
-                    audio_to_transcribe,
-                    server_url=self.server_url,
-                    speech_confirmed=True,
-                    allow_cli_fallback=True,
-                )
+                try:
+                    text, _, _ = transcribe(
+                        audio_to_transcribe,
+                        server_url=self.server_url,
+                        speech_confirmed=True,
+                        allow_cli_fallback=True,
+                    )
+                except Exception:
+                    # A failed slice must not kill the only worker or publish an older partial.
+                    with self.cv:
+                        if self.running and generation == self._generation:
+                            self.samples_completed = sample_count
+                            self.latest_transcript = ""
+                            self._failed = True
+                            self.cv.notify_all()
+                    continue
 
             with self.cv:
                 if not self.running or generation != self._generation:
                     continue
+                self._failed = False
                 self.latest_transcript = text
                 sec = sample_count / 16000.0
                 self.partials.append((sec, text))
@@ -145,7 +157,7 @@ class StreamingSTT:
 
     def _dispatch_locked(self) -> None:
         """Queue the accumulated audio for background worker execution."""
-        if not self.buffer:
+        if not self.buffer or self.last_dispatched_samples >= self.total_samples:
             return
         self.pending_audio = np.concatenate(self.buffer)
         self.pending_sample_count = self.total_samples
@@ -158,9 +170,15 @@ class StreamingSTT:
             return self.latest_transcript
 
     def finalize(self, timeout_sec: float = 3.0) -> tuple[str, float]:
-        """Wait for the final speech buffer to finish transcribing and return (text, latency_ms)."""
+        """Return an empty string if the full turn did not finish."""
+        text, elapsed = self.finalize_checked(timeout_sec)
+        return text or "", elapsed
+
+    def finalize_checked(self, timeout_sec: float = 3.0) -> tuple[str | None, float]:
+        """None means incomplete, distinct from a successful silence decision."""
         t0 = time.perf_counter()
         with self.cv:
+            generation = self._generation
             # If the complete speech buffer has not been dispatched yet, dispatch it now
             if self.running and self.samples_completed < self.total_samples:
                 if self.pending_audio is None or self.pending_sample_count < self.total_samples:
@@ -168,7 +186,6 @@ class StreamingSTT:
 
                 # Block until worker completes up to total_samples or timeout occurs
                 deadline = time.perf_counter() + timeout_sec
-                generation = self._generation
                 while (self.running and generation == self._generation
                        and self.samples_completed < self.total_samples and time.perf_counter() < deadline):
                     remaining = deadline - time.perf_counter()
@@ -177,12 +194,16 @@ class StreamingSTT:
                     self.cv.wait(timeout=min(0.05, remaining))
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if (not self.running or generation != self._generation or self._failed
+                    or self.samples_completed < self.total_samples):
+                return None, elapsed_ms
             return self.latest_transcript, elapsed_ms
 
     def reset(self) -> None:
         """Reset internal buffers for a new conversational turn."""
         with self.cv:
             self._generation += 1
+            self._failed = False
             self.cv.notify_all()
             self.buffer.clear()
             self.total_samples = 0

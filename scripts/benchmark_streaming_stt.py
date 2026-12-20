@@ -100,7 +100,7 @@ def run_comparison(prompts_to_test: list[tuple[str, str, Path]]) -> list[dict[st
         # Normalize texts for equality comparison
         norm_batch = batch_text.lower().replace(".", "").replace(",", "").replace("?", "").strip()
         norm_stream = stream_text.lower().replace(".", "").replace(",", "").replace("?", "").strip()
-        matches = (norm_batch == norm_stream) or (norm_batch in norm_stream) or (norm_stream in norm_batch)
+        matches = bool(norm_stream) and norm_batch == norm_stream
         match_str = "MATCH OK" if matches else "DIFF"
 
         print(

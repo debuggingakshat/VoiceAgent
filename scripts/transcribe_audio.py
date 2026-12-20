@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.error import URLError
@@ -48,6 +49,7 @@ class WhisperServerManager:
         self.url = f"http://{host}:{port}/inference"
         self.process: subprocess.Popen[bytes] | None = None
         self._owns_process = False
+        self._lifecycle = threading.Lock()
 
     def is_running(self) -> bool:
         """Check if whisper-server is already active and responding on loopback."""
@@ -63,6 +65,10 @@ class WhisperServerManager:
         if self.is_running():
             return True
 
+        with self._lifecycle:
+            return self._start_locked(timeout_sec)
+
+    def _start_locked(self, timeout_sec: float) -> bool:
         if not self.server_binary.is_file():
             return False
         if not self.model_path.is_file():
@@ -95,6 +101,10 @@ class WhisperServerManager:
 
     def shutdown(self) -> None:
         """Terminate the server process if launched by this manager."""
+        with self._lifecycle:
+            self._shutdown_locked()
+
+    def _shutdown_locked(self) -> None:
         if self._owns_process and self.process is not None:
             try:
                 self.process.terminate()
@@ -111,15 +121,12 @@ class WhisperServerManager:
 
 
 # Module-level default manager
-_DEFAULT_MANAGER: WhisperServerManager | None = None
+_DEFAULT_MANAGER = WhisperServerManager()
+atexit.register(_DEFAULT_MANAGER.shutdown)
 
 
 def get_default_server_manager() -> WhisperServerManager:
     """Get or initialize the process-wide WhisperServerManager."""
-    global _DEFAULT_MANAGER
-    if _DEFAULT_MANAGER is None:
-        _DEFAULT_MANAGER = WhisperServerManager()
-        atexit.register(_DEFAULT_MANAGER.shutdown)
     return _DEFAULT_MANAGER
 
 

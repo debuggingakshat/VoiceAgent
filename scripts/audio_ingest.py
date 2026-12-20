@@ -107,6 +107,13 @@ def _is_already_target_wav(path: Path, target_rate: int) -> tuple[bool, int]:
         return False, 0
 
 
+def _run_decoder(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired as exc:
+        raise AudioIngestionError("Audio conversion timed out after 300 seconds.") from exc
+
+
 def _decode_with_afconvert(src: Path, dst_wav: Path, target_rate: int) -> None:
     """Transcode audio file to 16 kHz mono LEI16 WAV via Apple's built-in afconvert."""
     cmd = [
@@ -120,7 +127,7 @@ def _decode_with_afconvert(src: Path, dst_wav: Path, target_rate: int) -> None:
         str(src),
         str(dst_wav),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = _run_decoder(cmd)
     if res.returncode != 0 or not dst_wav.is_file():
         detail = (res.stderr or res.stdout).strip()
         raise AudioIngestionError(
@@ -145,7 +152,7 @@ def _decode_with_ffmpeg(ffmpeg_bin: str, src: Path, dst_wav: Path, target_rate: 
         "pcm_s16le",
         str(dst_wav),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = _run_decoder(cmd)
     if res.returncode != 0 or not dst_wav.is_file():
         detail = (res.stderr or res.stdout).strip()
         raise AudioIngestionError(
@@ -175,6 +182,9 @@ def _normalize_wav_python(src: Path, dst_wav: Path, target_rate: int) -> None:
         samples = raw.astype(np.float32)
     else:
         raise AudioIngestionError(f"Unsupported WAV sample dtype {raw.dtype} in '{src.name}'.")
+
+    if not np.isfinite(samples).all():
+        raise AudioIngestionError("WAV contains non-finite samples.")
 
     # Downmix multi-channel audio cleanly to mono
     if samples.ndim > 1:

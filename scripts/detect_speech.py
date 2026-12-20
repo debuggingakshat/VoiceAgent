@@ -366,7 +366,11 @@ def finalize_stt_metrics(streaming_stt: Any | None) -> dict[str, Any]:
     if streaming_stt is None:
         return {"stream_text": None, "stream_stt_lat_ms": 0.0}
     start = time.perf_counter()
-    text, _ = streaming_stt.finalize()
+    # A missing final result requests full-buffer transcription in the coordinator.
+    if hasattr(type(streaming_stt), "finalize_checked"):
+        text, _ = streaming_stt.finalize_checked()
+    else:
+        text, _ = streaming_stt.finalize()
     end = time.perf_counter()
     return {"stream_text": text, "stream_stt_start": start, "stream_stt_end": end,
             "stream_stt_lat_ms": (end - start) * 1000}
