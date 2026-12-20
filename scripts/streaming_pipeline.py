@@ -5,7 +5,7 @@
 
 Implements an overlapped producer-consumer architecture:
   Thread 1 (Producer / LLM) : Streams tokens from Ollama -> TextChunker -> sentence_queue
-  Thread 2 (Synthesizer / TTS): Consumes sentence_queue -> PiperVoice -> audio_queue
+  Thread 2 (Synthesizer / TTS): Consumes sentence_queue -> PhraseSynthesizer -> audio_queue
   Thread 3 (Consumer / Audio) : Consumes audio_queue -> PortAudio OutputStream (gapless playback)
 
 This decouples perceptual latency (time to first audible word) from total LLM generation time.
@@ -32,6 +32,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import numpy as np
 from piper import PiperVoice
+from piper_adapters import DirectPiper, HTTPPiper, PhraseSynthesizer
+from piper_http_client import PiperClient, PiperHTTPError
 import sounddevice as sd
 
 from chat_with_ollama import (
@@ -132,7 +134,7 @@ class StreamingPipeline:
 
     def __init__(
         self,
-        piper_voice: PiperVoice,
+        piper_voice: PiperVoice | None = None,
         chunker: TextChunker | None = None,
         output_path: Path | None = None,
         play_audio: bool = True,
@@ -140,9 +142,19 @@ class StreamingPipeline:
         max_tokens: int = 200,
         fallback_recovery_phrase: str = DEFAULT_FALLBACK_RECOVERY_PHRASE,
         backchannel_detector: BackchannelDetector | None = None,
+        *,
+        synthesizer: PhraseSynthesizer | None = None,
     ) -> None:
+        if piper_voice is not None:
+            if synthesizer is not None:
+                raise ValueError("Choose either piper_voice or synthesizer")
+            synthesizer = DirectPiper(piper_voice)
+        if synthesizer is None:
+            raise ValueError("A voice or synthesizer is required")
         self.voice = piper_voice
-        self.sample_rate = self.voice.config.sample_rate
+        self.synthesizer = synthesizer
+        self.sample_rate = synthesizer.sample_rate
+        self._turn_workers: tuple[threading.Thread, ...] = ()
         self.chunker = chunker or TextChunker(enable_phrase_streaming=enable_phrase_streaming)
         self.output_path = output_path
         self.play_audio = play_audio
@@ -174,6 +186,9 @@ class StreamingPipeline:
 
     def reset(self) -> None:
         """Reset internal chunker, repetition detector, and clear queues."""
+        # A late HTTP response must never enter the next turn's queues.
+        if any(worker.is_alive() for worker in self._turn_workers):
+            raise RuntimeError("Previous turn is still shutting down")
         self.cancel_event.clear()
         self._queued_at_cancel = 0
         self._render_gain = False
@@ -267,28 +282,33 @@ class StreamingPipeline:
             if metrics.get("t_tts_request_start") is None:
                 metrics["t_tts_request_start"] = t_synth_start
 
-            chunks = list(self.voice.synthesize(sentence))
+            try:
+                audio_float = self.synthesizer.render(sentence)
+                if (audio_float.ndim != 1 or audio_float.dtype != np.float32
+                        or not audio_float.size or not np.isfinite(audio_float).all()):
+                    raise ValueError("Expected finite, non-empty mono float32 audio")
+            except Exception as exc:
+                if not self.cancel_event.is_set():
+                    metrics["_tts_error"] = exc
+                    self.cancel()
+                break
             t_synth_end = time.perf_counter()
             synth_dur_ms = (t_synth_end - t_synth_start) * 1000.0
 
             if self.cancel_event.is_set():
                 break
 
-            if chunks:
-                audio_float = np.concatenate([c.audio_float_array for c in chunks])
-                if t_first_sent_synth is None:
-                    t_first_sent_synth = t_synth_end
-                    metrics["t_tts_first_chunk"] = t_first_sent_synth
-                    metrics["ttfa_ms"] = (t_synth_end - metrics["t_tts_request_start"]) * 1000.0
-
-                if not self.cancel_event.is_set():
-                    while not self.cancel_event.is_set():
-                        try:
-                            self.audio_queue.put((sentence, audio_float, synth_dur_ms, t_synth_end), timeout=0.1)
-                            break
-                        except queue.Full:
-                            continue
-
+            metrics["chunks_synthesized"] = metrics.get("chunks_synthesized", 0) + 1
+            if t_first_sent_synth is None:
+                t_first_sent_synth = t_synth_end
+                metrics["t_tts_first_chunk"] = t_first_sent_synth
+                metrics["ttfa_ms"] = (t_synth_end - metrics["t_tts_request_start"]) * 1000.0
+            while not self.cancel_event.is_set():
+                try:
+                    self.audio_queue.put((sentence, audio_float, synth_dur_ms, t_synth_end), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
         metrics["t_tts_synth_end"] = time.perf_counter()
 
     def execute_turn(
@@ -328,6 +348,7 @@ class StreamingPipeline:
             "t_playback_finished": None,
             "ttfa_ms": None,
             "chunks_synthesized": 0,
+            "chunks_queued": 0,
             "chunks_played": 0,
             "assistant_reply": "",
             "spoken_reply": "",
@@ -394,7 +415,7 @@ class StreamingPipeline:
                 while not self.cancel_event.is_set():
                     try:
                         self.sentence_queue.put(c, timeout=0.1)
-                        metrics["chunks_synthesized"] += 1
+                        metrics["chunks_queued"] += 1
                         break
                     except queue.Full:
                         continue
@@ -426,7 +447,7 @@ class StreamingPipeline:
                         while not self.cancel_event.is_set():
                             try:
                                 self.sentence_queue.put(c, timeout=0.1)
-                                metrics["chunks_synthesized"] += 1
+                                metrics["chunks_queued"] += 1
                                 break
                             except queue.Full:
                                 continue
@@ -510,7 +531,7 @@ class StreamingPipeline:
                         while not self.cancel_event.is_set():
                             try:
                                 self.sentence_queue.put(rem, timeout=0.1)
-                                metrics["chunks_synthesized"] += 1
+                                metrics["chunks_queued"] += 1
                                 break
                             except queue.Full:
                                 continue
@@ -524,24 +545,24 @@ class StreamingPipeline:
                         f"\n\033[1;93m⚠️ [WATCHDOG] Ollama stream dropped or timed out ({type(e).__name__}: {e}). "
                         f"Engaging conversational recovery fallback.\033[0m"
                     )
-                    # If nothing was synthesized yet, speak the conversational recovery phrase
-                    if metrics["chunks_synthesized"] == 0 and not self.cancel_event.is_set():
+                    # If nothing was queued yet, speak the conversational recovery phrase
+                    if metrics["chunks_queued"] == 0 and not self.cancel_event.is_set():
                         recovery_text = self.fallback_recovery_phrase
                         metrics["assistant_reply"] = recovery_text
                         metrics["t_llm_stream_end"] = time.perf_counter()
                         try:
                             self.sentence_queue.put(recovery_text, timeout=0.05)
-                            metrics["chunks_synthesized"] += 1
+                            metrics["chunks_queued"] += 1
                         except queue.Full:
                             pass
                     else:
-                        # Partial speech already synthesized; flush residual chunker buffer
+                        # Partial speech already queued; flush residual chunker buffer
                         for rem in self.chunker.flush():
                             if self.cancel_event.is_set():
                                 break
                             try:
                                 self.sentence_queue.put(rem, timeout=0.05)
-                                metrics["chunks_synthesized"] += 1
+                                metrics["chunks_queued"] += 1
                                 break
                             except queue.Full:
                                 pass
@@ -590,6 +611,7 @@ class StreamingPipeline:
         }
 
         try:
+            self._turn_workers = (tts_thread, llm_thread)
             tts_thread.start()
             llm_thread.start()
             if self.play_audio:
@@ -1243,6 +1265,9 @@ class StreamingPipeline:
         if self.cancel_event.is_set():
             self._drain_queues()
 
+        if "_tts_error" in metrics:
+            raise metrics.pop("_tts_error")
+
         # Sanitize transcripts if repetition loop was detected
         if metrics.get("loop_detected"):
             metrics["assistant_reply"] = self.repetition_detector.sanitize_transcript(metrics.get("assistant_reply", ""))
@@ -1398,6 +1423,8 @@ def run_self_tests() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Streaming Pipeline for VoiceAgent.")
     parser.add_argument("--test", action="store_true", help="Run verification self-tests.")
+    parser.add_argument("--tts", choices=["direct", "http"], default="direct")
+    parser.add_argument("--text", help="Speak fixed text without an LLM request")
     parser.add_argument("--prompt", type=str, default="What causes ocean tides?", help="Test prompt to stream.")
     parser.add_argument("--play", action="store_true", help="Play audio aloud through speakers.")
     args = parser.parse_args()
@@ -1406,9 +1433,26 @@ def main() -> None:
         run_self_tests()
         return
 
-    voice = load_piper_voice(DEFAULT_VOICE_MODEL)
-    pipeline = StreamingPipeline(piper_voice=voice, play_audio=args.play)
+    client = PiperClient() if args.tts == "http" else None
+    try:
+        adapter = HTTPPiper(client) if client else DirectPiper(load_piper_voice(DEFAULT_VOICE_MODEL))
+        pipeline = StreamingPipeline(synthesizer=adapter, play_audio=args.play)
+        if args.text is not None:
+            if not args.text.strip():
+                parser.error("Provide non-empty text")
+            result = pipeline.execute_text_turn(args.text, enable_barge_in=False)
+            print(f"{args.tts}: {result['chunks_synthesized']} phrases, "
+                  f"{result['audio_duration_sec']:.3f} s, first phrase ready {result['ttfa_ms']:.2f} ms")
+            return
+        run_prompt(args, pipeline)
+    except PiperHTTPError as exc:
+        parser.exit(1, f"Piper HTTP: {exc}\n")
+    finally:
+        if client:
+            client.close()
 
+
+def run_prompt(args: argparse.Namespace, pipeline: StreamingPipeline) -> None:
     llm_args = argparse.Namespace(
         endpoint=DEFAULT_ENDPOINT,
         model=DEFAULT_MODEL,
