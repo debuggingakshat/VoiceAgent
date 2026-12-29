@@ -4,6 +4,7 @@
 [![Architecture](https://img.shields.io/badge/Architecture-305E9C?style=flat)](#system-architecture)
 [![Quick start](https://img.shields.io/badge/Quick%20start-217343?style=flat)](#quick-start)
 [![Examples](https://img.shields.io/badge/Examples-7050A5?style=flat)](#usage-examples)
+[![Privacy](https://img.shields.io/badge/Privacy-914C64?style=flat)](#privacy-and-operational-limits)
 [![Testing](https://img.shields.io/badge/Testing-08756F?style=flat)](#development-and-testing)
 [![License](https://img.shields.io/badge/License-505B69?style=flat)](#license--attribution)
 
@@ -66,30 +67,30 @@ The microphone stays active while the assistant speaks. The [coordinator](script
 
 ```mermaid
 flowchart TD
-    Mic[Microphone] --> IO[Duplex backend with echo cancellation when available]
-    IO --> VAD[Silero speech detection at 16 kHz]
-    VAD --> STT[Rolling Whisper requests on localhost]
-    VAD --> End[Turn prediction and silence timer]
+    Mic["Microphone"] --> IO["Duplex audio<br/>Optional echo<br/>cancellation"]
+    IO --> VAD["Silero VAD<br/>16 kHz"]
+    VAD --> STT["Local Whisper<br/>Rolling STT"]
+    VAD --> End["Predict turn end<br/>Track silence"]
     STT --> End
-    End --> Turn[Finalize transcript and handle corrections]
-    Turn --> Chat[Local Qwen via Ollama]
-    Turn --> KB[Optional transcript retrieval]
+    End --> Turn["Correct and<br/>finalize text"]
+    Turn --> Chat["Local Qwen<br/>via Ollama"]
+    Turn --> KB["Optional<br/>transcript<br/>retrieval"]
     KB --> Chat
-    Chat --> Tools[Validate optional tool requests]
-    Tools -->|Local queries and timers| Dispatch[Check cancellation and dispatch]
-    Tools -->|App, URL or reminder| Gate{Spoken approval}
+    Chat --> Tools["Validate<br/>tool requests"]
+    Tools -->|Local queries and timers| Dispatch["Check for<br/>cancellation<br/>then dispatch"]
+    Tools -->|App, URL or reminder| Gate{"Spoken<br/>approval?"}
     Gate -->|Yes| Dispatch
-    Gate -->|Refused or unclear| EndTools[Disable tools for the rest of this turn]
+    Gate -->|Refused or unclear| EndTools["Disable tools<br/>for this turn"]
     EndTools --> Chat
     Dispatch --> Chat
-    Turn --> Resume[Resume saved reply on request]
+    Turn --> Resume["Resume<br/>saved reply"]
     Resume --> Piper
-    Chat --> Piper[Cori Medium in process at 22050 Hz]
-    Piper --> Queue[Resample and queue output at 48 kHz on preferred VPIO route]
+    Chat --> Piper["Piper TTS<br/>Cori Medium<br/>22.05 kHz"]
+    Piper --> Queue["Resample and<br/>queue audio"]
     Queue --> IO
-    IO --> Speakers[Speakers]
-    VAD --> Monitor[During playback classify user speech]
-    Monitor -->|Lower volume, restore or cancel| Queue
+    IO --> Speakers["Speakers"]
+    VAD --> Monitor["Classify speech<br/>during playback"]
+    Monitor -->|Duck, restore or stop| Queue
 ```
 
 [Detailed architecture](docs/architecture.md) · [Simplified view](docs/architecture.md#how-a-turn-works) · [File transcription](docs/architecture.md#9-file-transcription) · [Transcript retrieval](docs/architecture.md#10-transcript-questions)
