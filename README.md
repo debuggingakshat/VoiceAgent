@@ -1,11 +1,11 @@
 # VoiceAgent
 
-[![Architecture](https://img.shields.io/badge/Architecture-1F6FEB?style=flat)](#system-architecture)
-[![Quick start](https://img.shields.io/badge/Quick%20start-1F6FEB?style=flat)](#quick-start)
-[![Examples](https://img.shields.io/badge/Examples-1F6FEB?style=flat)](#usage-examples)
-[![Benchmarks](https://img.shields.io/badge/Benchmarks-1F6FEB?style=flat)](#performance-benchmarks)
-[![Testing](https://img.shields.io/badge/Testing-1F6FEB?style=flat)](#development-and-testing)
-[![License](https://img.shields.io/badge/License-1F6FEB?style=flat)](#license--attribution)
+[![Architecture](https://img.shields.io/badge/Architecture-305E9C?style=flat)](#system-architecture)
+[![Quick start](https://img.shields.io/badge/Quick%20start-217343?style=flat)](#quick-start)
+[![Examples](https://img.shields.io/badge/Examples-7050A5?style=flat)](#usage-examples)
+[![Benchmarks](https://img.shields.io/badge/Benchmarks-A35115?style=flat)](#performance-benchmarks)
+[![Testing](https://img.shields.io/badge/Testing-08756F?style=flat)](#development-and-testing)
+[![License](https://img.shields.io/badge/License-505B69?style=flat)](#license--attribution)
 
 **Talk to a local English voice assistant, interrupt it mid-sentence, or ask questions about a recording.** VoiceAgent runs Whisper, Qwen and Piper locally. After setup, conversation and transcription work offline without API keys.
 
