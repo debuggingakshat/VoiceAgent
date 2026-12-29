@@ -1,14 +1,15 @@
 # VoiceAgent
 
-[![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB)](pyproject.toml)
-[![Tested on macOS with Apple Silicon](https://img.shields.io/badge/tested-macOS%20%C2%B7%20Apple%20Silicon-353535)](docs/setup.md)
-[![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-276749)](LICENSE)
+[![Architecture](https://img.shields.io/badge/Architecture-1F6FEB?style=flat)](#system-architecture)
+[![Quick start](https://img.shields.io/badge/Quick%20start-1F6FEB?style=flat)](#quick-start)
+[![Examples](https://img.shields.io/badge/Examples-1F6FEB?style=flat)](#usage-examples)
+[![Benchmarks](https://img.shields.io/badge/Benchmarks-1F6FEB?style=flat)](#performance-benchmarks)
+[![Testing](https://img.shields.io/badge/Testing-1F6FEB?style=flat)](#development-and-testing)
+[![License](https://img.shields.io/badge/License-1F6FEB?style=flat)](#license--attribution)
 
 **Talk to a local English voice assistant, interrupt it mid-sentence, or ask questions about a recording.** VoiceAgent runs Whisper, Qwen and Piper locally. After setup, conversation and transcription work offline without API keys.
 
 **Tested on macOS with Apple Silicon.** [Windows and Linux](docs/setup.md#windows-and-linux-validation) are experimental. Native builds and live audio still need testing on both platforms.
-
-[Architecture](#system-architecture) · [Quick start](#quick-start) · [Examples](#usage-examples) · [Benchmarks](#performance-benchmarks) · [Testing](#development-and-testing) · [License](#license--attribution)
 
 ## System architecture
 
