@@ -1,15 +1,64 @@
 # VoiceAgent
 
+[![Benchmarks](https://img.shields.io/badge/Benchmarks-A35115?style=flat)](#performance-benchmarks)
 [![Architecture](https://img.shields.io/badge/Architecture-305E9C?style=flat)](#system-architecture)
 [![Quick start](https://img.shields.io/badge/Quick%20start-217343?style=flat)](#quick-start)
 [![Examples](https://img.shields.io/badge/Examples-7050A5?style=flat)](#usage-examples)
-[![Benchmarks](https://img.shields.io/badge/Benchmarks-A35115?style=flat)](#performance-benchmarks)
 [![Testing](https://img.shields.io/badge/Testing-08756F?style=flat)](#development-and-testing)
 [![License](https://img.shields.io/badge/License-505B69?style=flat)](#license--attribution)
 
 **Talk to a local English voice assistant, interrupt it mid-sentence, or ask questions about a recording.** VoiceAgent runs Whisper, Qwen and Piper locally. After setup, conversation and transcription work offline without API keys.
 
 **Tested on macOS with Apple Silicon.** [Windows and Linux](docs/setup.md#windows-and-linux-validation) are experimental. Native builds and live audio still need testing on both platforms.
+
+## Performance benchmarks
+
+Phrase streaming produced the first output signal earlier in **19 of 20** paired replays on an Apple M3. The median time saved per prompt was **316.6 ms**.
+
+### Response latency
+
+The sequential pipeline sends Qwen’s complete reply to Piper. Phrase streaming sends a shorter first request, so Piper can start speaking while Qwen generates the rest.
+
+| Metric | Sequential | Phrase streaming | Reduction |
+|---|---:|---:|---:|
+| Response onset · median | 2,119 ms | 1,765 ms | **16.7%** |
+| Response onset · p95 | 2,443 ms | 1,875 ms | **23.3%** |
+| Transcription end to synthesis request · median | 528.42 ms | 253.68 ms | **52.0%** |
+| Synthesis request to first audio chunk · median | 109.19 ms | 48.20 ms | **55.9%** |
+
+In each [warm replay pair](benchmark/results/task1_cori_1216.jsonl), both pipelines used the same recording and a fixed 1,216 ms silence threshold. Response onset measures time from the estimated end of speech to the first signal in a muted audio callback. It excludes speaker delay. Live conversations use adaptive timing and rolling speech recognition.
+
+### Interruption handling
+
+| Measure | Result |
+|---|---:|
+| Scripted interruptions that triggered an abort | **10/10** |
+| Noise bursts ignored | **2/2** |
+| Interruption handling · median | **266 ms** |
+| Interruption handling · p95 (slowest of 10) | 275 ms |
+
+The [isolated playback test](benchmark/results/task2_cori_callback.jsonl) injected two speech clips at different points during playback and repeated one noise burst at two offsets. Timing runs from the first qualifying speech detection until the playback abort call returns. Audible silence can follow later. The [live agent](docs/architecture.md#4-acknowledgements-and-interruptions) also classifies acknowledgements before deciding whether to stop.
+
+### Speech recognition and file transcription
+
+- **Whisper transcription.** In a [separate 10-clip comparison](benchmark/results/ablation_stt_cli_vs_server.jsonl), a warm local Whisper server reduced median transcription time by **59.5%** (507.51 ms to 205.42 ms) versus launching the CLI for each clip.
+- **Long recordings.** The [file transcription pipeline](docs/usage.md#file-transcription) processed a **30-minute synthetic WAV** end to end. Longer files may need more time, memory and temporary storage.
+
+<details>
+<summary><strong>Verify the published numbers</strong></summary>
+
+Run these commands with Python 3.13 to recompute the response latency percentiles from the saved records without models or audio hardware.
+
+```bash
+python3 scripts/report_pairs.py benchmark/results/task1_cori_1216.jsonl
+python3 scripts/report_pairs.py benchmark/results/task1_cori_800.jsonl
+```
+
+The [initial 800 ms run](benchmark/results/task1_cori_800.jsonl) yielded 17 usable pairs. The detector ended two turns early and one transcript was rejected. See [methodology and exclusions](benchmark/results/SUMMARY.md) for details.
+
+For a new run, follow the [replay instructions](docs/testing.md). New fixtures use Cori by default. The original fixture metadata did not identify the input voice, so new audio may differ.
+
+</details>
 
 ## System architecture
 
@@ -102,52 +151,6 @@ uv run --offline --frozen python scripts/run_agent.py --live --use-last-transcri
 VoiceAgent uses **retrieval-augmented generation (RAG)** to answer. It searches the transcript with BM25 keyword ranking and gives Qwen the most relevant excerpts. A supported local Ollama embedding model can add semantic search. Keyword search works on its own.
 
 Use [`--kb`](docs/usage.md) to choose a different source. See [how transcript retrieval works](docs/architecture.md#10-transcript-questions).
-
-## Performance benchmarks
-
-Phrase streaming produced the first output signal earlier in **19 of 20** paired replays on an Apple M3. The median time saved per prompt was **316.6 ms**.
-
-### Response latency
-
-The sequential pipeline sends Qwen’s complete reply to Piper. Phrase streaming sends a shorter first request, so Piper can start speaking while Qwen generates the rest.
-
-| Metric | Sequential | Phrase streaming | Reduction |
-|---|---:|---:|---:|
-| Response onset · median | 2,119 ms | 1,765 ms | **16.7%** |
-| Response onset · p95 | 2,443 ms | 1,875 ms | **23.3%** |
-| Transcription end to synthesis request · median | 528.42 ms | 253.68 ms | **52.0%** |
-| Synthesis request to first audio chunk · median | 109.19 ms | 48.20 ms | **55.9%** |
-
-In each [warm replay pair](benchmark/results/task1_cori_1216.jsonl), both pipelines used the same recording and a fixed 1,216 ms silence threshold. Response onset measures time from the estimated end of speech to the first signal in a muted audio callback. It excludes speaker delay. Live conversations use adaptive timing and rolling speech recognition.
-
-### Interruption handling
-
-| Measure | Result |
-|---|---:|
-| Scripted interruptions that triggered an abort | **10/10** |
-| Noise bursts ignored | **2/2** |
-| Interruption handling · median | **266 ms** |
-| Interruption handling · p95 (slowest of 10) | 275 ms |
-
-The [isolated playback test](benchmark/results/task2_cori_callback.jsonl) injected two speech clips at different points during playback and repeated one noise burst at two offsets. Timing runs from the first qualifying speech detection until the playback abort call returns. Audible silence can follow later. The [live agent](docs/architecture.md#4-acknowledgements-and-interruptions) also classifies acknowledgements before deciding whether to stop.
-
-### Speech recognition and file transcription
-
-- **Whisper transcription.** In a [separate 10-clip comparison](benchmark/results/ablation_stt_cli_vs_server.jsonl), a warm local Whisper server reduced median transcription time by **59.5%** (507.51 ms to 205.42 ms) versus launching the CLI for each clip.
-- **Long recordings.** The [file transcription pipeline](docs/usage.md#file-transcription) processed a **30-minute synthetic WAV** end to end. Longer files may need more time, memory and temporary storage.
-
-### Verify the published numbers
-
-Run these commands with Python 3.13 to recompute the response latency percentiles from the saved records without models or audio hardware.
-
-```bash
-python3 scripts/report_pairs.py benchmark/results/task1_cori_1216.jsonl
-python3 scripts/report_pairs.py benchmark/results/task1_cori_800.jsonl
-```
-
-The [initial 800 ms run](benchmark/results/task1_cori_800.jsonl) yielded 17 usable pairs. The detector ended two turns early and one transcript was rejected. See [methodology and exclusions](benchmark/results/SUMMARY.md) for details.
-
-For a new run, follow the [replay instructions](docs/testing.md). New fixtures use Cori by default. The original fixture metadata did not identify the input voice, so new audio may differ.
 
 ## Privacy and operational limits
 
